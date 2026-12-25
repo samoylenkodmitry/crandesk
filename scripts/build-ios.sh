@@ -21,6 +21,8 @@ APP="$ROOT/target/$TARGET/$PROFILE/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP"
 cp "$BINARY" "$APP/$APP_NAME"
+install_name_tool -add_rpath /usr/lib/swift "$APP/$APP_NAME" 2>/dev/null || true
+install_name_tool -add_rpath @executable_path/Frameworks "$APP/$APP_NAME" 2>/dev/null || true
 cp "$ROOT/ios/Info.plist" "$APP/Info.plist"
 codesign --force --sign "${CODESIGN_IDENTITY:--}" "$APP" >&2
 echo "$APP"
