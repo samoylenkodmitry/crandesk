@@ -60,6 +60,8 @@ pub struct DeskUiState {
     pub active_addr: String,
     pub active_codec: CodecMode,
     pub frame_size: (u32, u32),
+    pub display_size: (u32, u32),
+    pub cursor_disp: (f32, f32),
     pub region: (f32, f32, f32, f32),
     pub stats: LatencySnapshot,
     pub status_line: String,
@@ -161,22 +163,66 @@ fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
     crandesk_proto::message::sanitize_region(x, y, w, h)
 }
 
-/// Zooms `region` around normalized viewport anchor `(ax, ay)` by multiplicative `factor > 1.0` to zoom in.
-fn zoom_region_around(
+/// Zooms `region` around normalized anchor `(ax, ay)` inside the current region by `factor`,
+/// expanding the crop aspect ratio to fill the viewport (`view_aspect`) at 1:1 square pixels
+/// relative to `disp_aspect` (eliminating letterbox bars when zooming on portrait/wide phones).
+fn zoom_region_fill(
     reg: (f32, f32, f32, f32),
     ax: f32,
     ay: f32,
     factor: f32,
+    disp_aspect: f32,
+    view_aspect: f32,
 ) -> (f32, f32, f32, f32) {
     let (rx, ry, rw, rh) = reg;
     let factor = factor.clamp(0.25, 4.0);
+    let disp_aspect = disp_aspect.clamp(0.25, 4.0);
+    let view_aspect = view_aspect.clamp(0.25, 4.0);
     let anchor_x = rx + ax.clamp(0.0, 1.0) * rw;
     let anchor_y = ry + ay.clamp(0.0, 1.0) * rh;
-    let nw = (rw / factor).clamp(0.10, 1.0);
-    let nh = (rh / factor).clamp(0.10, 1.0);
+    let (nw, nh) = if view_aspect < disp_aspect {
+        let cur_z = (1.0 / rw.max(0.08)).max(1.0);
+        let next_z = (cur_z * factor).clamp(1.0, 12.5);
+        let nw = (1.0 / next_z).clamp(0.08, 1.0);
+        let nh = (nw * (disp_aspect / view_aspect)).clamp(0.08, 1.0);
+        (nw, nh)
+    } else {
+        let cur_z = (1.0 / rh.max(0.08)).max(1.0);
+        let next_z = (cur_z * factor).clamp(1.0, 12.5);
+        let nh = (1.0 / next_z).clamp(0.08, 1.0);
+        let nw = (nh * (view_aspect / disp_aspect)).clamp(0.08, 1.0);
+        (nw, nh)
+    };
     let nx = anchor_x - ax.clamp(0.0, 1.0) * nw;
     let ny = anchor_y - ay.clamp(0.0, 1.0) * nh;
     sanitize_region(nx, ny, nw, nh)
+}
+
+/// Expands a user-drawn ROI rectangle to match `view_aspect` at 1:1 square pixels so the zoomed
+/// selection fills the full phone/window screen without letterboxing.
+fn expand_box_to_viewport(
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    disp_aspect: f32,
+    view_aspect: f32,
+) -> (f32, f32, f32, f32) {
+    let disp_aspect = disp_aspect.clamp(0.25, 4.0);
+    let view_aspect = view_aspect.clamp(0.25, 4.0);
+    let cx = rx + rw * 0.5;
+    let cy = ry + rh * 0.5;
+    let cur_aspect = (rw * disp_aspect) / rh.max(0.001);
+    let (nw, nh) = if cur_aspect > view_aspect {
+        // Wider than viewport: grow height to fill full phone height.
+        let nh = ((rw * disp_aspect) / view_aspect).clamp(0.08, 1.0);
+        (rw.clamp(0.08, 1.0), nh)
+    } else {
+        // Taller than viewport: grow width to fill full viewport width.
+        let nw = ((rh * view_aspect) / disp_aspect).clamp(0.08, 1.0);
+        (nw, rh.clamp(0.08, 1.0))
+    };
+    sanitize_region(cx - nw * 0.5, cy - nh * 0.5, nw, nh)
 }
 
 /// Pans `region` so content follows a drag delta `(dvx, dvy)` in normalized viewport units.
@@ -185,18 +231,37 @@ fn pan_region(reg: (f32, f32, f32, f32), dvx: f32, dvy: f32) -> (f32, f32, f32, 
     sanitize_region(rx - dvx * rw, ry - dvy * rh, rw, rh)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TwoFingerMode {
+    #[default]
+    Undecided,
+    Scroll,
+    Pinch,
+}
+
 #[derive(Default)]
 struct GestureState {
     /// Active touch contacts: `id -> (down_pos, current_pos, down_instant, moved)`.
     touches: std::collections::HashMap<PointerId, (Point, Point, std::time::Instant, bool)>,
+    /// Maximum simultaneous touch contacts in the current touch sequence (reset when all lift).
+    max_touches: usize,
+    gesture_start: Option<std::time::Instant>,
+    gesture_moved: bool,
+    /// Two-finger gesture classifier (parallel scroll vs pinch-zoom + anchor pan).
+    two_mode: TwoFingerMode,
+    pinch_init_dist: Option<f32>,
     pinch_prev_dist: Option<f32>,
-    pinch_prev_mid: Option<Point>,
+    multi_prev_mid: Option<Point>,
+    scroll_accum: (f32, f32),
+    /// Three-finger swipe state (pan zoomed view, or macOS Spaces/Mission Control at 1.0x).
+    three_start_mid: Option<Point>,
+    three_fired_shortcut: bool,
     /// Mouse drag anchor for `ZoomArea` box-select or `Pan` / middle-drag pan.
     drag_start: Option<Point>,
     drag_last: Option<Point>,
     middle_panning: bool,
-    /// Mobile tap+tap-hold+move left-button drag lock (text selection / window drag).
-    last_tap_up: Option<(Point, std::time::Instant)>,
+    /// Mobile MacBook-style tap + tap-hold + slide left-button drag lock.
+    last_tap_up: Option<std::time::Instant>,
     dragging_left: bool,
 }
 
@@ -921,18 +986,31 @@ fn ViewerScreen(
     let cyan = Color::rgba(0.28, 0.78, 0.96, 1.0);
     let warn = Color::rgba(0.96, 0.70, 0.20, 1.0);
     let (fw, fh) = (state.frame_size.0.max(1) as f32, state.frame_size.1.max(1) as f32);
+    let (dw, dh) = if state.display_size.0 > 1 && state.display_size.1 > 1 {
+        (state.display_size.0 as f32, state.display_size.1 as f32)
+    } else {
+        (fw, fh)
+    };
     let initial_reg = if state.region.2 > 0.01 && state.region.3 > 0.01 {
         state.region
     } else {
         (0.0, 0.0, 1.0, 1.0)
     };
     let view_size = remember(|| std::cell::Cell::new((1280.0f32, 720.0f32)));
+    let frame_size_cell = remember(|| std::cell::Cell::new((1920.0f32, 1080.0f32)));
+    let disp_size_cell = remember(|| std::cell::Cell::new((1920.0f32, 1080.0f32)));
     let region_cell = remember(|| std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32)));
+    let cursor_cell = remember(|| std::cell::Cell::new((0.5f32, 0.5f32)));
     let sent_mods = remember(|| std::cell::Cell::new(0u8));
+    frame_size_cell.with(|c| c.set((fw, fh)));
+    disp_size_cell.with(|c| c.set((dw, dh)));
     region_cell.with(|c| c.set(initial_reg));
     let tool = rememberMutableStateOf(|| ViewerTool::Pointer);
     let drag_rect = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
     let gestures = remember(|| std::rc::Rc::new(std::cell::RefCell::new(GestureState::default())));
+    if gestures.with(|g| g.borrow().touches.is_empty()) {
+        cursor_cell.with(|c| c.set(state.cursor_disp));
+    }
     let kbd_open = rememberMutableStateOf(|| false);
     let kbd_state = remember(|| TextFieldState::new("\u{200B}")).with(Clone::clone);
     let viewer_focus = remember(FocusRequester::new).with(Clone::clone);
@@ -997,7 +1075,7 @@ fn ViewerScreen(
     });
 
     let active_tool = tool.get();
-    let zoom_factor = 1.0 / initial_reg.2.max(initial_reg.3).max(0.10);
+    let zoom_factor = (1.0 / initial_reg.2.max(0.08)).max(1.0 / initial_reg.3.max(0.08));
     let show_hud = hud_visible.get();
     let top_pad = 10.0 + state.safe_top_dp;
 
@@ -1014,7 +1092,10 @@ fn ViewerScreen(
             let host = host.clone();
             let hud_visible = hud_visible.clone();
             let view_size = view_size.clone();
+            let frame_size_cell = frame_size_cell.clone();
+            let disp_size_cell = disp_size_cell.clone();
             let region_cell = region_cell.clone();
+            let cursor_cell = cursor_cell.clone();
             let sent_mods_key = sent_mods.with(Clone::clone);
             let sent_mods_ptr = sent_mods.with(Clone::clone);
             let tool = tool.clone();
@@ -1067,10 +1148,13 @@ fn ViewerScreen(
                             false
                         }
                     })
-                    .pointer_input((fw as u32, fh as u32), {
+                    .pointer_input((), {
                         let h = host.clone();
                         let vs = view_size.with(Clone::clone);
+                        let fsc = frame_size_cell.with(Clone::clone);
+                        let dsc = disp_size_cell.with(Clone::clone);
                         let rc = region_cell.with(Clone::clone);
+                        let cc = cursor_cell.with(Clone::clone);
                         let tool_st = tool.clone();
                         let drag_st = drag_rect.clone();
                         let gs = gestures.with(Clone::clone);
@@ -1079,7 +1163,10 @@ fn ViewerScreen(
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
+                            let fsc = fsc.clone();
+                            let dsc = dsc.clone();
                             let rc = rc.clone();
+                            let cc = cc.clone();
                             let tool_st = tool_st.clone();
                             let drag_st = drag_st.clone();
                             let gs = gs.clone();
@@ -1104,6 +1191,10 @@ fn ViewerScreen(
                                             } else {
                                                 vs.get()
                                             };
+                                            let (fw, fh) = fsc.get();
+                                            let (dw, dh) = dsc.get();
+                                            let disp_aspect = dw / dh.max(1.0);
+                                            let view_aspect = vw / vh.max(1.0);
                                             let (_, _, rw_px, rh_px) = fit_rect(vw, vh, fw, fh);
                                             let (vx, vy) = map_pointer(
                                                 event.position.x,
@@ -1119,73 +1210,178 @@ fn ViewerScreen(
 
                                             // Trackpad pinch / Ctrl+wheel smooth zoom anchored under cursor.
                                             if event.kind == PointerEventKind::Zoom {
-                                                let next = zoom_region_around(reg, vx, vy, event.zoom_delta);
+                                                let next = zoom_region_fill(
+                                                    reg,
+                                                    vx,
+                                                    vy,
+                                                    event.zoom_delta,
+                                                    disp_aspect,
+                                                    view_aspect,
+                                                );
                                                 rc.set(next);
                                                 h.0.on_set_region(next.0, next.1, next.2, next.3);
                                                 continue;
                                             }
 
-                                            // Mobile multi-touch gestures: 2-finger pinch+pan, tap=left click, long-press=right click.
+                                            // Mobile MacBook-trackpad mode: cursor follows finger relatively
+                                            // (never teleports under finger), with full 1/2/3-finger macOS gestures:
+                                            //  - 1-finger slide: relative cursor (auto-pans edges when zoomed)
+                                            //  - 1-finger tap / double-tap: left click / double click at cursor
+                                            //  - 1-finger tap + tap-hold + slide: left-button drag (text selection/window move)
+                                            //  - 1-finger long-press (450ms) or 2-finger tap: right click at cursor
+                                            //  - 2-finger parallel swipe: smooth 2-axis scroll
+                                            //  - 2-finger pinch (+ midpoint pan): full-screen host-side ROI zoom
+                                            //  - 3-finger swipe: pan zoomed screen, or Mission Control/Spaces at 1.0x
+                                            //  - 3-finger tap: middle click at cursor
                                             if event.source == PointerSource::Touch {
                                                 let mut g = gs.borrow_mut();
                                                 match event.kind {
                                                     PointerEventKind::Down => {
                                                         let now = std::time::Instant::now();
+                                                        let was_empty = g.touches.is_empty();
                                                         g.touches.insert(
                                                             event.id,
                                                             (event.position, event.position, now, false),
                                                         );
-                                                        if g.touches.len() == 2 {
+                                                        let n = g.touches.len();
+                                                        if was_empty {
+                                                            g.max_touches = 1;
+                                                            g.gesture_start = Some(now);
+                                                            g.gesture_moved = false;
+                                                            g.two_mode = TwoFingerMode::Undecided;
+                                                            g.scroll_accum = (0.0, 0.0);
+                                                            g.three_start_mid = None;
+                                                            g.three_fired_shortcut = false;
+                                                        } else if n > g.max_touches {
+                                                            g.max_touches = n;
+                                                        }
+
+                                                        if n == 2 {
+                                                            if g.dragging_left {
+                                                                let (cx, cy) = cc.get();
+                                                                g.dragging_left = false;
+                                                                h.0.on_input(InputAction::PointerButton {
+                                                                    button: MouseButton::Left,
+                                                                    pressed: false,
+                                                                    x: cx,
+                                                                    y: cy,
+                                                                });
+                                                            }
                                                             let pts: Vec<Point> =
                                                                 g.touches.values().map(|v| v.1).collect();
                                                             let ddx = pts[0].x - pts[1].x;
                                                             let ddy = pts[0].y - pts[1].y;
-                                                            g.pinch_prev_dist =
-                                                                Some((ddx * ddx + ddy * ddy).sqrt().max(1.0));
-                                                            g.pinch_prev_mid = Some(Point {
+                                                            let dist = (ddx * ddx + ddy * ddy).sqrt().max(1.0);
+                                                            g.pinch_init_dist = Some(dist);
+                                                            g.pinch_prev_dist = Some(dist);
+                                                            g.multi_prev_mid = Some(Point {
                                                                 x: (pts[0].x + pts[1].x) * 0.5,
                                                                 y: (pts[0].y + pts[1].y) * 0.5,
                                                             });
+                                                            g.two_mode = TwoFingerMode::Undecided;
                                                             drag_st.set(None);
-                                                        } else if g.touches.len() == 1
-                                                            && cur_tool == ViewerTool::ZoomArea
-                                                        {
+                                                        } else if n >= 3 {
+                                                            let pts: Vec<Point> =
+                                                                g.touches.values().map(|v| v.1).collect();
+                                                            let inv = 1.0 / pts.len() as f32;
+                                                            let mid = Point {
+                                                                x: pts.iter().map(|p| p.x).sum::<f32>() * inv,
+                                                                y: pts.iter().map(|p| p.y).sum::<f32>() * inv,
+                                                            };
+                                                            g.multi_prev_mid = Some(mid);
+                                                            g.three_start_mid = Some(mid);
+                                                            g.three_fired_shortcut = false;
+                                                            g.two_mode = TwoFingerMode::Undecided;
+                                                            drag_st.set(None);
+                                                        } else if n == 1 && cur_tool == ViewerTool::ZoomArea {
                                                             g.drag_start = Some(event.position);
                                                             drag_st.set(Some((vx, vy, vx, vy)));
-                                                        } else if g.touches.len() == 1
+                                                        } else if n == 1
                                                             && cur_tool == ViewerTool::Pointer
-                                                            && let Some((prev_pt, prev_at)) = g.last_tap_up.take()
-                                                            && prev_at.elapsed() <= std::time::Duration::from_millis(400)
-                                                            && {
-                                                                let ddx = event.position.x - prev_pt.x;
-                                                                let ddy = event.position.y - prev_pt.y;
-                                                                ddx * ddx + ddy * ddy <= 28.0 * 28.0
-                                                            }
+                                                            && let Some(prev_at) = g.last_tap_up.take()
+                                                            && prev_at.elapsed() <= std::time::Duration::from_millis(380)
                                                         {
-                                                            // Second tap down soon after first tap: hold Left button for drag/text selection (or double-click on lift).
+                                                            // Second tap down soon after first tap: hold Left at current cursor
+                                                            // for MacBook tap-to-drag (or double-click if lifted without moving).
+                                                            let (cx, cy) = cc.get();
                                                             g.dragging_left = true;
-                                                            h.0.on_input(InputAction::PointerMoveAbs { x: dx, y: dy });
                                                             h.0.on_input(InputAction::PointerButton {
                                                                 button: MouseButton::Left,
                                                                 pressed: true,
-                                                                x: dx,
-                                                                y: dy,
+                                                                x: cx,
+                                                                y: cy,
                                                             });
                                                         }
                                                     }
                                                     PointerEventKind::Move => {
+                                                        let n_active = g.touches.len();
+                                                        let move_thresh_sq = if n_active >= 2 { 144.0 } else { 36.0 };
                                                         let update = g.touches.get_mut(&event.id).map(|entry| {
                                                             let prev_pos = entry.1;
                                                             entry.1 = event.position;
                                                             let mdx = event.position.x - entry.0.x;
                                                             let mdy = event.position.y - entry.0.y;
-                                                            if mdx * mdx + mdy * mdy > 144.0 {
+                                                            if mdx * mdx + mdy * mdy > move_thresh_sq {
                                                                 entry.3 = true;
                                                             }
                                                             (prev_pos, entry.3)
                                                         });
                                                         if let Some((prev_pos, moved)) = update {
-                                                            if g.touches.len() >= 2 {
+                                                            if moved {
+                                                                g.gesture_moved = true;
+                                                            }
+                                                            if n_active >= 3 {
+                                                                let pts: Vec<Point> =
+                                                                    g.touches.values().map(|v| v.1).collect();
+                                                                let inv = 1.0 / pts.len() as f32;
+                                                                let mid = Point {
+                                                                    x: pts.iter().map(|p| p.x).sum::<f32>() * inv,
+                                                                    y: pts.iter().map(|p| p.y).sum::<f32>() * inv,
+                                                                };
+                                                                let zoomed = reg.2 < 0.99 || reg.3 < 0.99;
+                                                                if zoomed {
+                                                                    if let Some(pm) = g.multi_prev_mid {
+                                                                        let dvx = (mid.x - pm.x) / rw_px.max(1.0);
+                                                                        let dvy = (mid.y - pm.y) / rh_px.max(1.0);
+                                                                        let next = pan_region(reg, dvx, dvy);
+                                                                        rc.set(next);
+                                                                        h.0.on_set_region(
+                                                                            next.0, next.1, next.2, next.3,
+                                                                        );
+                                                                    }
+                                                                } else if !g.three_fired_shortcut
+                                                                    && let Some(start) = g.three_start_mid
+                                                                {
+                                                                    let ddx = mid.x - start.x;
+                                                                    let ddy = mid.y - start.y;
+                                                                    if ddx.hypot(ddy) >= 42.0 {
+                                                                        g.three_fired_shortcut = true;
+                                                                        g.gesture_moved = true;
+                                                                        let arrow = if ddx.abs() > ddy.abs() {
+                                                                            if ddx < 0.0 {
+                                                                                DeskKey::Right
+                                                                            } else {
+                                                                                DeskKey::Left
+                                                                            }
+                                                                        } else if ddy < 0.0 {
+                                                                            DeskKey::Up
+                                                                        } else {
+                                                                            DeskKey::Down
+                                                                        };
+                                                                        h.0.on_input(InputAction::Key {
+                                                                            key: arrow,
+                                                                            pressed: true,
+                                                                            modifiers: mods::CTRL,
+                                                                        });
+                                                                        h.0.on_input(InputAction::Key {
+                                                                            key: arrow,
+                                                                            pressed: false,
+                                                                            modifiers: 0,
+                                                                        });
+                                                                    }
+                                                                }
+                                                                g.multi_prev_mid = Some(mid);
+                                                            } else if n_active == 2 && g.max_touches == 2 {
                                                                 let pts: Vec<Point> =
                                                                     g.touches.values().map(|v| v.1).collect();
                                                                 let ddx = pts[0].x - pts[1].x;
@@ -1195,80 +1391,165 @@ fn ViewerScreen(
                                                                     x: (pts[0].x + pts[1].x) * 0.5,
                                                                     y: (pts[0].y + pts[1].y) * 0.5,
                                                                 };
-                                                                let mut next = reg;
-                                                                if let Some(pm) = g.pinch_prev_mid {
-                                                                    let dvx = (mid.x - pm.x) / rw_px.max(1.0);
-                                                                    let dvy = (mid.y - pm.y) / rh_px.max(1.0);
-                                                                    next = pan_region(next, dvx, dvy);
-                                                                }
-                                                                if let Some(pd) = g.pinch_prev_dist {
-                                                                    let factor = dist / pd;
-                                                                    let (amx, amy) = map_pointer(
-                                                                        mid.x, mid.y, vw, vh, fw, fh,
-                                                                    );
-                                                                    if (factor - 1.0).abs() > 0.008 {
-                                                                        next = zoom_region_around(
-                                                                            next, amx, amy, factor,
-                                                                        );
-                                                                        g.pinch_prev_dist = Some(dist);
+                                                                if g.two_mode == TwoFingerMode::Undecided {
+                                                                    let pinch_delta = g
+                                                                        .pinch_init_dist
+                                                                        .map_or(0.0, |d0| (dist - d0).abs());
+                                                                    let pinch_ratio = g
+                                                                        .pinch_init_dist
+                                                                        .map_or(0.0, |d0| (dist / d0.max(1.0) - 1.0).abs());
+                                                                    let mid_step = g.multi_prev_mid.map_or(0.0, |pm| {
+                                                                        (mid.x - pm.x).hypot(mid.y - pm.y)
+                                                                    });
+                                                                    if pinch_delta > 16.0 || pinch_ratio > 0.10 {
+                                                                        g.two_mode = TwoFingerMode::Pinch;
+                                                                        g.gesture_moved = true;
+                                                                    } else if mid_step > 6.0 || g.gesture_moved {
+                                                                        g.two_mode = TwoFingerMode::Scroll;
+                                                                        g.gesture_moved = true;
                                                                     }
                                                                 }
-                                                                g.pinch_prev_mid = Some(mid);
-                                                                rc.set(next);
-                                                                h.0.on_set_region(
-                                                                    next.0, next.1, next.2, next.3,
-                                                                );
-                                                            } else if cur_tool == ViewerTool::ZoomArea {
-                                                                if let Some(start) = g.drag_start {
-                                                                    let (sx, sy) = map_pointer(
-                                                                        start.x, start.y, vw, vh, fw, fh,
-                                                                    );
-                                                                    drag_st.set(Some((
-                                                                        sx.min(vx),
-                                                                        sy.min(vy),
-                                                                        sx.max(vx),
-                                                                        sy.max(vy),
-                                                                    )));
+                                                                match g.two_mode {
+                                                                    TwoFingerMode::Pinch => {
+                                                                        let mut next = reg;
+                                                                        if let Some(pm) = g.multi_prev_mid {
+                                                                            let dvx = (mid.x - pm.x) / rw_px.max(1.0);
+                                                                            let dvy = (mid.y - pm.y) / rh_px.max(1.0);
+                                                                            next = pan_region(next, dvx, dvy);
+                                                                        }
+                                                                        if let Some(pd) = g.pinch_prev_dist {
+                                                                            let factor = dist / pd;
+                                                                            let (cx, cy) = cc.get();
+                                                                            let ax = ((cx - next.0) / next.2.max(0.01))
+                                                                                .clamp(0.15, 0.85);
+                                                                            let ay = ((cy - next.1) / next.3.max(0.01))
+                                                                                .clamp(0.15, 0.85);
+                                                                            if (factor - 1.0).abs() > 0.008 {
+                                                                                next = zoom_region_fill(
+                                                                                    next,
+                                                                                    ax,
+                                                                                    ay,
+                                                                                    factor,
+                                                                                    disp_aspect,
+                                                                                    view_aspect,
+                                                                                );
+                                                                                g.pinch_prev_dist = Some(dist);
+                                                                            }
+                                                                        }
+                                                                        g.multi_prev_mid = Some(mid);
+                                                                        rc.set(next);
+                                                                        h.0.on_set_region(
+                                                                            next.0, next.1, next.2, next.3,
+                                                                        );
+                                                                    }
+                                                                    TwoFingerMode::Scroll => {
+                                                                        if let Some(pm) = g.multi_prev_mid {
+                                                                            g.scroll_accum.0 += (mid.x - pm.x) * 2.2;
+                                                                            g.scroll_accum.1 += (mid.y - pm.y) * 2.2;
+                                                                            let sx = g.scroll_accum.0.trunc();
+                                                                            let sy = g.scroll_accum.1.trunc();
+                                                                            if sx.abs() >= 1.0 || sy.abs() >= 1.0 {
+                                                                                g.scroll_accum.0 -= sx;
+                                                                                g.scroll_accum.1 -= sy;
+                                                                                h.0.on_input(InputAction::Scroll {
+                                                                                    dx: sx,
+                                                                                    dy: sy,
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                        g.multi_prev_mid = Some(mid);
+                                                                    }
+                                                                    TwoFingerMode::Undecided => {}
                                                                 }
-                                                            } else if cur_tool == ViewerTool::Pan {
-                                                                let dvx = (event.position.x - prev_pos.x)
-                                                                    / rw_px.max(1.0);
-                                                                let dvy = (event.position.y - prev_pos.y)
-                                                                    / rh_px.max(1.0);
-                                                                let next = pan_region(reg, dvx, dvy);
-                                                                rc.set(next);
-                                                                h.0.on_set_region(
-                                                                    next.0, next.1, next.2, next.3,
-                                                                );
-                                                            } else if g.dragging_left || moved {
-                                                                // In Pointer mode, tap+tap-hold+move drags with Left held down;
-                                                                // 1-finger drag drives cursor edge-to-edge; 2-finger drag or Pan mode pans.
-                                                                h.0.on_input(InputAction::PointerMoveAbs {
-                                                                    x: dx,
-                                                                    y: dy,
-                                                                });
+                                                            } else if n_active == 1 && g.max_touches == 1 {
+                                                                if cur_tool == ViewerTool::ZoomArea {
+                                                                    if let Some(start) = g.drag_start {
+                                                                        let (sx, sy) = map_pointer(
+                                                                            start.x, start.y, vw, vh, fw, fh,
+                                                                        );
+                                                                        drag_st.set(Some((
+                                                                            sx.min(vx),
+                                                                            sy.min(vy),
+                                                                            sx.max(vx),
+                                                                            sy.max(vy),
+                                                                        )));
+                                                                    }
+                                                                } else if cur_tool == ViewerTool::Pan {
+                                                                    let dvx = (event.position.x - prev_pos.x)
+                                                                        / rw_px.max(1.0);
+                                                                    let dvy = (event.position.y - prev_pos.y)
+                                                                        / rh_px.max(1.0);
+                                                                    let next = pan_region(reg, dvx, dvy);
+                                                                    rc.set(next);
+                                                                    h.0.on_set_region(
+                                                                        next.0, next.1, next.2, next.3,
+                                                                    );
+                                                                } else if g.dragging_left || moved {
+                                                                    // Relative MacBook trackpad cursor: exact 1:1 isotropic X/Y speed
+                                                                    // matching visual display pixels with subtle speed acceleration.
+                                                                    let step_x = event.position.x - prev_pos.x;
+                                                                    let step_y = event.position.y - prev_pos.y;
+                                                                    let speed = step_x.hypot(step_y);
+                                                                    let gain = 1.2 + (speed / 16.0).min(1.6);
+                                                                    let ddx = (step_x * gain / rw_px.max(1.0)) * reg.2;
+                                                                    let ddy = (step_y * gain / rh_px.max(1.0)) * reg.3;
+                                                                    let (cur_x, cur_y) = cc.get();
+                                                                    let nx = (cur_x + ddx).clamp(0.0, 1.0);
+                                                                    let ny = (cur_y + ddy).clamp(0.0, 1.0);
+                                                                    cc.set((nx, ny));
+                                                                    // Auto-pan zoomed viewport when cursor pushes past visible edges.
+                                                                    if reg.2 < 0.99 || reg.3 < 0.99 {
+                                                                        let mut rx = reg.0;
+                                                                        let mut ry = reg.1;
+                                                                        if nx < rx {
+                                                                            rx = nx;
+                                                                        } else if nx > rx + reg.2 {
+                                                                            rx = nx - reg.2;
+                                                                        }
+                                                                        if ny < ry {
+                                                                            ry = ny;
+                                                                        } else if ny > ry + reg.3 {
+                                                                            ry = ny - reg.3;
+                                                                        }
+                                                                        let next = sanitize_region(rx, ry, reg.2, reg.3);
+                                                                        if (next.0 - reg.0).abs() > 0.001
+                                                                            || (next.1 - reg.1).abs() > 0.001
+                                                                        {
+                                                                            rc.set(next);
+                                                                            h.0.on_set_region(
+                                                                                next.0, next.1, next.2, next.3,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    h.0.on_input(InputAction::PointerMoveAbs {
+                                                                        x: nx,
+                                                                        y: ny,
+                                                                    });
+                                                                }
                                                             }
                                                         }
                                                     }
                                                     PointerEventKind::Up | PointerEventKind::Cancel => {
-                                                        let lifted = g.touches.remove(&event.id);
+                                                        let _ = g.touches.remove(&event.id);
                                                         if g.touches.len() < 2 {
+                                                            g.pinch_init_dist = None;
                                                             g.pinch_prev_dist = None;
-                                                            g.pinch_prev_mid = None;
+                                                            g.multi_prev_mid = None;
                                                         }
-                                                        if event.kind == PointerEventKind::Up
-                                                            && g.touches.is_empty()
-                                                        {
+                                                        if g.touches.is_empty() {
+                                                            let (cx, cy) = cc.get();
                                                             if g.dragging_left {
                                                                 g.dragging_left = false;
                                                                 g.last_tap_up = None;
                                                                 h.0.on_input(InputAction::PointerButton {
                                                                     button: MouseButton::Left,
                                                                     pressed: false,
-                                                                    x: dx,
-                                                                    y: dy,
+                                                                    x: cx,
+                                                                    y: cy,
                                                                 });
-                                                            } else if cur_tool == ViewerTool::ZoomArea {
+                                                            } else if event.kind == PointerEventKind::Up
+                                                                && cur_tool == ViewerTool::ZoomArea
+                                                            {
                                                                 if let Some(start) = g.drag_start.take() {
                                                                     let (sx, sy) = map_pointer(
                                                                         start.x, start.y, vw, vh, fw, fh,
@@ -1281,11 +1562,13 @@ fn ViewerScreen(
                                                                     );
                                                                     drag_st.set(None);
                                                                     if x1 - x0 >= 0.04 && y1 - y0 >= 0.04 {
-                                                                        let next = sanitize_region(
+                                                                        let next = expand_box_to_viewport(
                                                                             reg.0 + x0 * reg.2,
                                                                             reg.1 + y0 * reg.3,
                                                                             (x1 - x0) * reg.2,
                                                                             (y1 - y0) * reg.3,
+                                                                            disp_aspect,
+                                                                            view_aspect,
                                                                         );
                                                                         rc.set(next);
                                                                         h.0.on_set_region(
@@ -1294,44 +1577,52 @@ fn ViewerScreen(
                                                                         tool_st.set(ViewerTool::Pointer);
                                                                     }
                                                                 }
-                                                            } else if let Some((_, _, t_down, moved)) =
-                                                                lifted
-                                                                && !moved
+                                                            } else if event.kind == PointerEventKind::Up
+                                                                && !g.gesture_moved
                                                             {
-                                                                let held = t_down.elapsed();
-                                                                let button = if held
-                                                                    >= std::time::Duration::from_millis(450)
-                                                                {
-                                                                    g.last_tap_up = None;
-                                                                    MouseButton::Right
-                                                                } else {
-                                                                    g.last_tap_up = Some((event.position, std::time::Instant::now()));
-                                                                    MouseButton::Left
+                                                                let held = g
+                                                                    .gesture_start
+                                                                    .map_or(Duration::ZERO, |t| t.elapsed());
+                                                                let button = match g.max_touches {
+                                                                    3 if held < Duration::from_millis(380) => {
+                                                                        g.last_tap_up = None;
+                                                                        Some(MouseButton::Middle)
+                                                                    }
+                                                                    2 if held < Duration::from_millis(380) => {
+                                                                        g.last_tap_up = None;
+                                                                        Some(MouseButton::Right)
+                                                                    }
+                                                                    1 => {
+                                                                        if held >= Duration::from_millis(450) {
+                                                                            g.last_tap_up = None;
+                                                                            Some(MouseButton::Right)
+                                                                        } else {
+                                                                            g.last_tap_up = Some(std::time::Instant::now());
+                                                                            Some(MouseButton::Left)
+                                                                        }
+                                                                    }
+                                                                    _ => None,
                                                                 };
-                                                                h.0.on_input(InputAction::PointerButton {
-                                                                    button,
-                                                                    pressed: true,
-                                                                    x: dx,
-                                                                    y: dy,
-                                                                });
-                                                                h.0.on_input(InputAction::PointerButton {
-                                                                    button,
-                                                                    pressed: false,
-                                                                    x: dx,
-                                                                    y: dy,
-                                                                });
+                                                                if let Some(button) = button {
+                                                                    h.0.on_input(InputAction::PointerButton {
+                                                                        button,
+                                                                        pressed: true,
+                                                                        x: cx,
+                                                                        y: cy,
+                                                                    });
+                                                                    h.0.on_input(InputAction::PointerButton {
+                                                                        button,
+                                                                        pressed: false,
+                                                                        x: cx,
+                                                                        y: cy,
+                                                                    });
+                                                                }
                                                             }
-                                                        } else if event.kind == PointerEventKind::Cancel
-                                                            && g.dragging_left
-                                                        {
-                                                            g.dragging_left = false;
-                                                            g.last_tap_up = None;
-                                                            h.0.on_input(InputAction::PointerButton {
-                                                                button: MouseButton::Left,
-                                                                pressed: false,
-                                                                x: dx,
-                                                                y: dy,
-                                                            });
+                                                            g.max_touches = 0;
+                                                            g.gesture_moved = false;
+                                                            g.two_mode = TwoFingerMode::Undecided;
+                                                            g.three_start_mid = None;
+                                                            g.three_fired_shortcut = false;
                                                         }
                                                     }
                                                     _ => {}
@@ -1543,20 +1834,35 @@ fn ViewerScreen(
                         );
                     }
 
-                    // Local instant cursor indicator mapped cleanly inside the fitted remote rect.
+                    // High-contrast local cursor pointer ring (turns blue while left-dragging on trackpad).
                     if let Some((cx_norm, cy_norm, _bmp)) = &cursor {
                         let (vw, vh) = view_size.with(|c| c.get());
                         let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
                         let sx = ox + cx_norm.clamp(0.0, 1.0) * rw;
                         let sy = oy + cy_norm.clamp(0.0, 1.0) * rh;
+                        let dragging = gestures.with(|g| g.borrow().dragging_left);
+                        let core_col = if dragging {
+                            Color::rgba(0.28, 0.72, 1.0, 0.98)
+                        } else {
+                            Color::rgba(1.0, 1.0, 1.0, 0.96)
+                        };
                         Box(
                             Modifier::empty()
-                                .offset(sx - 3.0, sy - 3.0)
-                                .size(Size::new(6.0, 6.0))
-                                .background(Color::rgba(1.0, 1.0, 1.0, 0.92))
-                                .rounded_corners(3.0),
+                                .offset(sx - 6.0, sy - 6.0)
+                                .size(Size::new(12.0, 12.0))
+                                .background(Color::rgba(0.05, 0.06, 0.08, 0.85))
+                                .rounded_corners(6.0),
                             BoxSpec::new().content_alignment(Alignment::CENTER),
-                            || {},
+                            move || {
+                                Box(
+                                    Modifier::empty()
+                                        .size(Size::new(8.0, 8.0))
+                                        .background(core_col)
+                                        .rounded_corners(4.0),
+                                    BoxSpec::new().content_alignment(Alignment::CENTER),
+                                    || {},
+                                );
+                            },
                         );
                     }
 
@@ -1608,6 +1914,9 @@ fn ViewerScreen(
                         let codec = state.active_codec;
                         let hv = hud_visible.clone();
                         let rc_outer = region_cell.with(Clone::clone);
+                        let vs_outer = view_size.with(Clone::clone);
+                        let ds_outer = disp_size_cell.with(Clone::clone);
+                        let cc_outer = cursor_cell.with(Clone::clone);
                         let tool_outer = tool.clone();
                         let cur_outer = cursor.clone();
                         let kbd_outer = kbd_open.clone();
@@ -1628,6 +1937,9 @@ fn ViewerScreen(
                                     let name = name.clone();
                                     let hv = hv.clone();
                                     let rc_mid = rc_outer.clone();
+                                    let vs_mid = vs_outer.clone();
+                                    let ds_mid = ds_outer.clone();
+                                    let cc_mid = cc_outer.clone();
                                     let tool_mid = tool_outer.clone();
                                     let cur_mid = cur_outer.clone();
                                     let kbd_mid = kbd_outer.clone();
@@ -1671,6 +1983,9 @@ fn ViewerScreen(
                                             {
                                                 let h = h.clone();
                                                 let rc_hud = rc_mid.clone();
+                                                let vs_hud = vs_mid.clone();
+                                                let ds_hud = ds_mid.clone();
+                                                let cc_hud = cc_mid.clone();
                                                 let tool_hud = tool_mid.clone();
                                                 let cur_cur = cur_mid.clone();
                                                 let kbd_hud = kbd_mid.clone();
@@ -1739,8 +2054,24 @@ fn ViewerScreen(
                                                             .clickable({
                                                                 let hz = h.clone();
                                                                 let rc = rc_hud.clone();
+                                                                let vs = vs_hud.clone();
+                                                                let ds = ds_hud.clone();
+                                                                let cc = cc_hud.clone();
                                                                 move |_pt| {
-                                                                    let next = zoom_region_around(rc.get(), 0.5, 0.5, 0.6667);
+                                                                    let reg = rc.get();
+                                                                    let (vw, vh) = vs.get();
+                                                                    let (dw, dh) = ds.get();
+                                                                    let (cx, cy) = cc.get();
+                                                                    let ax = ((cx - reg.0) / reg.2.max(0.01)).clamp(0.1, 0.9);
+                                                                    let ay = ((cy - reg.1) / reg.3.max(0.01)).clamp(0.1, 0.9);
+                                                                    let next = zoom_region_fill(
+                                                                        reg,
+                                                                        ax,
+                                                                        ay,
+                                                                        0.6667,
+                                                                        dw / dh.max(1.0),
+                                                                        vw / vh.max(1.0),
+                                                                    );
                                                                     rc.set(next);
                                                                     hz.0.on_set_region(next.0, next.1, next.2, next.3);
                                                                 }
@@ -1762,20 +2093,50 @@ fn ViewerScreen(
                                                             .clickable({
                                                                 let hz = h.clone();
                                                                 let rc = rc_hud.clone();
+                                                                let vs = vs_hud.clone();
+                                                                let ds = ds_hud.clone();
+                                                                let cc = cc_hud.clone();
                                                                 let ts = tool_hud.clone();
                                                                 move |_pt| {
-                                                                    rc.set((0.0, 0.0, 1.0, 1.0));
-                                                                    hz.0.on_set_region(0.0, 0.0, 1.0, 1.0);
+                                                                    let reg = rc.get();
+                                                                    let zoomed = reg.2 < 0.99 || reg.3 < 0.99;
+                                                                    let (vw, vh) = vs.get();
+                                                                    let (dw, dh) = ds.get();
+                                                                    let disp_a = dw / dh.max(1.0);
+                                                                    let view_a = vw / vh.max(1.0);
+                                                                    let next = if !zoomed && view_a < disp_a * 0.85 {
+                                                                        // One-tap Fill: fill 100% of portrait phone screen height centered on cursor.
+                                                                        let (cx, cy) = cc.get();
+                                                                        let nw = (view_a / disp_a).clamp(0.08, 1.0);
+                                                                        sanitize_region(cx - nw * 0.5, cy - 0.5, nw, 1.0)
+                                                                    } else {
+                                                                        (0.0, 0.0, 1.0, 1.0)
+                                                                    };
+                                                                    rc.set(next);
+                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
                                                                     ts.set(ViewerTool::Pointer);
                                                                 }
                                                             }),
                                                         BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                format!("{zoom_factor:.1}x"),
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, zoom_factor > 1.02),
-                                                            );
+                                                        {
+                                                            let vs_lbl = vs_hud.clone();
+                                                            let ds_lbl = ds_hud.clone();
+                                                            move || {
+                                                                let (vw, vh) = vs_lbl.get();
+                                                                let (dw, dh) = ds_lbl.get();
+                                                                let lbl = if zoom_factor > 1.02 {
+                                                                    format!("{zoom_factor:.1}x")
+                                                                } else if (vw / vh.max(1.0)) < (dw / dh.max(1.0)) * 0.85 {
+                                                                    "Fill".to_owned()
+                                                                } else {
+                                                                    "1.0x".to_owned()
+                                                                };
+                                                                Text(
+                                                                    lbl,
+                                                                    Modifier::empty(),
+                                                                    text_style(10.0, Color::WHITE, zoom_factor > 1.02),
+                                                                );
+                                                            }
                                                         },
                                                     );
                                                     Box(
@@ -1786,8 +2147,24 @@ fn ViewerScreen(
                                                             .clickable({
                                                                 let hz = h.clone();
                                                                 let rc = rc_hud.clone();
+                                                                let vs = vs_hud.clone();
+                                                                let ds = ds_hud.clone();
+                                                                let cc = cc_hud.clone();
                                                                 move |_pt| {
-                                                                    let next = zoom_region_around(rc.get(), 0.5, 0.5, 1.5);
+                                                                    let reg = rc.get();
+                                                                    let (vw, vh) = vs.get();
+                                                                    let (dw, dh) = ds.get();
+                                                                    let (cx, cy) = cc.get();
+                                                                    let ax = ((cx - reg.0) / reg.2.max(0.01)).clamp(0.1, 0.9);
+                                                                    let ay = ((cy - reg.1) / reg.3.max(0.01)).clamp(0.1, 0.9);
+                                                                    let next = zoom_region_fill(
+                                                                        reg,
+                                                                        ax,
+                                                                        ay,
+                                                                        1.6,
+                                                                        dw / dh.max(1.0),
+                                                                        vw / vh.max(1.0),
+                                                                    );
                                                                     rc.set(next);
                                                                     hz.0.on_set_region(next.0, next.1, next.2, next.3);
                                                                 }
@@ -2084,4 +2461,30 @@ fn ViewerScreen(
             );
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_phone_zoom_fills_full_screen_at_square_pixels() {
+        let disp_aspect = 16.0 / 9.0;
+        let view_aspect = 440.0 / 956.0;
+        // Zooming in 4x on a portrait phone must expand vertical fraction to match full phone height
+        // so the resulting ROI aspect equals the phone screen's aspect ratio (zero letterboxing).
+        let r = zoom_region_fill((0.0, 0.0, 1.0, 1.0), 0.5, 0.5, 4.0, disp_aspect, view_aspect);
+        let roi_aspect = (r.2 * disp_aspect) / r.3;
+        assert!(
+            (roi_aspect - view_aspect).abs() < 0.02,
+            "expected roi_aspect≈{view_aspect:.3}, got {roi_aspect:.3} for {r:?}"
+        );
+        // Zooming deeper (8x) keeps filling 100% of the portrait screen height & width.
+        let r2 = zoom_region_fill(r, 0.5, 0.5, 2.0, disp_aspect, view_aspect);
+        let roi_aspect2 = (r2.2 * disp_aspect) / r2.3;
+        assert!(
+            (roi_aspect2 - view_aspect).abs() < 0.02,
+            "expected deep zoom roi_aspect≈{view_aspect:.3}, got {roi_aspect2:.3} for {r2:?}"
+        );
+    }
 }

@@ -405,12 +405,17 @@ fn serve_session(
     session_active.store(true, Ordering::Release);
     let _active_guard = ActiveFlagGuard(session_active.clone());
 
+    let t_backend = Instant::now();
     let (mut capturer, mut injector, mut cursor) = open_native_backend(
         cfg.synthetic,
         cfg.synthetic_width,
         cfg.synthetic_height,
         max_fps.max(cfg.max_fps).clamp(1, 240),
     )?;
+    log::info!(
+        "session backend ready for '{client_name}' ({peer_tcp}) in {:.1} ms",
+        t_backend.elapsed().as_secs_f32() * 1000.0
+    );
     capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
     let displays = capturer.displays();
     let active_display = displays.first().cloned().ok_or("no displays available")?;
@@ -800,14 +805,69 @@ fn serve_session(
     let mut adaptive = AdaptiveController::new();
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
     let mut video_dims = (0u32, 0u32, WireVideoCodec::H264);
+    let mut last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)> = None;
     let mut frame_seq = 0u32;
     let mut pbuf = PacketBuf::new();
     let mut last_send = Instant::now() - Duration::from_secs(1);
 
+    let send_video_au = |au: &[u8],
+                         is_key: bool,
+                         cursor_baked: bool,
+                         wc: WireVideoCodec,
+                         width: u16,
+                         height: u16,
+                         fseq: u32,
+                         ack_seq: u32,
+                         t_cap: u64,
+                         t_enc: u64,
+                         udp_dst: SocketAddr,
+                         pbuf: &mut PacketBuf| {
+        let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
+        let frag_count = au.len().div_ceil(max_chunk).max(1);
+        let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
+        for idx in 0..frag_count {
+            let off = idx * max_chunk;
+            let end = (off + max_chunk).min(au.len());
+            let mut flags = 0;
+            if is_key {
+                flags |= video_flags::KEYFRAME;
+            }
+            if cursor_baked {
+                flags |= video_flags::CURSOR_BAKED;
+            }
+            let hdr = VideoHeader {
+                flags,
+                codec: wc,
+                frame_seq: fseq,
+                width,
+                height,
+                total_len: au.len() as u32,
+                frag_offset: off as u32,
+                ack_input_seq: ack_seq,
+                t_capture_ns: t_cap,
+                t_encode_ns: t_enc,
+                frag_index: idx as u16,
+                frag_count: frag_count as u16,
+            };
+            pkt.resize(VIDEO_HEADER_LEN, 0);
+            let hslice: &mut [u8; VIDEO_HEADER_LEN] =
+                (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
+            hdr.encode(hslice);
+            pkt.extend_from_slice(&au[off..end]);
+            if udp_tx.seal(&pkt, pbuf).is_ok() {
+                let _ = udp.send_to(pbuf.datagram(), udp_dst);
+            }
+            // Gently pace large IDR bursts so Wi-Fi RX buffers never tail-drop initial keyframes.
+            if frag_count > 16 && idx % 8 == 7 {
+                thread::sleep(Duration::from_micros(60));
+            }
+        }
+    };
+
     while !session_done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
         let target = *peer_udp.lock();
         let Some(udp_dst) = target else {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(2));
             continue;
         };
 
@@ -849,6 +909,31 @@ fn serve_session(
         }
 
         let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
+            // Static desktop: if the viewer asked for a keyframe (or lost part of the first IDR),
+            // immediately retransmit the cached IDR so the screen never stalls waiting for motion.
+            if force_key.load(Ordering::Acquire)
+                && let Some((ref au, w, h, wc, baked)) = last_idr
+            {
+                force_key.store(false, Ordering::Release);
+                frame_seq = frame_seq.wrapping_add(1);
+                let now = now_ns();
+                let ack_seq = last_input_seq.load(Ordering::Acquire);
+                send_video_au(
+                    au,
+                    true,
+                    baked,
+                    wc,
+                    w,
+                    h,
+                    frame_seq,
+                    ack_seq,
+                    now,
+                    now,
+                    udp_dst,
+                    &mut pbuf,
+                );
+                last_send = Instant::now();
+            }
             continue;
         };
         let force = force_key.swap(false, Ordering::AcqRel);
@@ -906,41 +991,28 @@ fn serve_session(
                     Ok(Some((au, is_key))) => {
                         let t_enc = now_ns();
                         frame_seq = frame_seq.wrapping_add(1);
-                        let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
-                        let frag_count = au.len().div_ceil(max_chunk).max(1);
-                        let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
-                        for idx in 0..frag_count {
-                            let off = idx * max_chunk;
-                            let end = (off + max_chunk).min(au.len());
-                            let mut flags = 0;
-                            if is_key {
-                                flags |= video_flags::KEYFRAME;
-                            }
-                            if frame.cursor_baked {
-                                flags |= video_flags::CURSOR_BAKED;
-                            }
-                            let hdr = VideoHeader {
-                                flags,
-                                codec: wc,
-                                frame_seq,
-                                width: frame.width as u16,
-                                height: frame.height as u16,
-                                total_len: au.len() as u32,
-                                frag_offset: off as u32,
-                                ack_input_seq: ack_seq,
-                                t_capture_ns: frame.t_capture_ns,
-                                t_encode_ns: t_enc,
-                                frag_index: idx as u16,
-                                frag_count: frag_count as u16,
-                            };
-                            pkt.resize(VIDEO_HEADER_LEN, 0);
-                            let hslice: &mut [u8; VIDEO_HEADER_LEN] =
-                                (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
-                            hdr.encode(hslice);
-                            pkt.extend_from_slice(&au[off..end]);
-                            if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
-                                let _ = udp.send_to(pbuf.datagram(), udp_dst);
-                            }
+                        send_video_au(
+                            &au,
+                            is_key,
+                            frame.cursor_baked,
+                            wc,
+                            frame.width as u16,
+                            frame.height as u16,
+                            frame_seq,
+                            ack_seq,
+                            frame.t_capture_ns,
+                            t_enc,
+                            udp_dst,
+                            &mut pbuf,
+                        );
+                        if is_key {
+                            last_idr = Some((
+                                au,
+                                frame.width as u16,
+                                frame.height as u16,
+                                wc,
+                                frame.cursor_baked,
+                            ));
                         }
                         sent_video = true;
                         last_send = Instant::now();

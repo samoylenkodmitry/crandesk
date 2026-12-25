@@ -88,10 +88,13 @@ pub fn local_hostname() -> String {
             }
         }
     }
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "crandesk-node".into())
+    #[cfg(not(target_os = "ios"))]
+    {
+        std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "crandesk-node".into())
+    }
 }
 
 /// Queries the local `tailscale` CLI (when installed on macOS/Linux) for online peer IPs.

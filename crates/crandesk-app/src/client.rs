@@ -8,7 +8,7 @@ use crandesk_core::{
 };
 use crandesk_proto::{
     ClockSync, DEFAULT_PORT, Identity, caps,
-    discovery::{local_candidates, probe_direct},
+    discovery::local_candidates,
     message::{CandidateAddr, CodecMode, ControlMsg, InputAction, PathKind},
     now_ns,
     session::{ControlTx, DatagramTx, client_handshake, tune_udp},
@@ -53,6 +53,7 @@ pub struct ViewerShared {
     pub dirty_patches: Vec<DirtyPatch>,
     pub frame_gen: u64,
     pub cursor_norm: (f32, f32),
+    pub cursor_disp: (f32, f32),
     pub cursor_visible: bool,
     pub has_video_frame: bool,
     pub incoming_clipboard: Option<String>,
@@ -75,6 +76,7 @@ impl Default for ViewerShared {
             dirty_patches: Vec::new(),
             frame_gen: 0,
             cursor_norm: (0.5, 0.5),
+            cursor_disp: (0.5, 0.5),
             cursor_visible: false,
             has_video_frame: false,
             incoming_clipboard: None,
@@ -108,40 +110,25 @@ impl ViewerSession {
         shared: Arc<Mutex<ViewerShared>>,
     ) -> Result<Self, String> {
         let addr = parse_endpoint(endpoint)?;
-        // Keep explicit loopback endpoints strictly local; otherwise gather peer LAN/TB/Tailscale routes.
+        // Connect TCP directly to the user's chosen/discovered endpoint first (zero pre-probe
+        // delay and never stalls behind unreachable 169.254 link-local interfaces).
+        // Extra candidates from HostWelcome are raced asynchronously over UDP afterwards.
         let mut candidates = vec![CandidateAddr {
             ip: addr.ip(),
             port: addr.port(),
             kind: PathKind::classify_ip(addr.ip()),
         }];
-        if !addr.ip().is_loopback() {
-            if let Some((_src, ans)) = probe_direct(addr, Duration::from_millis(250)) {
-                for c in ans.candidates {
-                    if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
-                        candidates.push(c);
-                    }
-                }
-            }
-            candidates.sort_by_key(|c| c.kind);
-        }
 
-        // Connect TCP control to the first reachable direct candidate.
-        let mut connected_tcp = None;
-        let mut last_err = String::from("no reachable endpoint");
-        for c in &candidates {
-            let ca = SocketAddr::new(c.ip, c.port);
-            match TcpStream::connect_timeout(&ca, Duration::from_secs(3)) {
-                Ok(s) => {
-                    connected_tcp = Some((s, ca, c.kind));
-                    break;
-                }
-                Err(e) => last_err = format!("{ca}: {e}"),
-            }
-        }
-        let (stream, tcp_addr, tcp_kind) = connected_tcp.ok_or(last_err)?;
+        let tcp_kind = PathKind::classify_ip(addr.ip());
+        let tcp_addr = addr;
+        let stream = TcpStream::connect_timeout(&tcp_addr, Duration::from_secs(3))
+            .map_err(|e| format!("{tcp_addr}: {e}"))?;
 
         let mut sess = client_handshake(stream, identity, Duration::from_secs(5))
             .map_err(|e| format!("handshake: {e}"))?;
+        if !addr.ip().is_loopback() && sess.info.peer_key == identity.public_key() {
+            return Err("Cannot connect to this device itself.".into());
+        }
 
         let client_nonce = cranvr_proto::identity::random_bytes().map_err(|e| e.to_string())?;
         sess.ctrl_tx
@@ -256,6 +243,22 @@ impl ViewerSession {
                 }
             }
         };
+
+        // Fire the first UDP probe synchronously to `tcp_addr` right away so the host locks
+        // `peer_udp` and sends the initial IDR frame in <2 ms without waiting for thread startup.
+        {
+            let mut pbuf = PacketBuf::new();
+            let probe = Probe {
+                seq: 0,
+                path_tag: 0,
+                t0_ns: now_ns(),
+            };
+            let mut raw = [0u8; PROBE_LEN];
+            probe.encode(&mut raw);
+            if udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                let _ = udp.send_to(pbuf.datagram(), tcp_addr);
+            }
+        }
 
         // Thread 1: UDP probe loop (races LAN/TB/Tailscale paths and keeps NAT/firewall open).
         let stop_probe = stop.clone();
@@ -450,8 +453,9 @@ impl ViewerSession {
                                         let mut sh = shared_rx.lock();
                                         let (dw, dh) = sh.display_size;
                                         let (rx, ry, rw, rh) = sh.region;
-                                        let fx = c.x as f32 / dw.max(1) as f32;
-                                        let fy = c.y as f32 / dh.max(1) as f32;
+                                        let fx = (c.x as f32 / dw.max(1) as f32).clamp(0.0, 1.0);
+                                        let fy = (c.y as f32 / dh.max(1) as f32).clamp(0.0, 1.0);
+                                        sh.cursor_disp = (fx, fy);
                                         sh.cursor_norm = (
                                             (fx - rx) / rw.max(0.001),
                                             (fy - ry) / rh.max(0.001),
@@ -711,7 +715,10 @@ impl ViewerSession {
         if let InputAction::PointerMoveAbs { x, y } = action {
             let mut sh = self.shared.lock();
             let (rx, ry, rw, rh) = sh.region;
-            sh.cursor_norm = ((x - rx) / rw.max(0.001), (y - ry) / rh.max(0.001));
+            let fx = x.clamp(0.0, 1.0);
+            let fy = y.clamp(0.0, 1.0);
+            sh.cursor_disp = (fx, fy);
+            sh.cursor_norm = ((fx - rx) / rw.max(0.001), (fy - ry) / rh.max(0.001));
             sh.cursor_visible = true;
         }
         let mut raw = Vec::with_capacity(64);

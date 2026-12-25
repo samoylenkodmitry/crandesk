@@ -215,7 +215,9 @@ impl MacCapturer {
     ) -> (u32, u32) {
         let rw = (region.2 as f64 * phys_w as f64).max(320.0);
         let rh = (region.3 as f64 * phys_h as f64).max(180.0);
-        let scale = (max_w as f64 / rw).min(1.0);
+        // Cap both width and height to `max_w` so tall portrait crops on Retina/6K displays
+        // keep exact aspect ratio and fast hardware VideoToolbox encode.
+        let scale = (max_w as f64 / rw).min(max_w as f64 / rh).min(1.0);
         // Quantize to multiples of 16 so panning keeps encoder dimensions constant (no IDR stall).
         let w = (((rw * scale).round() as u32).max(320) + 8) & !15;
         let h = (((rh * scale).round() as u32).max(180) + 8) & !15;

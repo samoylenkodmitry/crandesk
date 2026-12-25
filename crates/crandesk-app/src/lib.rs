@@ -214,7 +214,6 @@ impl AppController {
             prev.disconnect();
         }
         let id = self.identity.clone();
-        let self_fp = fingerprint(&self.identity.public_key());
         let name = self.self_name.clone();
         let shared = self.shared.clone();
         let session = self.session.clone();
@@ -227,10 +226,7 @@ impl AppController {
                         || local_candidates(DEFAULT_PORT)
                             .iter()
                             .any(|c| c.ip == addr.ip());
-                    let is_self_fp = !is_local
-                        && probe_direct(addr, Duration::from_millis(250))
-                            .is_some_and(|(_, ans)| ans.fingerprint == self_fp);
-                    if is_local || is_self_fp {
+                    if is_local {
                         shared.lock().status_line =
                             "Cannot connect to this device itself.".into();
                         return;
@@ -328,6 +324,8 @@ impl DeskUiHost for AppController {
             active_addr: sh.active_addr.clone(),
             active_codec: sh.active_codec,
             frame_size: sh.frame_size,
+            display_size: sh.display_size,
+            cursor_disp: sh.cursor_disp,
             region: sh.region,
             stats: sh.stats,
             status_line: sh.status_line.clone(),
