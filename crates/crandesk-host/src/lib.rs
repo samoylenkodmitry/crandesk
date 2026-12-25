@@ -44,14 +44,52 @@ impl CapturedFrame {
     }
 
     /// Materializes CPU `pixels` from the native GPU buffer on demand (only needed for Tile mode).
+    /// Handles both `32BGRA` and transitional `420f` (NV12 full-range) ScreenCaptureKit frames.
     pub fn ensure_pixels(&mut self) {
         #[cfg(target_os = "macos")]
         if self.pixels.is_empty()
             && let Some(ref pb) = self.native_pb
-            && let Some(copied) = pb.with_pixels(|data, stride| (stride, data.to_vec()))
         {
-            self.stride = copied.0;
-            self.pixels = copied.1;
+            const K_420F: u32 = 0x3432_3066;
+            #[link(name = "CoreVideo", kind = "framework")]
+            unsafe extern "C" {
+                fn CVPixelBufferGetPixelFormatType(buf: *mut std::ffi::c_void) -> u32;
+            }
+            let fmt = unsafe { CVPixelBufferGetPixelFormatType(pb.raw() as *mut std::ffi::c_void) };
+            if fmt == K_420F {
+                let (w, h) = (self.width as usize, self.height as usize);
+                if let Some(bgra) = pb.with_planes(|y_plane, y_stride, uv_plane, uv_stride| {
+                    let mut out = vec![0u8; w * h * 4];
+                    for row in 0..h {
+                        let yr = &y_plane[row * y_stride..];
+                        let uvr = &uv_plane[(row / 2) * uv_stride..];
+                        let dst = &mut out[row * w * 4..(row + 1) * w * 4];
+                        for col in 0..w {
+                            let y = yr[col] as i32;
+                            let cb = uvr[(col & !1)] as i32 - 128;
+                            let cr = uvr[(col & !1) + 1] as i32 - 128;
+                            // Full-range BT.709 integer approximation.
+                            let r = (y + ((403 * cr) >> 8)).clamp(0, 255) as u8;
+                            let g = (y - ((48 * cb + 120 * cr) >> 8)).clamp(0, 255) as u8;
+                            let b = (y + ((475 * cb) >> 8)).clamp(0, 255) as u8;
+                            let di = col * 4;
+                            dst[di] = b;
+                            dst[di + 1] = g;
+                            dst[di + 2] = r;
+                            dst[di + 3] = 255;
+                        }
+                    }
+                    out
+                }) {
+                    self.stride = w * 4;
+                    self.is_bgra = true;
+                    self.pixels = bgra;
+                }
+            } else if let Some(copied) = pb.with_pixels(|data, stride| (stride, data.to_vec())) {
+                self.stride = copied.0;
+                self.is_bgra = true;
+                self.pixels = copied.1;
+            }
         }
     }
 }
@@ -71,6 +109,7 @@ pub struct CursorBitmapData {
 pub trait ScreenCapturer: Send {
     fn displays(&self) -> Vec<DisplayInfo>;
     fn select_display(&mut self, index: u8) -> Result<(), String>;
+    fn set_prefer_yuv(&mut self, _yuv: bool) {}
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 

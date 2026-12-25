@@ -101,7 +101,7 @@ mod macos_vt {
                 full_range: true,
                 strict_rate: false,
                 key_every: Some(Duration::from_secs(2)),
-                max_qp: Some(24),
+                max_qp: Some(22),
                 real_time: true,
                 chroma_location: ChromaLocation::Left,
                 bit_depth: BitDepth::Eight,

@@ -25,6 +25,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
+const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,6 +180,10 @@ fn find_display(id: Option<u32>) -> Result<(Retained<SCDisplay>, u32), String> {
 
 pub struct MacCapturer {
     display_info: DisplayInfo,
+    cap_w: u32,
+    cap_h: u32,
+    fps: u32,
+    prefer_yuv: bool,
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
@@ -188,6 +193,29 @@ pub struct MacCapturer {
 unsafe impl Send for MacCapturer {}
 
 impl MacCapturer {
+    fn make_config(cap_w: u32, cap_h: u32, fps: u32, prefer_yuv: bool) -> Retained<SCStreamConfiguration> {
+        let cfg = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            cfg.setWidth(cap_w as usize);
+            cfg.setHeight(cap_h as usize);
+            cfg.setPixelFormat(if prefer_yuv {
+                K_CV_PIXEL_FORMAT_420_FULL
+            } else {
+                K_CV_PIXEL_FORMAT_32BGRA
+            });
+            cfg.setQueueDepth(2);
+            cfg.setShowsCursor(false);
+            let frame_time = CMTime {
+                value: 1,
+                timescale: fps.clamp(1, 240) as i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            };
+            cfg.setMinimumFrameInterval(frame_time);
+        }
+        cfg
+    }
+
     pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
         let (sc_disp, disp_id) = find_display(display_id)?;
         let width = unsafe { sc_disp.width() } as u32;
@@ -199,9 +227,15 @@ impl MacCapturer {
             1000
         };
 
-        // Keep default cap at native logical size (up to 1920x1080 or display) to match bandwidth.
-        let cap_w = width.min(2560);
-        let cap_h = ((height as u64 * cap_w as u64) / width.max(1) as u64) as u32;
+        let max_w = std::env::var("CRANDESK_MAX_WIDTH")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v >= 640)
+            .unwrap_or(2560);
+        // Even dimensions are required for 4:2:0 (`420f`) VideoToolbox zero-copy capture.
+        let cap_w = width.min(max_w) & !1;
+        let cap_h = (((height as u64 * cap_w as u64) / width.max(1) as u64) as u32) & !1;
+        let prefer_yuv = true;
 
         let empty: Retained<NSArray<objc2_screen_capture_kit::SCWindow>> = NSArray::new();
         let filter = unsafe {
@@ -211,21 +245,7 @@ impl MacCapturer {
                 &empty,
             )
         };
-        let cfg = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            cfg.setWidth(cap_w as usize);
-            cfg.setHeight(cap_h as usize);
-            cfg.setPixelFormat(K_CV_PIXEL_FORMAT_32BGRA);
-            cfg.setQueueDepth(2);
-            cfg.setShowsCursor(false);
-            let frame_time = CMTime {
-                value: 1,
-                timescale: fps.clamp(1, 240) as i32,
-                flags: CMTimeFlags::Valid,
-                epoch: 0,
-            };
-            cfg.setMinimumFrameInterval(frame_time);
-        }
+        let cfg = Self::make_config(cap_w, cap_h, fps, prefer_yuv);
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let output = Output::new(slot.clone());
@@ -267,6 +287,10 @@ impl MacCapturer {
                 scale_milli,
                 primary: true,
             },
+            cap_w,
+            cap_h,
+            fps,
+            prefer_yuv,
             stream,
             _output: output,
             slot,
@@ -293,6 +317,19 @@ impl ScreenCapturer for MacCapturer {
         Ok(())
     }
 
+    fn set_prefer_yuv(&mut self, yuv: bool) {
+        if self.prefer_yuv == yuv {
+            return;
+        }
+        self.prefer_yuv = yuv;
+        let cfg = Self::make_config(self.cap_w, self.cap_h, self.fps, yuv);
+        let handler = RcBlock::new(|_err: *mut NSError| {});
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&cfg, Some(&handler));
+        }
+    }
+
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
         let (lock, cv) = &*self.slot;
         let mut guard = lock.lock();
@@ -317,7 +354,7 @@ impl ScreenCapturer for MacCapturer {
                 CVPixelBufferGetHeight(raw) as u32,
             )
         };
-        if w == 0 || h == 0 || stride == 0 {
+        if w == 0 || h == 0 {
             return Ok(None);
         }
         // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`.

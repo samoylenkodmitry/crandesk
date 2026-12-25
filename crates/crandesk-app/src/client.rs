@@ -260,6 +260,111 @@ impl ViewerSession {
             })
             .map_err(|e| format!("spawn probe: {e}"))?;
 
+        // Dedicated hardware video decode thread so UDP receive & RTT probes never stall.
+        struct VideoJob {
+            codec: crandesk_proto::message::WireVideoCodec,
+            width: u32,
+            height: u32,
+            is_key: bool,
+            au: Vec<u8>,
+            frame_seq: u32,
+            ack_input_seq: u32,
+            t_capture_ns: u64,
+            t_encode_ns: u64,
+            latest_rtt_ns: u64,
+        }
+        let (vdec_tx, vdec_rx) = std::sync::mpsc::channel::<VideoJob>();
+        let vdec_shared = shared.clone();
+        let vdec_hist = hist.clone();
+        let vdec_in_times = input_times.clone();
+        let vdec_bc = bytes_counter.clone();
+        let vdec_stop = stop.clone();
+        let vdec_udp = udp.clone();
+        let vdec_udp_tx = udp_tx.clone();
+        let vdec_target = active_target.clone();
+        thread::Builder::new()
+            .name("crandesk-client-vdec".into())
+            .spawn(move || {
+                let mut vdec = crate::video_dec::LowLatencyDecoder::new();
+                let mut pbuf = PacketBuf::new();
+                let mut last_fb = Instant::now();
+                let mut need_idr = false;
+                while !vdec_stop.load(Ordering::Acquire) {
+                    let Ok(job) = vdec_rx.recv_timeout(Duration::from_millis(50)) else {
+                        continue;
+                    };
+                    if need_idr && !job.is_key {
+                        continue;
+                    }
+                    if job.is_key {
+                        need_idr = false;
+                    }
+                    let t_dec0 = now_ns();
+                    let maybe_new_queue = match vdec.submit(
+                        job.codec,
+                        job.width,
+                        job.height,
+                        job.is_key,
+                        &job.au,
+                        job.frame_seq as u64,
+                    ) {
+                        Ok(q) => q,
+                        Err(e) => {
+                            log::warn!("hardware video decode error: {e}");
+                            need_idr = true;
+                            if last_fb.elapsed() > Duration::from_millis(120) {
+                                let fb = Feedback {
+                                    last_complete_frame: job.frame_seq,
+                                    request_keyframe: true,
+                                    lost_packets: 1,
+                                };
+                                let mut raw = [0u8; FEEDBACK_LEN];
+                                fb.encode(&mut raw);
+                                if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                    let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
+                                }
+                                last_fb = Instant::now();
+                            }
+                            None
+                        }
+                    };
+                    let t_dec1 = now_ns();
+                    let mut sh = vdec_shared.lock();
+                    sh.frame_size = (job.width, job.height);
+                    if let Some(q) = maybe_new_queue {
+                        sh.video_frames = Some(q);
+                    }
+                    sh.has_video_frame = true;
+                    sh.frame_gen += 1;
+                    let enc_ns = job.t_encode_ns.saturating_sub(job.t_capture_ns);
+                    let dec_ns = t_dec1.saturating_sub(t_dec0);
+                    let one_way = job.latest_rtt_ns / 2;
+                    let e2e_ns = vdec_in_times
+                        .lock()
+                        .remove(&job.ack_input_seq)
+                        .map(|t_in| t_dec1.saturating_sub(t_in))
+                        .unwrap_or(one_way + enc_ns + dec_ns);
+                    let mut h = vdec_hist.lock();
+                    h.push(job.latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
+                    let mut bc = vdec_bc.lock();
+                    bc.2 += 1;
+                    let secs = bc.0.elapsed().as_secs_f32();
+                    if secs >= 0.25 || sh.stats.samples == 1 {
+                        let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
+                        let mbps = if secs > 0.001 {
+                            (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
+                        } else {
+                            0.0
+                        };
+                        sh.stats = h.snapshot(fps, mbps);
+                        if secs >= 0.25 {
+                            *bc = (Instant::now(), 0, 0);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn vdec: {e}"))?;
+
         // Thread 2: UDP media/probe/cursor receive loop.
         let udp_r = udp.clone();
         let udp_tx_fb = udp_tx.clone();
@@ -278,7 +383,6 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut asm = TilePacketAssembler::new();
                 let mut dec = TileDecoder::new();
-                let mut vdec = crate::video_dec::LowLatencyDecoder::new();
                 let mut video_asm: HashMap<u32, (VideoHeader, Vec<Option<Vec<u8>>>, usize)> =
                     HashMap::new();
                 let mut latest_rtt_ns = 0u64;
@@ -422,54 +526,18 @@ impl ViewerSession {
                                                 au.extend_from_slice(&p);
                                             }
                                             let is_key = hdr.flags & crandesk_proto::wire::video_flags::KEYFRAME != 0;
-                                            let t_dec0 = now_ns();
-                                            let maybe_new_queue = match vdec.submit(
-                                                hdr.codec,
-                                                hdr.width as u32,
-                                                hdr.height as u32,
+                                            let _ = vdec_tx.send(VideoJob {
+                                                codec: hdr.codec,
+                                                width: hdr.width as u32,
+                                                height: hdr.height as u32,
                                                 is_key,
-                                                &au,
-                                                hdr.frame_seq as u64,
-                                            ) {
-                                                Ok(q) => q,
-                                                Err(e) => {
-                                                    log::warn!("hardware video decode error: {e}");
-                                                    None
-                                                }
-                                            };
-                                            let t_dec1 = now_ns();
-                                            let mut sh = shared_rx.lock();
-                                            sh.frame_size = (hdr.width as u32, hdr.height as u32);
-                                            if let Some(q) = maybe_new_queue {
-                                                sh.video_frames = Some(q);
-                                            }
-                                            sh.has_video_frame = true;
-                                            sh.frame_gen += 1;
-                                            let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
-                                            let dec_ns = t_dec1.saturating_sub(t_dec0);
-                                            let one_way = latest_rtt_ns / 2;
-                                            let e2e_ns = in_times_rx
-                                                .lock()
-                                                .remove(&hdr.ack_input_seq)
-                                                .map(|t_in| t_dec1.saturating_sub(t_in))
-                                                .unwrap_or(one_way + enc_ns + dec_ns);
-                                            let mut h = hist_rx.lock();
-                                            h.push(latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
-                                            let mut bc = bc_rx.lock();
-                                            bc.2 += 1;
-                                            let secs = bc.0.elapsed().as_secs_f32();
-                                            if secs >= 0.25 || sh.stats.samples == 1 {
-                                                let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
-                                                let mbps = if secs > 0.001 {
-                                                    (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
-                                                } else {
-                                                    0.0
-                                                };
-                                                sh.stats = h.snapshot(fps, mbps);
-                                                if secs >= 0.25 {
-                                                    *bc = (Instant::now(), 0, 0);
-                                                }
-                                            }
+                                                au,
+                                                frame_seq: hdr.frame_seq,
+                                                ack_input_seq: hdr.ack_input_seq,
+                                                t_capture_ns: hdr.t_capture_ns,
+                                                t_encode_ns: hdr.t_encode_ns,
+                                                latest_rtt_ns,
+                                            });
                                             let min_keep = hdr.frame_seq.saturating_sub(6);
                                             let before = video_asm.len();
                                             video_asm.retain(|&s, _| s >= min_keep);

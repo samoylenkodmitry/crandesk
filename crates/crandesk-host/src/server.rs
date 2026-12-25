@@ -226,6 +226,7 @@ fn serve_session(
         cfg.synthetic_height,
         max_fps.max(cfg.max_fps).clamp(1, 240),
     )?;
+    capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
     let displays = capturer.displays();
     let active_display = displays.first().cloned().ok_or("no displays available")?;
 
@@ -476,6 +477,9 @@ fn serve_session(
 
         // 2. Pace capture to requested FPS ceiling.
         let (codec_mode, fps, br) = *pref_state.lock();
+        if codec_mode != pref_codec {
+            capturer.set_prefer_yuv(cfg.allow_video && codec_mode != CodecMode::Tiles);
+        }
         pref_codec = codec_mode;
         max_fps = fps;
         bitrate_bps = br;
