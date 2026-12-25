@@ -100,20 +100,22 @@ impl ViewerSession {
         shared: Arc<Mutex<ViewerShared>>,
     ) -> Result<Self, String> {
         let addr = parse_endpoint(endpoint)?;
-        // Try unicast discovery first to gather all peer candidates (TB/LAN/Tailscale).
+        // Keep explicit loopback endpoints strictly local; otherwise gather peer LAN/TB/Tailscale routes.
         let mut candidates = vec![CandidateAddr {
             ip: addr.ip(),
             port: addr.port(),
             kind: PathKind::classify_ip(addr.ip()),
         }];
-        if let Some((_src, ans)) = probe_direct(addr, Duration::from_millis(250)) {
-            for c in ans.candidates {
-                if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
-                    candidates.push(c);
+        if !addr.ip().is_loopback() {
+            if let Some((_src, ans)) = probe_direct(addr, Duration::from_millis(250)) {
+                for c in ans.candidates {
+                    if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
+                        candidates.push(c);
+                    }
                 }
             }
+            candidates.sort_by_key(|c| c.kind);
         }
-        candidates.sort_by_key(|c| c.kind);
 
         // Connect TCP control to the first reachable direct candidate.
         let mut connected_tcp = None;
@@ -164,9 +166,11 @@ impl ViewerSession {
             other => return Err(format!("expected SessionReady, got {other:?}")),
         }
 
-        for c in host_cands {
-            if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
-                candidates.push(c);
+        if !addr.ip().is_loopback() {
+            for c in host_cands {
+                if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
+                    candidates.push(c);
+                }
             }
         }
 
@@ -286,6 +290,7 @@ impl ViewerSession {
                                 bc.1 += n as u64;
                             }
                             let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
+                                log::warn!("udp_rx.open failed (len={n})");
                                 continue;
                             };
                             if plain.is_empty() {
@@ -338,9 +343,15 @@ impl ViewerSession {
                                             );
                                             let decoded = dec.decode_into_rgba(&hdr, &payload, &mut fb);
                                             sh.latest_frame = fb;
+                                            if let Err(ref e) = decoded {
+                                                log::warn!("tile decode err: {e:?}");
+                                            }
                                             if let Ok(rgba) = decoded {
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
+                                                if sh.dirty_patches.len() > 2048 {
+                                                    sh.dirty_patches.clear();
+                                                }
                                                 sh.dirty_patches.push(DirtyPatch {
                                                     frame_w: hdr.frame_w as u32,
                                                     frame_h: hdr.frame_h as u32,
@@ -365,17 +376,24 @@ impl ViewerSession {
                                                     let mut bc = bc_rx.lock();
                                                     bc.2 += 1;
                                                     let secs = bc.0.elapsed().as_secs_f32();
-                                                    if secs >= 0.25 {
-                                                        let fps = bc.2 as f32 / secs;
-                                                        let mbps = (bc.1 as f32 * 8.0) / (secs * 1_000_000.0);
+                                                    if secs >= 0.25 || sh.stats.samples == 0 || bc.2 == 1 {
+                                                        let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
+                                                        let mbps = if secs > 0.001 {
+                                                            (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
+                                                        } else {
+                                                            0.0
+                                                        };
                                                         sh.stats = h.snapshot(fps, mbps);
-                                                        *bc = (Instant::now(), 0, 0);
+                                                        if secs >= 0.25 {
+                                                            *bc = (Instant::now(), 0, 0);
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                         Ok(None) => {}
-                                        Err(_) => {
+                                        Err(e) => {
+                                            log::warn!("tile asm err: {e:?}");
                                             if last_fb.elapsed() > Duration::from_millis(200) {
                                                 let fb = Feedback {
                                                     last_complete_frame: 0,
@@ -475,6 +493,9 @@ impl ViewerSession {
                         }
                         Ok(ControlMsg::Bye) => break,
                         Ok(_) => {}
+                        Err(crandesk_proto::session::SessionError::Proto(
+                            cranvr_proto::Error::Timeout,
+                        )) => {}
                         Err(crandesk_proto::session::SessionError::Io(e))
                             if matches!(
                                 e.kind(),
@@ -510,7 +531,8 @@ impl ViewerSession {
             times.insert(seq, t_in);
         }
         if let InputAction::PointerMoveAbs { x, y } = action {
-            let mut sh = self.shared.lock();
+            // Give the host a brief moment to print final stats cleanly and ensure we measure after initial probes.
+        let mut sh = self.shared.lock();
             sh.cursor_norm = (x, y);
             sh.cursor_visible = true;
         }

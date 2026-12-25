@@ -6,8 +6,8 @@ use crandesk_core::{
     AdaptiveController, DEFAULT_TILE_SIZE, StreamChoice, TileEncoder, TrustStore, packetize_tiles,
 };
 use crandesk_proto::{
-    Identity, MAX_UDP_PAYLOAD, caps,
-    discovery::{local_candidates, spawn_responder},
+    Identity, MAGIC, MAX_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
+    discovery::{Answer, Query, local_candidates},
     fingerprint, format_code,
     message::{CodecMode, ControlMsg, WireVideoCodec},
     now_ns,
@@ -78,9 +78,6 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
             0
         };
 
-    let _disc = spawn_responder(cfg.port, cfg.name.clone(), fp, host_caps, stop.clone())
-        .map_err(|e| format!("discovery bind failed on {}: {e}", cfg.port))?;
-
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
         .map_err(|e| format!("tcp bind failed on {}: {e}", cfg.port))?;
     listener
@@ -89,10 +86,42 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
 
     let udp = UdpSocket::bind(("0.0.0.0", cfg.port))
         .map_err(|e| format!("udp bind failed on {}: {e}", cfg.port))?;
+    let _ = udp.set_broadcast(true);
     tune_udp(&udp);
     udp.set_read_timeout(Some(Duration::from_millis(2)))
         .map_err(|e| format!("udp timeout: {e}"))?;
     let udp_shared = Arc::new(udp);
+
+    // Idle discovery responder sharing the single UDP socket whenever no session owns it.
+    let session_active = Arc::new(AtomicBool::new(false));
+    let disc_udp = udp_shared.clone();
+    let disc_stop = stop.clone();
+    let disc_active = session_active.clone();
+    let disc_name = cfg.name.clone();
+    let disc_port = cfg.port;
+    thread::Builder::new()
+        .name("crandesk-discovery".into())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            while !disc_stop.load(Ordering::Acquire) {
+                if disc_active.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                match disc_udp.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        reply_if_discovery(&disc_udp, &buf[..n], src, disc_port, &disc_name, fp, host_caps);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn discovery: {e}"))?;
 
     let stop_accept = stop.clone();
     let cfg_clone = cfg.clone();
@@ -110,16 +139,19 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                     Ok((stream, addr)) => {
                         let _ = stream.set_nonblocking(false);
                         log::info!("incoming viewer from {addr}");
+                        session_active.store(true, Ordering::Release);
                         if let Err(e) = serve_session(
                             stream,
                             addr,
                             &cfg_clone,
                             &udp_shared,
                             host_caps,
+                            fp,
                             &stop_accept,
                         ) {
                             log::warn!("session from {addr} ended: {e}");
                         }
+                        session_active.store(false, Ordering::Release);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -136,12 +168,40 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     Ok(RunningHost { port, fingerprint: fp, stop })
 }
 
+fn reply_if_discovery(
+    udp: &UdpSocket,
+    packet: &[u8],
+    src: SocketAddr,
+    port: u16,
+    name: &str,
+    fp: [u8; 8],
+    caps: u32,
+) -> bool {
+    if packet.len() >= 15 && packet[..4] == MAGIC
+        && let Some(q) = Query::decode(packet)
+    {
+        let answer = Answer {
+            version: PROTOCOL_VERSION,
+            nonce: q.nonce,
+            port,
+            fingerprint: fp,
+            caps,
+            name: name.to_owned(),
+            candidates: local_candidates(port),
+        };
+        let _ = udp.send_to(&answer.encode(), src);
+        return true;
+    }
+    false
+}
+
 fn serve_session(
     stream: std::net::TcpStream,
     peer_tcp: SocketAddr,
     cfg: &HostConfig,
     udp: &Arc<UdpSocket>,
     host_caps: u32,
+    fp: [u8; 8],
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut sess = host_handshake(stream, &cfg.identity, Duration::from_secs(5))
@@ -244,6 +304,8 @@ fn serve_session(
     let force_key_udp = force_key.clone();
     let last_seq_udp = last_input_seq.clone();
     let disp_udp = display_state.clone();
+    let disc_name_s = cfg.name.clone();
+    let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
         .name("crandesk-host-udp".into())
         .spawn(move || {
@@ -252,6 +314,17 @@ fn serve_session(
             while !done_udp.load(Ordering::Acquire) && !stop_udp.load(Ordering::Acquire) {
                 match udp_rx_sock.recv_from(&mut buf) {
                     Ok((n, src)) => {
+                        if reply_if_discovery(
+                            &udp_rx_sock,
+                            &buf[..n],
+                            src,
+                            disc_port_s,
+                            &disc_name_s,
+                            fp,
+                            host_caps,
+                        ) {
+                            continue;
+                        }
                         let t1_ns = now_ns();
                         let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
                             continue;
@@ -350,6 +423,9 @@ fn serve_session(
                     }
                     Ok(ControlMsg::Bye) => break,
                     Ok(_) => {}
+                    Err(crandesk_proto::session::SessionError::Proto(
+                        cranvr_proto::Error::Timeout,
+                    )) => {}
                     Err(crandesk_proto::session::SessionError::Io(e))
                         if matches!(
                             e.kind(),
@@ -506,8 +582,12 @@ fn serve_session(
                 MAX_UDP_PAYLOAD,
             );
             for pkt in pkts {
-                if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
-                    let _ = udp.send_to(pbuf.datagram(), udp_dst);
+                if let Err(e) = udp_tx.seal(&pkt, &mut pbuf) {
+                    log::warn!("udp_tx.seal failed: {e}");
+                    continue;
+                }
+                if let Err(e) = udp.send_to(pbuf.datagram(), udp_dst) {
+                    log::warn!("udp.send_to failed (len={}): {e}", pbuf.datagram().len());
                 }
             }
             last_send = Instant::now();

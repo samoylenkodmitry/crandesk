@@ -157,11 +157,10 @@ fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
         step += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
-    let sh = shared.lock();
-    let s = sh.stats;
-    println!(
-        "{}",
-        serde_json::json!({
+    let (out, ) = {
+        let sh = shared.lock();
+        let s = sh.stats;
+        (serde_json::json!({
             "host": sh.connected_name,
             "path": sh.active_path.map(|p| p.label()),
             "addr": sh.active_addr,
@@ -178,7 +177,8 @@ fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
             "fps": s.fps,
             "mbps": s.mbps,
             "samples": s.samples,
-        })
-    );
+        }),)
+    };
+    println!("{out}");
     sess.disconnect();
 }

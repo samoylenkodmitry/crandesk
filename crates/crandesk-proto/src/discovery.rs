@@ -247,6 +247,15 @@ fn enumerate_os_candidates(port: u16) -> Vec<CandidateAddr> {
         {
             continue;
         }
+        // Skip unassigned APIPA 169.254.x.x addresses on non-bridge interfaces.
+        if let IpAddr::V4(v4) = ip
+            && v4.octets()[0] == 169
+            && v4.octets()[1] == 254
+            && !name.starts_with("bridge")
+            && !name.starts_with("thunderbolt")
+        {
+            continue;
+        }
         out.push(CandidateAddr { ip, port, kind });
     }
     unsafe { libc::freeifaddrs(ifa) };

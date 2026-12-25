@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct SharedCursor {
+    pub prev_x: i32,
+    pub prev_y: i32,
     pub x: i32,
     pub y: i32,
     pub seq: u32,
@@ -123,14 +125,28 @@ impl ScreenCapturer for SyntheticCapturer {
             }
         }
 
-        let (cx, cy, flash) = {
+        let (prev_cx, prev_cy, cx, cy, flash) = {
             let mut c = self.cursor.lock();
             let f = c.flash_frames > 0;
             if f {
                 c.flash_frames -= 1;
             }
-            (c.x.clamp(0, (w as i32) - 1) as usize, c.y.clamp(0, (h as i32) - 1) as usize, f)
+            let px = c.prev_x.clamp(0, (w as i32) - 1) as usize;
+            let py = c.prev_y.clamp(0, (h as i32) - 1) as usize;
+            let nx = c.x.clamp(0, (w as i32) - 1) as usize;
+            let ny = c.y.clamp(0, (h as i32) - 1) as usize;
+            c.prev_x = c.x;
+            c.prev_y = c.y;
+            (px, py, nx, ny, f)
         };
+        for dy in 0..12 {
+            let y = (prev_cy + dy).min(h - 1);
+            for dx in 0..12 {
+                let x = (prev_cx + dx).min(w - 1);
+                let off = y * stride + x * 4;
+                self.pixels[off..off + 4].copy_from_slice(&[18u8, 22, 28, 255]);
+            }
+        }
         let rect_col = if flash {
             [40u8, 120, 255, 255]
         } else {
@@ -146,13 +162,24 @@ impl ScreenCapturer for SyntheticCapturer {
             }
         }
 
+        let damage_rects = if self.frame_no == 1 {
+            None
+        } else {
+            Some(vec![
+                (prev_x as u32, 20, 32, 32),
+                (cur_x as u32, 20, 32, 32),
+                (prev_cx as u32, prev_cy as u32, 12, 12),
+                (cx as u32, cy as u32, 12, 12),
+            ])
+        };
+
         Ok(Some(CapturedFrame {
             width: self.width,
             height: self.height,
             stride,
             is_bgra: true,
             pixels: self.pixels.clone(),
-            damage_rects: None,
+            damage_rects,
             cursor_baked: false,
             t_capture_ns: now_ns(),
         }))
