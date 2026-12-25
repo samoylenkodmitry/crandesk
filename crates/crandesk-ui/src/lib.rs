@@ -310,6 +310,7 @@ struct GestureState {
     middle_panning: bool,
     /// Mobile MacBook-style tap + tap-hold + slide left-button drag lock.
     last_tap_up: Option<std::time::Instant>,
+    pending_drag: bool,
     dragging_left: bool,
 }
 
@@ -1044,12 +1045,17 @@ fn ViewerScreen(
     } else {
         (0.0, 0.0, 1.0, 1.0)
     };
-    let view_size = remember(|| std::cell::Cell::new((1280.0f32, 720.0f32)));
-    let frame_size_cell = remember(|| std::cell::Cell::new((1920.0f32, 1080.0f32)));
-    let disp_size_cell = remember(|| std::cell::Cell::new((1920.0f32, 1080.0f32)));
-    let region_cell = remember(|| std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32)));
-    let cursor_cell = remember(|| std::cell::Cell::new((0.5f32, 0.5f32)));
-    let sent_mods = remember(|| std::cell::Cell::new(0u8));
+    // IMPORTANT: wrap Cells in Rc so recomposition, pointer_input(()), and HUD buttons
+    // share the EXACT same live frame/display/region/cursor/modifier state (Cell::clone copies!).
+    let view_size = remember(|| std::rc::Rc::new(std::cell::Cell::new((1280.0f32, 720.0f32))));
+    let frame_size_cell =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new((1920.0f32, 1080.0f32))));
+    let disp_size_cell =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new((1920.0f32, 1080.0f32))));
+    let region_cell =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32))));
+    let cursor_cell = remember(|| std::rc::Rc::new(std::cell::Cell::new((0.5f32, 0.5f32))));
+    let sent_mods = remember(|| std::rc::Rc::new(std::cell::Cell::new(0u8)));
     frame_size_cell.with(|c| c.set((fw, fh)));
     disp_size_cell.with(|c| c.set((dw, dh)));
     region_cell.with(|c| c.set(initial_reg));
@@ -1305,6 +1311,7 @@ fn ViewerScreen(
                                                         }
 
                                                         if n == 2 {
+                                                            g.pending_drag = false;
                                                             if g.dragging_left {
                                                                 let (cx, cy) = cc.get();
                                                                 g.dragging_left = false;
@@ -1351,16 +1358,10 @@ fn ViewerScreen(
                                                             && let Some(prev_at) = g.last_tap_up.take()
                                                             && prev_at.elapsed() <= std::time::Duration::from_millis(380)
                                                         {
-                                                            // Second tap down soon after first tap: hold Left at current cursor
-                                                            // for MacBook tap-to-drag (or double-click if lifted without moving).
-                                                            let (cx, cy) = cc.get();
-                                                            g.dragging_left = true;
-                                                            h.0.on_input(InputAction::PointerButton {
-                                                                button: MouseButton::Left,
-                                                                pressed: true,
-                                                                x: cx,
-                                                                y: cy,
-                                                            });
+                                                            // Second tap down soon after first tap: wait to see whether
+                                                            // the user slides (fresh clickState=1 drag for windows/text)
+                                                            // or lifts without moving (real clickState=2 double-click).
+                                                            g.pending_drag = true;
                                                         }
                                                     }
                                                     PointerEventKind::Move => {
@@ -1533,6 +1534,16 @@ fn ViewerScreen(
                                                                         next.0, next.1, next.2, next.3,
                                                                     );
                                                                 } else if g.dragging_left || moved {
+                                                                    if g.pending_drag {
+                                                                        g.pending_drag = false;
+                                                                        g.dragging_left = true;
+                                                                        let (cur_x, cur_y) = cc.get();
+                                                                        h.0.on_input(InputAction::PointerDragStart {
+                                                                            button: MouseButton::Left,
+                                                                            x: cur_x,
+                                                                            y: cur_y,
+                                                                        });
+                                                                    }
                                                                     // Relative MacBook trackpad cursor: 0.75x..1.0x precision matching
                                                                     // finger travel on screen, gently boosting only on fast flicks.
                                                                     let step_x = event.position.x - prev_pos.x;
@@ -1586,7 +1597,25 @@ fn ViewerScreen(
                                                         }
                                                         if g.touches.is_empty() {
                                                             let (cx, cy) = cc.get();
-                                                            if g.dragging_left {
+                                                            if g.pending_drag {
+                                                                g.pending_drag = false;
+                                                                g.last_tap_up = None;
+                                                                if event.kind == PointerEventKind::Up {
+                                                                    // Second tap lifted without sliding: real double-click (clickState=2).
+                                                                    h.0.on_input(InputAction::PointerButton {
+                                                                        button: MouseButton::Left,
+                                                                        pressed: true,
+                                                                        x: cx,
+                                                                        y: cy,
+                                                                    });
+                                                                    h.0.on_input(InputAction::PointerButton {
+                                                                        button: MouseButton::Left,
+                                                                        pressed: false,
+                                                                        x: cx,
+                                                                        y: cy,
+                                                                    });
+                                                                }
+                                                            } else if g.dragging_left {
                                                                 g.dragging_left = false;
                                                                 g.last_tap_up = None;
                                                                 h.0.on_input(InputAction::PointerButton {

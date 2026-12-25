@@ -731,7 +731,10 @@ impl ViewerSession {
         // Mirror discrete state changes over TCP so keys/buttons never stick on loss.
         if matches!(
             action,
-            InputAction::PointerButton { .. } | InputAction::Key { .. } | InputAction::Text { .. }
+            InputAction::PointerButton { .. }
+                | InputAction::PointerDragStart { .. }
+                | InputAction::Key { .. }
+                | InputAction::Text { .. }
         ) {
             let _ = self.ctrl_tx.lock().send(&ControlMsg::ReliableInput {
                 seq,

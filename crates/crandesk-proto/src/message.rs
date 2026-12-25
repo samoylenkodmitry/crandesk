@@ -259,6 +259,13 @@ pub enum InputAction {
     },
     /// Direct UTF-8 text input (used by mobile soft keyboards and IMEs).
     Text { text: String },
+    /// Starts a fresh mouse drag at `(x, y)` with `clickState = 1` (never treated as a
+    /// double-click by macOS window titlebars when initiated via tap + tap-hold + drag).
+    PointerDragStart {
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    },
 }
 
 /// Reliable control messages carried over the sealed TCP stream.

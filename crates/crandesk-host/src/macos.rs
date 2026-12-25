@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
@@ -535,6 +537,7 @@ pub struct MacInput {
     pressed_mask: u8,
     held_mods: u8,
     click_state: i64,
+    last_pt: Option<CGPoint>,
     last_click: Option<(MouseButton, CGPoint, Instant)>,
 }
 
@@ -550,6 +553,7 @@ impl MacInput {
             pressed_mask: 0,
             held_mods: 0,
             click_state: 1,
+            last_pt: None,
             last_click: None,
         };
         inp.reset_all_modifiers();
@@ -652,9 +656,16 @@ impl InputInjector for MacInput {
             match action {
                 InputAction::PointerMoveAbs { x, y } => {
                     let (kind, btn) = self.move_event_kind();
-                    let ev = CGEventCreateMouseEvent(self.source, kind, to_pt(*x, *y), btn);
+                    let pt = to_pt(*x, *y);
+                    let (dx_i, dy_i) = self.last_pt.map_or((0i64, 0i64), |prev| {
+                        ((pt.x - prev.x).round() as i64, (pt.y - prev.y).round() as i64)
+                    });
+                    self.last_pt = Some(pt);
+                    let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
                         CGEventSetFlags(ev, active_flags);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx_i);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy_i);
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
@@ -678,9 +689,12 @@ impl InputInjector for MacInput {
                         x: (cur.x + *dx as f64).clamp(bounds.origin.x, bounds.origin.x + w),
                         y: (cur.y + *dy as f64).clamp(bounds.origin.y, bounds.origin.y + h),
                     };
+                    self.last_pt = Some(pt);
                     let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
                         CGEventSetFlags(ev, active_flags);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, *dx as i64);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, *dy as i64);
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
@@ -704,6 +718,7 @@ impl InputInjector for MacInput {
                     y,
                 } => {
                     let pt = to_pt(*x, *y);
+                    self.last_pt = Some(pt);
                     let bit = match button {
                         MouseButton::Left => 1u8,
                         MouseButton::Right => 2u8,
@@ -736,6 +751,35 @@ impl InputInjector for MacInput {
                         CGEventSetFlags(ev, active_flags);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                        CGEventPost(0, ev);
+                        CFRelease(ev);
+                    }
+                }
+                InputAction::PointerDragStart { button, x, y } => {
+                    let pt = to_pt(*x, *y);
+                    self.last_pt = Some(pt);
+                    // Force clickState = 1 so macOS window titlebars begin dragging instead of
+                    // interpreting a mobile tap + tap-hold + drag as a double-click (clickState = 2).
+                    self.click_state = 1;
+                    self.last_click = None;
+                    let bit = match button {
+                        MouseButton::Left => 1u8,
+                        MouseButton::Right => 2u8,
+                        _ => 4u8,
+                    };
+                    self.pressed_mask |= bit;
+                    let (kind, btn) = match button {
+                        MouseButton::Left => (1, 0),
+                        MouseButton::Right => (3, 1),
+                        MouseButton::Middle => (25, 2),
+                        MouseButton::Back => (25, 3),
+                        MouseButton::Forward => (25, 4),
+                    };
+                    let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
+                    if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }

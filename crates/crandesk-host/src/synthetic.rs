@@ -214,7 +214,8 @@ impl InputInjector for SyntheticInput {
                 c.seq = c.seq.wrapping_add(1);
                 c.dirty = true;
             }
-            InputAction::PointerButton { pressed: true, .. } => {
+            InputAction::PointerButton { pressed: true, .. }
+            | InputAction::PointerDragStart { .. } => {
                 c.flash_frames = 8;
             }
             _ => {}

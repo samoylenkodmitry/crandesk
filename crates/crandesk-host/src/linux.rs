@@ -482,6 +482,19 @@ impl InputInjector for X11Input {
                     };
                     XTestFakeButtonEvent(self.dpy, btn, Bool::from(*pressed), 0);
                 }
+                InputAction::PointerDragStart { button, x, y } => {
+                    let px = (*x * display.width as f32).round() as c_int;
+                    let py = (*y * display.height as f32).round() as c_int;
+                    XTestFakeMotionEvent(self.dpy, self.screen, px, py, 0);
+                    let btn = match button {
+                        MouseButton::Left => 1,
+                        MouseButton::Middle => 2,
+                        MouseButton::Right => 3,
+                        MouseButton::Back => 8,
+                        MouseButton::Forward => 9,
+                    };
+                    XTestFakeButtonEvent(self.dpy, btn, 1, 0);
+                }
                 InputAction::Scroll { dx, dy } => {
                     let vbtn = if *dy > 0.0 { 4 } else { 5 };
                     let steps = (dy.abs() / 24.0).ceil().clamp(0.0, 8.0) as usize;
