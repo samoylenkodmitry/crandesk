@@ -419,13 +419,15 @@ impl DeskUiHost for AppController {
         std::thread::Builder::new()
             .name("crandesk-paste".into())
             .spawn(move || {
-                // Read clipboard completely off the UI thread so large images never freeze the app.
+                // Read clipboard completely off the UI thread so large rich-text/images never freeze the app.
                 let t0 = std::time::Instant::now();
-                let payload = if let Some(png) = crate::ios_clip::read_png() {
-                    Some(crandesk_host::clipboard::ClipboardPayload::ImagePng(png))
+                let ios_items = crate::ios_clip::read_bundle();
+                let payload = if !ios_items.is_empty() {
+                    crandesk_host::clipboard::pack_bundle(ios_items)
                 } else {
                     crandesk_host::clipboard::read_clipboard().or_else(|| {
-                        (!text.is_empty()).then_some(crandesk_host::clipboard::ClipboardPayload::Text(text))
+                        (!text.is_empty())
+                            .then_some(crandesk_host::clipboard::ClipboardPayload::Text(text))
                     })
                 };
                 let read_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -435,8 +437,23 @@ impl DeskUiHost for AppController {
                 };
                 if let Some(ref s) = *session.lock() {
                     match payload {
+                        crandesk_host::clipboard::ClipboardPayload::Bundle(items) => {
+                            let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                            let n_fmts = items.len();
+                            let fmts: Vec<&str> = items.iter().map(|(u, _)| u.as_str()).collect();
+                            let fmt_log = format!("{fmts:?}");
+                            s.send_clipboard_bundle(items);
+                            log::info!(
+                                "paste sent bundle {fmt_log} ({total} bytes, read {read_ms:.2} ms, total {:.2} ms)",
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
+                            shared.lock().status_line = format!(
+                                "Pasted {n_fmts} formats ({} KB) to host.",
+                                total.div_ceil(1024)
+                            );
+                        }
                         crandesk_host::clipboard::ClipboardPayload::ImagePng(png) => {
-                            if png.len() > 14 * 1024 * 1024 {
+                            if png.len() > crandesk_host::clipboard::MAX_CLIPBOARD_BYTES {
                                 shared.lock().status_line = format!(
                                     "Clipboard image too large ({:.1} MB > 14 MB limit).",
                                     png.len() as f32 / (1024.0 * 1024.0)

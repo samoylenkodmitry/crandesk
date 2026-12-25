@@ -633,6 +633,31 @@ impl ViewerSession {
                                 })
                                 .ok();
                         }
+                        Ok(ControlMsg::ClipboardBundle { items, .. }) => {
+                            let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                            let n_fmts = items.len();
+                            let sh_w = shared_ctrl.clone();
+                            std::thread::Builder::new()
+                                .name("crandesk-clip-write".into())
+                                .spawn(move || {
+                                    if cfg!(target_os = "ios") {
+                                        crate::ios_clip::write_bundle(&items);
+                                    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+                                        crandesk_host::clipboard::write_clipboard_bundle(&items);
+                                    } else if let Some((_, b)) = items
+                                        .iter()
+                                        .find(|(u, _)| u == "public.utf8-plain-text")
+                                        && let Ok(txt) = std::str::from_utf8(b)
+                                    {
+                                        sh_w.lock().incoming_clipboard = Some(txt.to_owned());
+                                    }
+                                    sh_w.lock().status_line = format!(
+                                        "Copied {n_fmts} formats ({} KB) from host clipboard.",
+                                        total.div_ceil(1024)
+                                    );
+                                })
+                                .ok();
+                        }
                         Ok(ControlMsg::Bye) => break,
                         Ok(_) => {}
                         Err(crandesk_proto::session::SessionError::Proto(
@@ -729,6 +754,14 @@ impl ViewerSession {
             .ctrl_tx
             .lock()
             .send(&ControlMsg::ClipboardImage { seq, png });
+    }
+
+    pub fn send_clipboard_bundle(&self, items: Vec<(String, Vec<u8>)>) {
+        let seq = now_ns();
+        let _ = self
+            .ctrl_tx
+            .lock()
+            .send(&ControlMsg::ClipboardBundle { seq, items });
     }
 
     pub fn set_region(&self, x: f32, y: f32, w: f32, h: f32) {

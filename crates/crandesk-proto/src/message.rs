@@ -336,6 +336,13 @@ pub enum ControlMsg {
     RequestClipboard,
     /// PNG-encoded image clipboard synchronization.
     ClipboardImage { seq: u64, png: Vec<u8> },
+    /// Multi-format clipboard bundle preserving rich text alongside plain text and PNG images.
+    /// Entries are `(uti, bytes)` (e.g. `public.html`, `public.rtf`, `com.apple.flat-rtfd`,
+    /// `public.utf8-plain-text`, `public.url`, `public.png`).
+    ClipboardBundle {
+        seq: u64,
+        items: Vec<(String, Vec<u8>)>,
+    },
 }
 
 /// Clamps a normalized region-of-interest rectangle `(x, y, w, h)` to valid bounds.

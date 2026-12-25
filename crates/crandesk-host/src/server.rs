@@ -557,6 +557,19 @@ fn serve_session(
                     Ok(ControlMsg::RequestClipboard) => {
                         let t0 = Instant::now();
                         match crate::clipboard::read_clipboard() {
+                            Some(crate::clipboard::ClipboardPayload::Bundle(items)) => {
+                                let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                                let fmts: Vec<&str> = items.iter().map(|(u, _)| u.as_str()).collect();
+                                log::info!(
+                                    "clipboard read bundle {:?} ({total} bytes) in {:.2} ms",
+                                    fmts,
+                                    t0.elapsed().as_secs_f32() * 1000.0
+                                );
+                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::ClipboardBundle {
+                                    seq: now_ns(),
+                                    items,
+                                });
+                            }
                             Some(crate::clipboard::ClipboardPayload::ImagePng(png)) => {
                                 log::info!(
                                     "clipboard read PNG ({} bytes) in {:.2} ms",
@@ -609,6 +622,23 @@ fn serve_session(
                             log::info!(
                                 "clipboard write PNG ({} bytes, ok={ok}) in {:.2} ms",
                                 png.len(),
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
+                            if ok {
+                                thread::sleep(Duration::from_millis(10));
+                                paste_ctrl.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    Ok(ControlMsg::ClipboardBundle { items, .. }) => {
+                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                            let t0 = Instant::now();
+                            let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                            let fmts: Vec<&str> = items.iter().map(|(u, _)| u.as_str()).collect();
+                            let ok = crate::clipboard::write_clipboard_bundle(&items);
+                            log::info!(
+                                "clipboard write bundle {:?} ({total} bytes, ok={ok}) in {:.2} ms",
+                                fmts,
                                 t0.elapsed().as_secs_f32() * 1000.0
                             );
                             if ok {
