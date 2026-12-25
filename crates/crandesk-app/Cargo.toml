@@ -1,0 +1,43 @@
+[package]
+name = "crandesk-app"
+description = "CranDesk native desktop/mobile viewer, host daemon, and latency benchmark CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["desktop"]
+desktop = ["cranpose/desktop", "cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
+android = ["cranpose/android", "cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
+ios = ["cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
+
+[lib]
+name = "crandesk_app"
+crate-type = ["rlib", "cdylib", "staticlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "crandesk"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "crandesk-ios"
+path = "src/ios_main.rs"
+required-features = ["ios"]
+
+[dependencies]
+crandesk-proto.workspace = true
+crandesk-core.workspace = true
+crandesk-ui.workspace = true
+crandesk-host.workspace = true
+cranpose.workspace = true
+cranpose-core.workspace = true
+cranpose-services.workspace = true
+cranpose-ui.workspace = true
+cranvr-proto.workspace = true
+wgpu.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde_json.workspace = true

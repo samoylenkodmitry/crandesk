@@ -1,0 +1,521 @@
+//! CranDesk streaming host server (discovery responder, encrypted TCP control, direct UDP probes,
+//! low-latency input injection, decoupled cursor tracking, and adaptive tile/video streaming).
+
+use crate::{open_native_backend, video_enc};
+use crandesk_core::{
+    AdaptiveController, DEFAULT_TILE_SIZE, StreamChoice, TileEncoder, TrustStore, packetize_tiles,
+};
+use crandesk_proto::{
+    Identity, MAX_UDP_PAYLOAD, caps,
+    discovery::{local_candidates, spawn_responder},
+    fingerprint, format_code,
+    message::{CodecMode, ControlMsg, WireVideoCodec},
+    now_ns,
+    secure,
+    session::{host_handshake, tune_udp},
+    wire::{
+        CURSOR_POS_LEN, Feedback, KIND_FEEDBACK, KIND_INPUT, KIND_PROBE, PROBE_ACK_LEN, Probe,
+        ProbeAck, VIDEO_HEADER_LEN, VideoHeader, decode_input_datagram, video_flags,
+    },
+};
+use cranvr_proto::wire::PacketBuf;
+use parking_lot::Mutex;
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Configuration for running a CranDesk host server.
+#[derive(Clone)]
+pub struct HostConfig {
+    pub name: String,
+    pub port: u16,
+    pub identity: Identity,
+    pub trust_store: Arc<Mutex<TrustStore>>,
+    /// When true, accepts first-time LAN/Tailscale peers automatically and persists their key.
+    /// (Disable for interactive 6-digit approval UX.)
+    pub auto_trust: bool,
+    pub synthetic: bool,
+    pub synthetic_width: u32,
+    pub synthetic_height: u32,
+    pub max_fps: u32,
+    pub preferred_codec: CodecMode,
+    pub bitrate_bps: u64,
+    pub allow_video: bool,
+}
+
+/// Handle to a running host server. Dropping it stops the discovery responder.
+pub struct RunningHost {
+    pub port: u16,
+    pub fingerprint: [u8; 8],
+    stop: Arc<AtomicBool>,
+}
+
+impl RunningHost {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for RunningHost {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts the CranDesk host listener, discovery responder, and per-session streaming workers.
+pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let fp = fingerprint(&cfg.identity.public_key());
+    let host_caps = caps::HOST
+        | caps::TILES
+        | caps::CURSOR
+        | caps::INPUT
+        | if cfg.allow_video {
+            caps::H264 | caps::HEVC
+        } else {
+            0
+        };
+
+    let _disc = spawn_responder(cfg.port, cfg.name.clone(), fp, host_caps, stop.clone())
+        .map_err(|e| format!("discovery bind failed on {}: {e}", cfg.port))?;
+
+    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
+        .map_err(|e| format!("tcp bind failed on {}: {e}", cfg.port))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+
+    let udp = UdpSocket::bind(("0.0.0.0", cfg.port))
+        .map_err(|e| format!("udp bind failed on {}: {e}", cfg.port))?;
+    tune_udp(&udp);
+    udp.set_read_timeout(Some(Duration::from_millis(2)))
+        .map_err(|e| format!("udp timeout: {e}"))?;
+    let udp_shared = Arc::new(udp);
+
+    let stop_accept = stop.clone();
+    let cfg_clone = cfg.clone();
+    let port = cfg.port;
+    thread::Builder::new()
+        .name("crandesk-host-accept".into())
+        .spawn(move || {
+            log::info!(
+                "CranDesk host '{}' listening on 0.0.0.0:{port} (fp {:02x?})",
+                cfg_clone.name,
+                fp
+            );
+            while !stop_accept.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        let _ = stream.set_nonblocking(false);
+                        log::info!("incoming viewer from {addr}");
+                        if let Err(e) = serve_session(
+                            stream,
+                            addr,
+                            &cfg_clone,
+                            &udp_shared,
+                            host_caps,
+                            &stop_accept,
+                        ) {
+                            log::warn!("session from {addr} ended: {e}");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        log::error!("accept error: {e}");
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn host accept: {e}"))?;
+
+    Ok(RunningHost { port, fingerprint: fp, stop })
+}
+
+fn serve_session(
+    stream: std::net::TcpStream,
+    peer_tcp: SocketAddr,
+    cfg: &HostConfig,
+    udp: &Arc<UdpSocket>,
+    host_caps: u32,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut sess = host_handshake(stream, &cfg.identity, Duration::from_secs(5))
+        .map_err(|e| format!("handshake: {e}"))?;
+
+    let (client_name, mut pref_codec, mut max_fps, mut bitrate_bps, client_nonce) =
+        match sess.ctrl_rx.recv().map_err(|e| format!("read hello: {e}"))? {
+            ControlMsg::ClientHello {
+                client_name,
+                preferred_codec,
+                max_fps,
+                bitrate_bps,
+                client_nonce,
+                ..
+            } => (client_name, preferred_codec, max_fps, bitrate_bps, client_nonce),
+            other => return Err(format!("expected ClientHello, got {other:?}")),
+        };
+
+    let (mut capturer, mut injector, mut cursor) = open_native_backend(
+        cfg.synthetic,
+        cfg.synthetic_width,
+        cfg.synthetic_height,
+        max_fps.max(cfg.max_fps).clamp(1, 240),
+    )?;
+    let displays = capturer.displays();
+    let active_display = displays.first().cloned().ok_or("no displays available")?;
+
+    let already_trusted = cfg.trust_store.lock().is_trusted(&sess.info.peer_key);
+    let host_nonce = cranvr_proto::identity::random_bytes().map_err(|e| e.to_string())?;
+    let commit = secure::approval_commit(&host_nonce, &sess.info.transcript, &sess.info.peer_key);
+
+    if !already_trusted {
+        let code = secure::approval_code(
+            &sess.info.transcript,
+            &sess.info.peer_key,
+            &host_nonce,
+            &client_nonce,
+        );
+        log::info!(
+            "new viewer '{client_name}' from {peer_tcp} pairing code: {}",
+            format_code(code)
+        );
+        if cfg.auto_trust {
+            cfg.trust_store.lock().trust(
+                &sess.info.peer_key,
+                client_name.clone(),
+                Some(peer_tcp.ip().to_string()),
+            );
+        } else {
+            let _ = sess.ctrl_tx.send(&ControlMsg::Rejected {
+                reason: format!("untrusted peer; approve code {}", format_code(code)),
+            });
+            return Err("peer not trusted".into());
+        }
+    }
+
+    sess.ctrl_tx
+        .send(&ControlMsg::HostWelcome {
+            host_name: cfg.name.clone(),
+            caps: host_caps,
+            displays: displays.clone(),
+            active_display: active_display.index,
+            candidates: local_candidates(cfg.port),
+            active_codec: pref_codec,
+            requires_approval: false,
+            approval_commit: commit,
+        })
+        .map_err(|e| format!("send welcome: {e}"))?;
+    sess.ctrl_tx
+        .send(&ControlMsg::SessionReady {
+            approval_required: false,
+        })
+        .map_err(|e| format!("send ready: {e}"))?;
+
+    let session_done = Arc::new(AtomicBool::new(false));
+    let force_key = Arc::new(AtomicBool::new(true));
+    let last_input_seq = Arc::new(AtomicU32::new(0));
+    let peer_udp = Arc::new(Mutex::new(None::<SocketAddr>));
+    let pref_state = Arc::new(Mutex::new((
+        if pref_codec == CodecMode::Auto {
+            cfg.preferred_codec
+        } else {
+            pref_codec
+        },
+        max_fps.clamp(1, 240),
+        bitrate_bps.clamp(500_000, 120_000_000),
+    )));
+    let display_state = Arc::new(Mutex::new(active_display.clone()));
+
+    let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
+    let udp_tx = Arc::new(sess.udp_tx);
+    let mut udp_rx = sess.udp_rx;
+
+    // Thread 1: UDP receive loop (probes, ultra-low-latency input, feedback).
+    let udp_rx_sock = udp.clone();
+    let udp_tx_ack = udp_tx.clone();
+    let peer_udp_rx = peer_udp.clone();
+    let done_udp = session_done.clone();
+    let stop_udp = stop.clone();
+    let force_key_udp = force_key.clone();
+    let last_seq_udp = last_input_seq.clone();
+    let disp_udp = display_state.clone();
+    let udp_thread = thread::Builder::new()
+        .name("crandesk-host-udp".into())
+        .spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut pbuf = PacketBuf::new();
+            while !done_udp.load(Ordering::Acquire) && !stop_udp.load(Ordering::Acquire) {
+                match udp_rx_sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let t1_ns = now_ns();
+                        let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
+                            continue;
+                        };
+                        if plain.is_empty() {
+                            continue;
+                        }
+                        match plain[0] {
+                            KIND_PROBE => {
+                                if let Some(p) = Probe::decode(plain) {
+                                    let mut cur = peer_udp_rx.lock();
+                                    if cur.is_none() {
+                                        *cur = Some(src);
+                                    }
+                                    drop(cur);
+                                    let ack = ProbeAck {
+                                        seq: p.seq,
+                                        path_tag: p.path_tag,
+                                        t0_ns: p.t0_ns,
+                                        t1_ns,
+                                        t2_ns: now_ns(),
+                                    };
+                                    let mut raw = [0u8; PROBE_ACK_LEN];
+                                    ack.encode(&mut raw);
+                                    if udp_tx_ack.seal(&raw, &mut pbuf).is_ok() {
+                                        let _ = udp_rx_sock.send_to(pbuf.datagram(), src);
+                                    }
+                                }
+                            }
+                            KIND_INPUT => {
+                                *peer_udp_rx.lock() = Some(src);
+                                if let Some((seq, _t_in, action)) = decode_input_datagram(plain) {
+                                    last_seq_udp.store(seq, Ordering::Release);
+                                    let disp = disp_udp.lock().clone();
+                                    injector.inject(&action, &disp);
+                                }
+                            }
+                            KIND_FEEDBACK => {
+                                *peer_udp_rx.lock() = Some(src);
+                                if let Some(fb) = Feedback::decode(plain)
+                                    && fb.request_keyframe
+                                {
+                                    force_key_udp.store(true, Ordering::Release);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn udp rx: {e}"))?;
+
+    // Thread 2: TCP control receive loop (preferences, pings, reliable discrete input, bye).
+    let mut ctrl_rx = sess.ctrl_rx;
+    let ctrl_tx_rx = ctrl_tx.clone();
+    let done_ctrl = session_done.clone();
+    let stop_ctrl = stop.clone();
+    let pref_ctrl = pref_state.clone();
+    let key_ctrl = force_key.clone();
+    let last_seq_ctrl = last_input_seq.clone();
+    let ctrl_thread = thread::Builder::new()
+        .name("crandesk-host-ctrl".into())
+        .spawn(move || {
+            let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(200)));
+            while !done_ctrl.load(Ordering::Acquire) && !stop_ctrl.load(Ordering::Acquire) {
+                match ctrl_rx.recv() {
+                    Ok(ControlMsg::Ping { seq, t0_ns }) => {
+                        let t1_ns = now_ns();
+                        let _ = ctrl_tx_rx.lock().send(&ControlMsg::Pong {
+                            seq,
+                            t0_ns,
+                            t1_ns,
+                            t2_ns: now_ns(),
+                        });
+                    }
+                    Ok(ControlMsg::Preferences {
+                        codec,
+                        max_fps: fps,
+                        bitrate_bps: br,
+                    }) => {
+                        *pref_ctrl.lock() = (codec, fps.clamp(1, 240), br.clamp(500_000, 120_000_000));
+                        key_ctrl.store(true, Ordering::Release);
+                    }
+                    Ok(ControlMsg::RequestKeyFrame) => {
+                        key_ctrl.store(true, Ordering::Release);
+                    }
+                    Ok(ControlMsg::ReliableInput { seq, .. }) => {
+                        last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
+                    }
+                    Ok(ControlMsg::Bye) => break,
+                    Ok(_) => {}
+                    Err(crandesk_proto::session::SessionError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            done_ctrl.store(true, Ordering::Release);
+        })
+        .map_err(|e| format!("spawn ctrl rx: {e}"))?;
+
+    // Main session thread: capture + cursor poll + adaptive tile/video encode + send.
+    let mut tile_enc = TileEncoder::new(DEFAULT_TILE_SIZE);
+    let mut adaptive = AdaptiveController::new();
+    let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
+    let mut video_dims = (0u32, 0u32, WireVideoCodec::H264);
+    let mut frame_seq = 0u32;
+    let mut pbuf = PacketBuf::new();
+    let mut last_send = Instant::now() - Duration::from_secs(1);
+
+    while !session_done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        let target = *peer_udp.lock();
+        let Some(udp_dst) = target else {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+
+        // 1. Poll cursor independently of screen capture.
+        let disp = display_state.lock().clone();
+        if let Some((cpos, maybe_bmp)) = cursor.poll(&disp) {
+            if let Some(bmp) = maybe_bmp {
+                let _ = ctrl_tx.lock().send(&ControlMsg::CursorBitmap {
+                    id: bmp.id,
+                    width: bmp.width,
+                    height: bmp.height,
+                    hotspot_x: bmp.hotspot_x,
+                    hotspot_y: bmp.hotspot_y,
+                    rgba: bmp.rgba,
+                });
+            }
+            let mut raw = [0u8; CURSOR_POS_LEN];
+            cpos.encode(&mut raw);
+            if udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                let _ = udp.send_to(pbuf.datagram(), udp_dst);
+            }
+        }
+
+        // 2. Pace capture to requested FPS ceiling.
+        let (codec_mode, fps, br) = *pref_state.lock();
+        pref_codec = codec_mode;
+        max_fps = fps;
+        bitrate_bps = br;
+        let min_interval = Duration::from_secs_f64(1.0 / max_fps.max(1) as f64);
+        if last_send.elapsed() < min_interval {
+            thread::sleep(Duration::from_micros(250));
+            continue;
+        }
+
+        let Some(frame) = capturer.capture(Duration::from_millis(4))? else {
+            continue;
+        };
+        let force = force_key.swap(false, Ordering::AcqRel);
+        let ack_seq = last_input_seq.load(Ordering::Acquire);
+
+        let want_video = cfg.allow_video && pref_codec != CodecMode::Tiles;
+        let (tiles, dirty_frac) = tile_enc.encode(
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.is_bgra,
+            &frame.pixels,
+            force,
+            frame.damage_rects.as_deref(),
+        );
+
+        let choice = if want_video {
+            adaptive.choose(pref_codec, dirty_frac, true, true)
+        } else {
+            StreamChoice::Tiles
+        };
+
+        let mut sent_video = false;
+        if let StreamChoice::VideoH264 | StreamChoice::VideoHevc = choice {
+            let wc = if choice == StreamChoice::VideoHevc {
+                WireVideoCodec::Hevc
+            } else {
+                WireVideoCodec::H264
+            };
+            if video_encoder.is_none() || video_dims != (frame.width, frame.height, wc) {
+                video_encoder =
+                    video_enc::open_video_encoder(wc, frame.width, frame.height, max_fps, bitrate_bps);
+                video_dims = (frame.width, frame.height, wc);
+            }
+            if let Some(ref mut venc) = video_encoder
+                && let Ok(Some((au, is_key))) = venc.encode(&frame, force)
+            {
+                let t_enc = now_ns();
+                frame_seq = frame_seq.wrapping_add(1);
+                let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
+                let frag_count = au.len().div_ceil(max_chunk).max(1);
+                let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
+                for idx in 0..frag_count {
+                    let off = idx * max_chunk;
+                    let end = (off + max_chunk).min(au.len());
+                    let mut flags = 0;
+                    if is_key {
+                        flags |= video_flags::KEYFRAME;
+                    }
+                    if frame.cursor_baked {
+                        flags |= video_flags::CURSOR_BAKED;
+                    }
+                    let hdr = VideoHeader {
+                        flags,
+                        codec: wc,
+                        frame_seq,
+                        width: frame.width as u16,
+                        height: frame.height as u16,
+                        total_len: au.len() as u32,
+                        frag_offset: off as u32,
+                        ack_input_seq: ack_seq,
+                        t_capture_ns: frame.t_capture_ns,
+                        t_encode_ns: t_enc,
+                        frag_index: idx as u16,
+                        frag_count: frag_count as u16,
+                    };
+                    pkt.resize(VIDEO_HEADER_LEN, 0);
+                    let hslice: &mut [u8; VIDEO_HEADER_LEN] =
+                        (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
+                    hdr.encode(hslice);
+                    pkt.extend_from_slice(&au[off..end]);
+                    if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
+                        let _ = udp.send_to(pbuf.datagram(), udp_dst);
+                    }
+                }
+                sent_video = true;
+                last_send = Instant::now();
+            }
+        }
+
+        if !sent_video && !tiles.is_empty() {
+            let t_enc = now_ns();
+            frame_seq = frame_seq.wrapping_add(1);
+            let pkts = packetize_tiles(
+                frame_seq,
+                frame.width as u16,
+                frame.height as u16,
+                &tiles,
+                force,
+                frame.cursor_baked,
+                ack_seq,
+                frame.t_capture_ns,
+                t_enc,
+                MAX_UDP_PAYLOAD,
+            );
+            for pkt in pkts {
+                if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
+                    let _ = udp.send_to(pbuf.datagram(), udp_dst);
+                }
+            }
+            last_send = Instant::now();
+        }
+    }
+
+    session_done.store(true, Ordering::Release);
+    let _ = udp_thread.join();
+    let _ = ctrl_thread.join();
+    Ok(())
+}

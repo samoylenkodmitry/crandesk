@@ -1,0 +1,16 @@
+[package]
+name = "crandesk-core"
+description = "Dirty-tile LZ4 codec, multi-path RTT scorer, adaptive mode controller, and latency telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = ["crandesk-proto/std"]
+
+[dependencies]
+crandesk-proto.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

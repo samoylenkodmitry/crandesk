@@ -1,0 +1,13 @@
+[package]
+name = "crandesk-ui"
+description = "Shared Cranpose UI for CranDesk across macOS, Linux, CranOS, iOS, and Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranpose.workspace = true
+cranpose-core.workspace = true
+cranpose-ui.workspace = true
+crandesk-proto.workspace = true
+crandesk-core.workspace = true

@@ -1,0 +1,13 @@
+/target
+*.DS_Store
+*.log
+*.profraw
+*.ipa
+*.apk
+*.aab
+*.dSYM
+/android/build
+/android/.gradle
+/android/app/build
+/ios/build
+/ios/DerivedData

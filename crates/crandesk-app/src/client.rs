@@ -1,0 +1,582 @@
+//! Real-time CranDesk viewer session: multi-path UDP probe racing, encrypted handshake,
+//! dirty-tile reassembly & decode, hardware H.264/HEVC video decode, input forwarding,
+//! independent cursor overlay, and truthful stage-by-stage latency telemetry.
+
+use crandesk_core::{
+    FrameBuffer, LatencyHistogram, LatencySnapshot, PathSample, PathSelector, TileDecoder,
+    TilePacketAssembler,
+};
+use crandesk_proto::{
+    ClockSync, DEFAULT_PORT, Identity, caps,
+    discovery::{local_candidates, probe_direct},
+    message::{CandidateAddr, CodecMode, ControlMsg, InputAction, PathKind},
+    now_ns,
+    session::{ControlTx, DatagramTx, client_handshake, tune_udp},
+    wire::{
+        CursorPos, Feedback, FEEDBACK_LEN, KIND_CURSOR, KIND_PROBE_ACK, KIND_TILE, KIND_VIDEO,
+        PROBE_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN, VideoHeader, encode_input_datagram,
+        tile_flags,
+    },
+};
+use cranvr_proto::wire::PacketBuf;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// One dirty tile rectangle ready for partial GPU texture upload (`queue.write_texture`).
+pub struct DirtyPatch {
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Shared state read by the Cranpose UI thread without blocking network loops.
+pub struct ViewerShared {
+    pub connected_name: Option<String>,
+    pub active_path: Option<PathKind>,
+    pub active_addr: String,
+    pub active_codec: CodecMode,
+    pub frame_size: (u32, u32),
+    pub stats: LatencySnapshot,
+    pub status_line: String,
+    pub latest_frame: FrameBuffer,
+    pub dirty_patches: Vec<DirtyPatch>,
+    pub frame_gen: u64,
+    pub cursor_norm: (f32, f32),
+    pub cursor_visible: bool,
+    pub last_video_nal: Option<(crandesk_proto::message::WireVideoCodec, bool, Vec<u8>)>,
+}
+
+impl Default for ViewerShared {
+    fn default() -> Self {
+        Self {
+            connected_name: None,
+            active_path: None,
+            active_addr: String::new(),
+            active_codec: CodecMode::Auto,
+            frame_size: (1920, 1080),
+            stats: LatencySnapshot::default(),
+            status_line: String::new(),
+            latest_frame: FrameBuffer::new(1, 1, false),
+            dirty_patches: Vec::new(),
+            frame_gen: 0,
+            cursor_norm: (0.5, 0.5),
+            cursor_visible: false,
+            last_video_nal: None,
+        }
+    }
+}
+
+/// Live connection handle owned by the app or benchmark harness.
+pub struct ViewerSession {
+    pub shared: Arc<Mutex<ViewerShared>>,
+    stop: Arc<AtomicBool>,
+    udp: Arc<UdpSocket>,
+    udp_tx: Arc<DatagramTx>,
+    ctrl_tx: Arc<Mutex<ControlTx>>,
+    active_target: Arc<Mutex<SocketAddr>>,
+    input_seq: AtomicU32,
+    input_times: Arc<Mutex<HashMap<u32, u64>>>,
+}
+
+impl ViewerSession {
+    /// Connects to `endpoint` (`ip`, `host`, or `ip:port`), races all direct candidate routes,
+    /// and spawns receive/probe threads.
+    pub fn connect(
+        endpoint: &str,
+        client_name: &str,
+        identity: &Identity,
+        preferred_codec: CodecMode,
+        max_fps: u32,
+        bitrate_bps: u64,
+        shared: Arc<Mutex<ViewerShared>>,
+    ) -> Result<Self, String> {
+        let addr = parse_endpoint(endpoint)?;
+        // Try unicast discovery first to gather all peer candidates (TB/LAN/Tailscale).
+        let mut candidates = vec![CandidateAddr {
+            ip: addr.ip(),
+            port: addr.port(),
+            kind: PathKind::classify_ip(addr.ip()),
+        }];
+        if let Some((_src, ans)) = probe_direct(addr, Duration::from_millis(250)) {
+            for c in ans.candidates {
+                if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
+                    candidates.push(c);
+                }
+            }
+        }
+        candidates.sort_by_key(|c| c.kind);
+
+        // Connect TCP control to the first reachable direct candidate.
+        let mut connected_tcp = None;
+        let mut last_err = String::from("no reachable endpoint");
+        for c in &candidates {
+            let ca = SocketAddr::new(c.ip, c.port);
+            match TcpStream::connect_timeout(&ca, Duration::from_secs(3)) {
+                Ok(s) => {
+                    connected_tcp = Some((s, ca, c.kind));
+                    break;
+                }
+                Err(e) => last_err = format!("{ca}: {e}"),
+            }
+        }
+        let (stream, tcp_addr, tcp_kind) = connected_tcp.ok_or(last_err)?;
+
+        let mut sess = client_handshake(stream, identity, Duration::from_secs(5))
+            .map_err(|e| format!("handshake: {e}"))?;
+
+        let client_nonce = cranvr_proto::identity::random_bytes().map_err(|e| e.to_string())?;
+        sess.ctrl_tx
+            .send(&ControlMsg::ClientHello {
+                client_name: client_name.to_owned(),
+                caps: caps::VIEWER | caps::TILES | caps::H264 | caps::HEVC | caps::CURSOR | caps::INPUT,
+                candidates: local_candidates(DEFAULT_PORT),
+                preferred_codec,
+                max_fps,
+                bitrate_bps,
+                client_nonce,
+            })
+            .map_err(|e| format!("send hello: {e}"))?;
+
+        let welcome = sess.ctrl_rx.recv().map_err(|e| format!("read welcome: {e}"))?;
+        let (host_name, active_display, displays, host_cands) = match welcome {
+            ControlMsg::HostWelcome {
+                host_name,
+                active_display,
+                displays,
+                candidates,
+                ..
+            } => (host_name, active_display, displays, candidates),
+            ControlMsg::Rejected { reason } => return Err(format!("rejected: {reason}")),
+            other => return Err(format!("unexpected welcome: {other:?}")),
+        };
+        match sess.ctrl_rx.recv().map_err(|e| format!("read ready: {e}"))? {
+            ControlMsg::SessionReady { .. } => {}
+            ControlMsg::Rejected { reason } => return Err(format!("rejected: {reason}")),
+            other => return Err(format!("expected SessionReady, got {other:?}")),
+        }
+
+        for c in host_cands {
+            if !candidates.iter().any(|e| e.ip == c.ip && e.port == c.port) {
+                candidates.push(c);
+            }
+        }
+
+        let disp_size = displays
+            .iter()
+            .find(|d| d.index == active_display)
+            .or_else(|| displays.first())
+            .map(|d| (d.width, d.height))
+            .unwrap_or((1920, 1080));
+
+        let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
+        tune_udp(&udp);
+        udp.set_read_timeout(Some(Duration::from_millis(4)))
+            .map_err(|e| format!("udp timeout: {e}"))?;
+        let udp = Arc::new(udp);
+        let udp_tx = Arc::new(sess.udp_tx);
+        let mut udp_rx = sess.udp_rx;
+        let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_target = Arc::new(Mutex::new(tcp_addr));
+        let input_times = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
+
+        {
+            let mut sh = shared.lock();
+            sh.connected_name = Some(host_name);
+            sh.active_path = Some(tcp_kind);
+            sh.active_addr = tcp_addr.to_string();
+            sh.active_codec = preferred_codec;
+            sh.frame_size = disp_size;
+            sh.status_line.clear();
+        }
+
+        // Send initial probes immediately across ALL candidate endpoints.
+        let mut selector = PathSelector::new();
+        selector.add_candidates(&candidates);
+        let selector = Arc::new(Mutex::new(selector));
+        let clock = Arc::new(Mutex::new(ClockSync::new()));
+        let hist = Arc::new(Mutex::new(LatencyHistogram::new()));
+        let bytes_counter = Arc::new(Mutex::new((Instant::now(), 0u64, 0u32)));
+
+        let send_probes = {
+            let udp = udp.clone();
+            let udp_tx = udp_tx.clone();
+            let selector = selector.clone();
+            let mut seq = 0u32;
+            move || {
+                let cands = selector.lock().candidates();
+                let mut pbuf = PacketBuf::new();
+                for (i, (addr, _kind)) in cands.into_iter().enumerate() {
+                    if !addr.is_ipv4() {
+                        continue;
+                    }
+                    seq = seq.wrapping_add(1);
+                    let probe = Probe {
+                        seq,
+                        path_tag: i as u16,
+                        t0_ns: now_ns(),
+                    };
+                    let mut raw = [0u8; PROBE_LEN];
+                    probe.encode(&mut raw);
+                    if udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                        let _ = udp.send_to(pbuf.datagram(), addr);
+                    }
+                }
+            }
+        };
+
+        // Thread 1: UDP probe loop (races LAN/TB/Tailscale paths and keeps NAT/firewall open).
+        let stop_probe = stop.clone();
+        thread::Builder::new()
+            .name("crandesk-client-probe".into())
+            .spawn(move || {
+                let mut sender = send_probes;
+                let mut count = 0u32;
+                while !stop_probe.load(Ordering::Acquire) {
+                    sender();
+                    count += 1;
+                    let wait = if count < 8 {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(750)
+                    };
+                    thread::sleep(wait);
+                }
+            })
+            .map_err(|e| format!("spawn probe: {e}"))?;
+
+        // Thread 2: UDP media/probe/cursor receive loop.
+        let udp_r = udp.clone();
+        let udp_tx_fb = udp_tx.clone();
+        let stop_rx = stop.clone();
+        let shared_rx = shared.clone();
+        let target_rx = active_target.clone();
+        let sel_rx = selector.clone();
+        let clk_rx = clock.clone();
+        let hist_rx = hist.clone();
+        let in_times_rx = input_times.clone();
+        let bc_rx = bytes_counter.clone();
+        thread::Builder::new()
+            .name("crandesk-client-udp".into())
+            .spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut pbuf = PacketBuf::new();
+                let mut asm = TilePacketAssembler::new();
+                let mut dec = TileDecoder::new();
+                let mut video_asm: HashMap<u32, (VideoHeader, Vec<Option<Vec<u8>>>, usize)> =
+                    HashMap::new();
+                let mut latest_rtt_ns = 0u64;
+                let mut last_fb = Instant::now();
+
+                while !stop_rx.load(Ordering::Acquire) {
+                    match udp_r.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            let t_rx = now_ns();
+                            {
+                                let mut bc = bc_rx.lock();
+                                bc.1 += n as u64;
+                            }
+                            let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
+                                continue;
+                            };
+                            if plain.is_empty() {
+                                continue;
+                            }
+                            match plain[0] {
+                                KIND_PROBE_ACK => {
+                                    if let Some(ack) = ProbeAck::decode(plain) {
+                                        let rtt_ns =
+                                            t_rx.saturating_sub(ack.t0_ns)
+                                                .saturating_sub(ack.t2_ns.saturating_sub(ack.t1_ns));
+                                        let kind = PathKind::classify_ip(src.ip());
+                                        if let Some(est) =
+                                            clk_rx.lock().add(ack.t0_ns, ack.t1_ns, ack.t2_ns, t_rx)
+                                        {
+                                            latest_rtt_ns = est.rtt_ns;
+                                        }
+                                        if let Some(best) = sel_rx.lock().record(PathSample {
+                                            addr: src,
+                                            kind,
+                                            rtt_ns,
+                                            observed_ns: t_rx,
+                                        }) {
+                                            *target_rx.lock() = best.addr;
+                                            let mut sh = shared_rx.lock();
+                                            sh.active_path = Some(best.kind);
+                                            sh.active_addr = best.addr.to_string();
+                                        }
+                                    }
+                                }
+                                KIND_CURSOR => {
+                                    if let Some(c) = CursorPos::decode(plain) {
+                                        let mut sh = shared_rx.lock();
+                                        let (fw, fh) = sh.frame_size;
+                                        sh.cursor_norm = (
+                                            c.x as f32 / fw.max(1) as f32,
+                                            c.y as f32 / fh.max(1) as f32,
+                                        );
+                                        sh.cursor_visible = c.visible;
+                                    }
+                                }
+                                KIND_TILE => {
+                                    let t_dec0 = now_ns();
+                                    match asm.push(plain) {
+                                        Ok(Some((hdr, payload))) => {
+                                            let mut sh = shared_rx.lock();
+                                            let mut fb = std::mem::replace(
+                                                &mut sh.latest_frame,
+                                                FrameBuffer::new(1, 1, false),
+                                            );
+                                            let decoded = dec.decode_into_rgba(&hdr, &payload, &mut fb);
+                                            sh.latest_frame = fb;
+                                            if let Ok(rgba) = decoded {
+                                                let t_dec1 = now_ns();
+                                                sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
+                                                sh.dirty_patches.push(DirtyPatch {
+                                                    frame_w: hdr.frame_w as u32,
+                                                    frame_h: hdr.frame_h as u32,
+                                                    x: hdr.x as u32,
+                                                    y: hdr.y as u32,
+                                                    w: hdr.w as u32,
+                                                    h: hdr.h as u32,
+                                                    rgba,
+                                                });
+                                                if hdr.flags & tile_flags::FRAME_END != 0 {
+                                                    sh.frame_gen += 1;
+                                                    let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
+                                                    let dec_ns = t_dec1.saturating_sub(t_dec0);
+                                                    let one_way = latest_rtt_ns / 2;
+                                                    let e2e_ns = in_times_rx
+                                                        .lock()
+                                                        .remove(&hdr.ack_input_seq)
+                                                        .map(|t_in| t_dec1.saturating_sub(t_in))
+                                                        .unwrap_or_else(|| one_way + enc_ns + dec_ns);
+                                                    let mut h = hist_rx.lock();
+                                                    h.push(latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
+                                                    let mut bc = bc_rx.lock();
+                                                    bc.2 += 1;
+                                                    let secs = bc.0.elapsed().as_secs_f32();
+                                                    if secs >= 0.25 {
+                                                        let fps = bc.2 as f32 / secs;
+                                                        let mbps = (bc.1 as f32 * 8.0) / (secs * 1_000_000.0);
+                                                        sh.stats = h.snapshot(fps, mbps);
+                                                        *bc = (Instant::now(), 0, 0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => {
+                                            if last_fb.elapsed() > Duration::from_millis(200) {
+                                                let fb = Feedback {
+                                                    last_complete_frame: 0,
+                                                    request_keyframe: true,
+                                                    lost_packets: 1,
+                                                };
+                                                let mut raw = [0u8; FEEDBACK_LEN];
+                                                fb.encode(&mut raw);
+                                                if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                                    let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                                                }
+                                                last_fb = Instant::now();
+                                            }
+                                        }
+                                    }
+                                }
+                                KIND_VIDEO => {
+                                    if let Some(hdr) = VideoHeader::decode(plain)
+                                        && hdr.frag_count > 0
+                                        && (hdr.frag_index as usize) < hdr.frag_count as usize
+                                    {
+                                        let payload = plain[VIDEO_HEADER_LEN..].to_vec();
+                                        let entry = video_asm.entry(hdr.frame_seq).or_insert_with(|| {
+                                            (hdr, vec![None; hdr.frag_count as usize], 0)
+                                        });
+                                        if entry.1[hdr.frag_index as usize].is_none() {
+                                            entry.1[hdr.frag_index as usize] = Some(payload);
+                                            entry.2 += 1;
+                                        }
+                                        if entry.2 == hdr.frag_count as usize {
+                                            let (_, parts, _) =
+                                                video_asm.remove(&hdr.frame_seq).unwrap();
+                                            let mut au = Vec::with_capacity(hdr.total_len as usize);
+                                            for p in parts.into_iter().flatten() {
+                                                au.extend_from_slice(&p);
+                                            }
+                                            let mut sh = shared_rx.lock();
+                                            sh.frame_size = (hdr.width as u32, hdr.height as u32);
+                                            sh.last_video_nal = Some((
+                                                hdr.codec,
+                                                hdr.flags & crandesk_proto::wire::video_flags::KEYFRAME != 0,
+                                                au,
+                                            ));
+                                            sh.frame_gen += 1;
+                                            let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
+                                            let one_way = latest_rtt_ns / 2;
+                                            let t_now = now_ns();
+                                            let e2e_ns = in_times_rx
+                                                .lock()
+                                                .remove(&hdr.ack_input_seq)
+                                                .map(|t_in| t_now.saturating_sub(t_in))
+                                                .unwrap_or(one_way + enc_ns);
+                                            let mut h = hist_rx.lock();
+                                            h.push(latest_rtt_ns, enc_ns, one_way, 0, e2e_ns);
+                                            let mut bc = bc_rx.lock();
+                                            bc.2 += 1;
+                                            let secs = bc.0.elapsed().as_secs_f32();
+                                            if secs >= 0.25 {
+                                                let fps = bc.2 as f32 / secs;
+                                                let mbps = (bc.1 as f32 * 8.0) / (secs * 1_000_000.0);
+                                                sh.stats = h.snapshot(fps, mbps);
+                                                *bc = (Instant::now(), 0, 0);
+                                            }
+                                            let min_keep = hdr.frame_seq.saturating_sub(6);
+                                            video_asm.retain(|&s, _| s >= min_keep);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn udp rx: {e}"))?;
+
+        // Thread 3: TCP control rx (cursor bitmaps, pongs, display updates).
+        let mut ctrl_rx = sess.ctrl_rx;
+        let stop_ctrl = stop.clone();
+        let shared_ctrl = shared.clone();
+        thread::Builder::new()
+            .name("crandesk-client-ctrl".into())
+            .spawn(move || {
+                let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(250)));
+                while !stop_ctrl.load(Ordering::Acquire) {
+                    match ctrl_rx.recv() {
+                        Ok(ControlMsg::Displays(d)) => {
+                            if let Some(first) = d.first() {
+                                shared_ctrl.lock().frame_size = (first.width, first.height);
+                            }
+                        }
+                        Ok(ControlMsg::Bye) => break,
+                        Ok(_) => {}
+                        Err(crandesk_proto::session::SessionError::Io(e))
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn ctrl rx: {e}"))?;
+
+        Ok(Self {
+            shared,
+            stop,
+            udp,
+            udp_tx,
+            ctrl_tx,
+            active_target,
+            input_seq: AtomicU32::new(1),
+            input_times,
+        })
+    }
+
+    /// Sends an input event over the sealed fast-path UDP socket (and updates local cursor immediately).
+    pub fn send_input(&self, action: InputAction) {
+        let seq = self.input_seq.fetch_add(1, Ordering::AcqRel);
+        let t_in = now_ns();
+        {
+            let mut times = self.input_times.lock();
+            if times.len() > 256 {
+                times.clear();
+            }
+            times.insert(seq, t_in);
+        }
+        if let InputAction::PointerMoveAbs { x, y } = action {
+            let mut sh = self.shared.lock();
+            sh.cursor_norm = (x, y);
+            sh.cursor_visible = true;
+        }
+        let mut raw = Vec::with_capacity(64);
+        encode_input_datagram(seq, t_in, &action, &mut raw);
+        let mut pbuf = PacketBuf::new();
+        if self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
+            let dst = *self.active_target.lock();
+            let _ = self.udp.send_to(pbuf.datagram(), dst);
+        }
+        // Mirror discrete state changes over TCP so keys/buttons never stick on loss.
+        if matches!(
+            action,
+            InputAction::PointerButton { .. } | InputAction::Key { .. } | InputAction::Text { .. }
+        ) {
+            let _ = self.ctrl_tx.lock().send(&ControlMsg::ReliableInput {
+                seq,
+                t_input_ns: t_in,
+                action,
+            });
+        }
+    }
+
+    pub fn set_codec(&self, codec: CodecMode) {
+        self.shared.lock().active_codec = codec;
+        let _ = self.ctrl_tx.lock().send(&ControlMsg::Preferences {
+            codec,
+            max_fps: 240,
+            bitrate_bps: 40_000_000,
+        });
+    }
+
+    pub fn request_keyframe(&self) {
+        let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestKeyFrame);
+    }
+
+    pub fn disconnect(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.ctrl_tx.lock().send(&ControlMsg::Bye);
+        let mut sh = self.shared.lock();
+        sh.connected_name = None;
+        sh.active_path = None;
+        sh.active_addr.clear();
+    }
+}
+
+impl Drop for ViewerSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn parse_endpoint(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let with_port = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:{DEFAULT_PORT}")
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {with_port}: {e}"))?
+        .find(|a| a.is_ipv4())
+        .or_else(|| with_port.to_socket_addrs().ok().and_then(|mut it| it.next()))
+        .ok_or_else(|| format!("no address for {with_port}"))
+}

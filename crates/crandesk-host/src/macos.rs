@@ -1,0 +1,605 @@
+//! macOS ultra-low-latency host backend:
+//! - ScreenCaptureKit live display capture (reusing the exact pattern from `cranvr/host`)
+//! - `CGEventPost` direct mouse/scroll/keyboard injection
+//! - Independent cursor position polling via `CGEventGetLocation`
+
+use crate::{CapturedFrame, CursorBitmapData, CursorCapturer, InputInjector, ScreenCapturer};
+use block2::RcBlock;
+use crandesk_proto::message::{DisplayInfo, InputAction, Key, MouseButton, mods};
+use crandesk_proto::now_ns;
+use crandesk_proto::wire::CursorPos;
+use cranvr_vt::PixelBuffer;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamOutput, SCStreamOutputType,
+};
+use parking_lot::{Condvar, Mutex};
+use std::ffi::c_void;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGPoint,
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMSampleBufferGetImageBuffer(sample: *const c_void) -> *mut c_void;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVPixelBufferLockBaseAddress(buf: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(buf: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(buf: *mut c_void) -> *mut u8;
+    fn CVPixelBufferGetBytesPerRow(buf: *mut c_void) -> usize;
+    fn CVPixelBufferGetWidth(buf: *mut c_void) -> usize;
+    fn CVPixelBufferGetHeight(buf: *mut c_void) -> usize;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        kind: u32,
+        point: CGPoint,
+        button: u32,
+    ) -> *mut c_void;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
+        units: u32,
+        count: u32,
+        w1: i32,
+        w2: i32,
+        w3: i32,
+    ) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CFRelease(cf: *const c_void);
+}
+
+struct SendBox<T>(T);
+unsafe impl<T> Send for SendBox<T> {}
+
+#[derive(Default)]
+struct FrameSlot {
+    seq: u64,
+    buf: Option<(u64, PixelBuffer)>,
+}
+
+struct OutputState {
+    slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "CranDeskScreenOutput"]
+    #[ivars = OutputState]
+    struct Output;
+
+    unsafe impl NSObjectProtocol for Output {}
+
+    unsafe impl SCStreamOutput for Output {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if kind != SCStreamOutputType::Screen {
+                return;
+            }
+            let image = unsafe {
+                CMSampleBufferGetImageBuffer(sample as *const CMSampleBuffer as *const c_void)
+            };
+            if image.is_null() {
+                return;
+            }
+            unsafe {
+                CFRetain(image);
+            }
+            let pb = unsafe { PixelBuffer::adopt_raw(image as _) };
+            let (lock, cv) = &*self.ivars().slot;
+            let mut guard = lock.lock();
+            guard.seq += 1;
+            let seq = guard.seq;
+            guard.buf = Some((seq, pb));
+            cv.notify_one();
+        }
+    }
+);
+
+impl Output {
+    fn new(slot: Arc<(Mutex<FrameSlot>, Condvar)>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputState { slot });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn describe_error(err: *mut NSError) -> String {
+    unsafe {
+        err.as_ref()
+            .map(|e| e.localizedDescription().to_string())
+            .unwrap_or_else(|| "unknown ScreenCaptureKit error".into())
+    }
+}
+
+fn find_display(id: Option<u32>) -> Result<(Retained<SCDisplay>, u32), String> {
+    let (tx, rx) = mpsc::channel();
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        let res = match unsafe { Retained::retain(content) } {
+            Some(c) => Ok(SendBox(c)),
+            None => Err(describe_error(error)),
+        };
+        let _ = tx.send(res);
+    });
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+    let content = rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "ScreenCaptureKit timed out".to_string())?
+        .map_err(|e| format!("Screen Recording permission needed ({e})"))?
+        .0;
+    let displays = unsafe { content.displays() };
+    let chosen = match id {
+        Some(target) => displays.iter().find(|d| unsafe { d.displayID() } == target),
+        None => {
+            let main_id = unsafe { CGMainDisplayID() };
+            displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == main_id)
+                .or_else(|| displays.firstObject())
+        }
+    }
+    .ok_or_else(|| "no capturable display found".to_string())?;
+    let disp_id = unsafe { chosen.displayID() };
+    Ok((chosen, disp_id))
+}
+
+pub struct MacCapturer {
+    display_info: DisplayInfo,
+    stream: Retained<SCStream>,
+    _output: Retained<Output>,
+    slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+    last_seq: u64,
+}
+
+unsafe impl Send for MacCapturer {}
+
+impl MacCapturer {
+    pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
+        let (sc_disp, disp_id) = find_display(display_id)?;
+        let width = unsafe { sc_disp.width() } as u32;
+        let height = unsafe { sc_disp.height() } as u32;
+        let bounds = unsafe { CGDisplayBounds(disp_id) };
+        let scale_milli = if bounds.size.x > 0.0 {
+            ((width as f64 / bounds.size.x) * 1000.0).round() as u32
+        } else {
+            1000
+        };
+
+        // Keep default cap at native logical size (up to 1920x1080 or display) to match bandwidth.
+        let cap_w = width.min(2560);
+        let cap_h = ((height as u64 * cap_w as u64) / width.max(1) as u64) as u32;
+
+        let empty: Retained<NSArray<objc2_screen_capture_kit::SCWindow>> = NSArray::new();
+        let filter = unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &sc_disp,
+                &empty,
+            )
+        };
+        let cfg = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            cfg.setWidth(cap_w as usize);
+            cfg.setHeight(cap_h as usize);
+            cfg.setPixelFormat(K_CV_PIXEL_FORMAT_32BGRA);
+            cfg.setQueueDepth(2);
+            cfg.setShowsCursor(false);
+            let frame_time = CMTime {
+                value: 1,
+                timescale: fps.clamp(1, 240) as i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            };
+            cfg.setMinimumFrameInterval(frame_time);
+        }
+
+        let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
+        let output = Output::new(slot.clone());
+        let stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, None)
+        };
+        let queue = DispatchQueue::new("dev.crandesk.capture", None);
+        let proto = ProtocolObject::from_ref(&*output);
+        unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    proto,
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| format!("addStreamOutput: {}", e.localizedDescription()))?;
+        }
+        let (tx, rx) = mpsc::channel();
+        let started = RcBlock::new(move |err: *mut NSError| {
+            let res = if err.is_null() {
+                Ok(())
+            } else {
+                Err(describe_error(err))
+            };
+            let _ = tx.send(res);
+        });
+        unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "capture start timed out".to_string())?
+            .map_err(|e| format!("capture start failed: {e}"))?;
+
+        Ok(Self {
+            display_info: DisplayInfo {
+                index: 0,
+                name: format!("Mac Display {cap_w}x{cap_h}"),
+                width: cap_w,
+                height: cap_h,
+                refresh_hz: fps.clamp(1, 240),
+                scale_milli,
+                primary: true,
+            },
+            stream,
+            _output: output,
+            slot,
+            last_seq: 0,
+        })
+    }
+}
+
+impl Drop for MacCapturer {
+    fn drop(&mut self) {
+        let handler = RcBlock::new(|_err: *mut NSError| {});
+        unsafe {
+            self.stream.stopCaptureWithCompletionHandler(Some(&handler));
+        }
+    }
+}
+
+impl ScreenCapturer for MacCapturer {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        vec![self.display_info.clone()]
+    }
+
+    fn select_display(&mut self, _index: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
+        let (lock, cv) = &*self.slot;
+        let mut guard = lock.lock();
+        if guard.seq == self.last_seq {
+            let _ = cv.wait_for(&mut guard, timeout);
+        }
+        if guard.seq == self.last_seq {
+            return Ok(None);
+        }
+        let Some((seq, pb)) = guard.buf.take() else {
+            return Ok(None);
+        };
+        self.last_seq = seq;
+        drop(guard);
+
+        let t_capture_ns = now_ns();
+        let raw = pb.raw() as *mut c_void;
+        unsafe {
+            // kCVPixelBufferLock_ReadOnly = 1
+            if CVPixelBufferLockBaseAddress(raw, 1) != 0 {
+                return Ok(None);
+            }
+            let base = CVPixelBufferGetBaseAddress(raw);
+            let stride = CVPixelBufferGetBytesPerRow(raw);
+            let w = CVPixelBufferGetWidth(raw) as u32;
+            let h = CVPixelBufferGetHeight(raw) as u32;
+            let len = stride * h as usize;
+            let pixels = if !base.is_null() && len > 0 {
+                std::slice::from_raw_parts(base, len).to_vec()
+            } else {
+                CVPixelBufferUnlockBaseAddress(raw, 1);
+                return Ok(None);
+            };
+            CVPixelBufferUnlockBaseAddress(raw, 1);
+            Ok(Some(CapturedFrame {
+                width: w,
+                height: h,
+                stride,
+                is_bgra: true,
+                pixels,
+                damage_rects: None,
+                cursor_baked: false,
+                t_capture_ns,
+            }))
+        }
+    }
+}
+
+pub struct MacInput;
+
+impl MacInput {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for MacInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputInjector for MacInput {
+    fn inject(&mut self, action: &InputAction, _display: &DisplayInfo) {
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let w = bounds.size.x.max(1.0);
+        let h = bounds.size.y.max(1.0);
+        let to_pt = |nx: f32, ny: f32| CGPoint {
+            x: bounds.origin.x + nx.clamp(0.0, 1.0) as f64 * w,
+            y: bounds.origin.y + ny.clamp(0.0, 1.0) as f64 * h,
+        };
+        unsafe {
+            match action {
+                InputAction::PointerMoveAbs { x, y } => {
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), 5, to_pt(*x, *y), 0);
+                    if !ev.is_null() {
+                        CGEventPost(0, ev);
+                        CFRelease(ev);
+                    }
+                }
+                InputAction::PointerMoveRel { dx, dy } => {
+                    let cur = current_cursor_pt();
+                    let pt = CGPoint {
+                        x: (cur.x + *dx as f64).clamp(bounds.origin.x, bounds.origin.x + w),
+                        y: (cur.y + *dy as f64).clamp(bounds.origin.y, bounds.origin.y + h),
+                    };
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), 5, pt, 0);
+                    if !ev.is_null() {
+                        CGEventPost(0, ev);
+                        CFRelease(ev);
+                    }
+                }
+                InputAction::PointerButton {
+                    button,
+                    pressed,
+                    x,
+                    y,
+                } => {
+                    let (kind, btn) = match (button, pressed) {
+                        (MouseButton::Left, true) => (1, 0),
+                        (MouseButton::Left, false) => (2, 0),
+                        (MouseButton::Right, true) => (3, 1),
+                        (MouseButton::Right, false) => (4, 1),
+                        (MouseButton::Middle, true) => (25, 2),
+                        (MouseButton::Middle, false) => (26, 2),
+                        (_, true) => (25, 2),
+                        (_, false) => (26, 2),
+                    };
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, to_pt(*x, *y), btn);
+                    if !ev.is_null() {
+                        CGEventPost(0, ev);
+                        CFRelease(ev);
+                    }
+                }
+                InputAction::Scroll { dx, dy } => {
+                    // kCGScrollEventUnitPixel = 0
+                    let ev = CGEventCreateScrollWheelEvent2(
+                        std::ptr::null(),
+                        0,
+                        2,
+                        *dy as i32,
+                        *dx as i32,
+                        0,
+                    );
+                    if !ev.is_null() {
+                        CGEventPost(0, ev);
+                        CFRelease(ev);
+                    }
+                }
+                InputAction::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                } => {
+                    if let Some(vk) = key_to_macos_vk(*key) {
+                        let ev = CGEventCreateKeyboardEvent(std::ptr::null(), vk, *pressed);
+                        if !ev.is_null() {
+                            let mut flags = 0u64;
+                            if modifiers & mods::SHIFT != 0 {
+                                flags |= 1 << 17;
+                            }
+                            if modifiers & mods::CTRL != 0 {
+                                flags |= 1 << 18;
+                            }
+                            if modifiers & mods::ALT != 0 {
+                                flags |= 1 << 19;
+                            }
+                            if modifiers & mods::META != 0 {
+                                flags |= 1 << 20;
+                            }
+                            CGEventSetFlags(ev, flags);
+                            CGEventPost(0, ev);
+                            CFRelease(ev);
+                        }
+                    }
+                }
+                InputAction::Text { .. } => {}
+            }
+        }
+    }
+}
+
+fn current_cursor_pt() -> CGPoint {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return CGPoint::default();
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        pt
+    }
+}
+
+fn key_to_macos_vk(key: Key) -> Option<u16> {
+    Some(match key {
+        Key::Char(b'a' | b'A') => 0,
+        Key::Char(b's' | b'S') => 1,
+        Key::Char(b'd' | b'D') => 2,
+        Key::Char(b'f' | b'F') => 3,
+        Key::Char(b'h' | b'H') => 4,
+        Key::Char(b'g' | b'G') => 5,
+        Key::Char(b'z' | b'Z') => 6,
+        Key::Char(b'x' | b'X') => 7,
+        Key::Char(b'c' | b'C') => 8,
+        Key::Char(b'v' | b'V') => 9,
+        Key::Char(b'b' | b'B') => 11,
+        Key::Char(b'q' | b'Q') => 12,
+        Key::Char(b'w' | b'W') => 13,
+        Key::Char(b'e' | b'E') => 14,
+        Key::Char(b'r' | b'R') => 15,
+        Key::Char(b'y' | b'Y') => 16,
+        Key::Char(b't' | b'T') => 17,
+        Key::Char(b'1') => 18,
+        Key::Char(b'2') => 19,
+        Key::Char(b'3') => 20,
+        Key::Char(b'4') => 21,
+        Key::Char(b'6') => 22,
+        Key::Char(b'5') => 23,
+        Key::Char(b'=') => 24,
+        Key::Char(b'9') => 25,
+        Key::Char(b'7') => 26,
+        Key::Char(b'-') => 27,
+        Key::Char(b'8') => 28,
+        Key::Char(b'0') => 29,
+        Key::Char(b']') => 30,
+        Key::Char(b'o' | b'O') => 31,
+        Key::Char(b'u' | b'U') => 32,
+        Key::Char(b'[') => 33,
+        Key::Char(b'i' | b'I') => 34,
+        Key::Char(b'p' | b'P') => 35,
+        Key::Enter => 36,
+        Key::Char(b'l' | b'L') => 37,
+        Key::Char(b'j' | b'J') => 38,
+        Key::Char(b'\'') => 39,
+        Key::Char(b'k' | b'K') => 40,
+        Key::Char(b';') => 41,
+        Key::Char(b'\\') => 42,
+        Key::Char(b',') => 43,
+        Key::Char(b'/') => 44,
+        Key::Char(b'n' | b'N') => 45,
+        Key::Char(b'm' | b'M') => 46,
+        Key::Char(b'.') => 47,
+        Key::Tab => 48,
+        Key::Space => 49,
+        Key::Char(b'`') => 50,
+        Key::Backspace => 51,
+        Key::Escape => 53,
+        Key::MetaLeft => 55,
+        Key::ShiftLeft => 56,
+        Key::CapsLock => 57,
+        Key::AltLeft => 58,
+        Key::ControlLeft => 59,
+        Key::Delete => 117,
+        Key::Home => 115,
+        Key::End => 119,
+        Key::PageUp => 116,
+        Key::PageDown => 121,
+        Key::Left => 123,
+        Key::Right => 124,
+        Key::Down => 125,
+        Key::Up => 126,
+        Key::F1 => 122,
+        Key::F2 => 120,
+        Key::F3 => 99,
+        Key::F4 => 118,
+        Key::F5 => 96,
+        Key::F6 => 97,
+        Key::F7 => 98,
+        Key::F8 => 100,
+        Key::F9 => 101,
+        Key::F10 => 109,
+        Key::F11 => 103,
+        Key::F12 => 111,
+        Key::Raw(v) => v as u16,
+        _ => return None,
+    })
+}
+
+pub struct MacCursor {
+    last_x: i32,
+    last_y: i32,
+    seq: u32,
+}
+
+impl MacCursor {
+    pub fn new() -> Self {
+        Self {
+            last_x: -1,
+            last_y: -1,
+            seq: 0,
+        }
+    }
+}
+
+impl Default for MacCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CursorCapturer for MacCursor {
+    fn poll(&mut self, display: &DisplayInfo) -> Option<(CursorPos, Option<CursorBitmapData>)> {
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let pt = current_cursor_pt();
+        let nx = ((pt.x - bounds.origin.x) / bounds.size.x.max(1.0)).clamp(0.0, 1.0);
+        let ny = ((pt.y - bounds.origin.y) / bounds.size.y.max(1.0)).clamp(0.0, 1.0);
+        let x = (nx * display.width as f64).round() as i32;
+        let y = (ny * display.height as f64).round() as i32;
+        if x == self.last_x && y == self.last_y {
+            return None;
+        }
+        self.last_x = x;
+        self.last_y = y;
+        self.seq = self.seq.wrapping_add(1);
+        Some((
+            CursorPos {
+                seq: self.seq,
+                visible: true,
+                t_host_ns: now_ns(),
+                cursor_id: 0,
+                x,
+                y,
+            },
+            None,
+        ))
+    }
+}

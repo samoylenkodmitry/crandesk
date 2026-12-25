@@ -1,0 +1,439 @@
+//! Zero-config LAN discovery (`CRDK` magic over UDP broadcast + IPv6 link-local `ff02::1`)
+//! plus local interface enumeration for direct multi-path racing across Thunderbolt, LAN, Wi-Fi,
+//! and Tailscale.
+//!
+//! Queries are strictly larger than answers to prevent reflection/amplification.
+
+use crate::identity::FINGERPRINT_LEN;
+use crate::message::{CandidateAddr, PathKind};
+use crate::{MAGIC, PROTOCOL_VERSION};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const KIND_QUERY: u8 = 1;
+const KIND_ANSWER: u8 = 2;
+/// Fixed query length (>= max possible answer length).
+pub const QUERY_LEN: usize = 224;
+pub const MAX_NAME: usize = 40;
+pub const MAX_CANDIDATES: usize = 8;
+
+/// Sanitizes a peer display name to fit discovery packets.
+pub fn clean_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_NAME {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_owned()
+}
+
+/// Discovery request broadcast by viewers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub version: u16,
+    pub nonce: u64,
+}
+
+impl Query {
+    pub fn new(nonce: u64) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            nonce,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; QUERY_LEN] {
+        let mut buf = [0u8; QUERY_LEN];
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4] = KIND_QUERY;
+        buf[5..7].copy_from_slice(&self.version.to_le_bytes());
+        buf[7..15].copy_from_slice(&self.nonce.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 15 || bytes[0..4] != MAGIC || bytes[4] != KIND_QUERY {
+            return None;
+        }
+        Some(Self {
+            version: u16::from_le_bytes([bytes[5], bytes[6]]),
+            nonce: u64::from_le_bytes(bytes[7..15].try_into().ok()?),
+        })
+    }
+}
+
+/// Discovery response advertising a host and all its direct candidate addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub version: u16,
+    pub nonce: u64,
+    pub port: u16,
+    pub fingerprint: [u8; FINGERPRINT_LEN],
+    pub caps: u32,
+    pub name: String,
+    pub candidates: Vec<CandidateAddr>,
+}
+
+impl Answer {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(192);
+        out.extend_from_slice(&MAGIC);
+        out.push(KIND_ANSWER);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.extend_from_slice(&self.port.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint);
+        out.extend_from_slice(&self.caps.to_le_bytes());
+
+        let name = clean_name(&self.name);
+        let name_bytes = name.as_bytes();
+        out.push(name_bytes.len() as u8);
+        out.extend_from_slice(name_bytes);
+
+        let count = self.candidates.len().min(MAX_CANDIDATES);
+        out.push(count as u8);
+        for c in &self.candidates[..count] {
+            out.push(c.kind as u8);
+            out.extend_from_slice(&c.port.to_le_bytes());
+            match c.ip {
+                IpAddr::V4(v4) => {
+                    out.push(4);
+                    out.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    out.push(6);
+                    out.extend_from_slice(&v6.octets());
+                }
+            }
+        }
+        debug_assert!(out.len() <= QUERY_LEN, "answer must not exceed query size");
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 31 || bytes[0..4] != MAGIC || bytes[4] != KIND_ANSWER {
+            return None;
+        }
+        let version = u16::from_le_bytes([bytes[5], bytes[6]]);
+        let nonce = u64::from_le_bytes(bytes[7..15].try_into().ok()?);
+        let port = u16::from_le_bytes([bytes[15], bytes[16]]);
+        let fingerprint: [u8; FINGERPRINT_LEN] = bytes[17..25].try_into().ok()?;
+        let caps = u32::from_le_bytes(bytes[25..29].try_into().ok()?);
+        let name_len = bytes[29] as usize;
+        let mut at = 30;
+        if name_len > MAX_NAME || at + name_len + 1 > bytes.len() {
+            return None;
+        }
+        let name = std::str::from_utf8(&bytes[at..at + name_len])
+            .ok()?
+            .to_owned();
+        at += name_len;
+        let cand_count = (bytes[at] as usize).min(MAX_CANDIDATES);
+        at += 1;
+        let mut candidates = Vec::with_capacity(cand_count);
+        for _ in 0..cand_count {
+            if at + 4 > bytes.len() {
+                break;
+            }
+            let kind = match bytes[at] {
+                0 => PathKind::Thunderbolt,
+                1 => PathKind::Lan,
+                2 => PathKind::Wifi,
+                3 => PathKind::Tailscale,
+                _ => PathKind::Other,
+            };
+            let cport = u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]);
+            let fam = bytes[at + 3];
+            at += 4;
+            let ip = match fam {
+                4 => {
+                    if at + 4 > bytes.len() {
+                        break;
+                    }
+                    let oct: [u8; 4] = bytes[at..at + 4].try_into().ok()?;
+                    at += 4;
+                    IpAddr::V4(Ipv4Addr::from(oct))
+                }
+                6 => {
+                    if at + 16 > bytes.len() {
+                        break;
+                    }
+                    let oct: [u8; 16] = bytes[at..at + 16].try_into().ok()?;
+                    at += 16;
+                    IpAddr::V6(Ipv6Addr::from(oct))
+                }
+                _ => break,
+            };
+            candidates.push(CandidateAddr {
+                ip,
+                port: cport,
+                kind,
+            });
+        }
+        Some(Self {
+            version,
+            nonce,
+            port,
+            fingerprint,
+            caps,
+            name,
+            candidates,
+        })
+    }
+}
+
+/// Enumerates local non-loopback candidate addresses classified by interface type.
+/// Prefers Thunderbolt bridges, Ethernet LAN, Wi-Fi, then Tailscale direct peers.
+pub fn local_candidates(port: u16) -> Vec<CandidateAddr> {
+    let mut out = enumerate_os_candidates(port);
+    out.sort_by_key(|c| (c.kind, !c.ip.is_ipv4()));
+    out.dedup_by(|a, b| a.ip == b.ip && a.port == b.port);
+    out.truncate(MAX_CANDIDATES);
+    out
+}
+
+#[cfg(all(feature = "std", unix))]
+fn enumerate_os_candidates(port: u16) -> Vec<CandidateAddr> {
+    use std::ffi::CStr;
+    let mut out = Vec::new();
+    let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: POSIX getifaddrs populates `ifa` and we free it before returning.
+    if unsafe { libc::getifaddrs(&mut ifa) } != 0 {
+        return out;
+    }
+    let mut cur = ifa;
+    while !cur.is_null() {
+        let entry = unsafe { &*cur };
+        cur = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        let flags = entry.ifa_flags as i32;
+        if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_LOOPBACK) != 0 {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
+        let ip = if family == libc::AF_INET {
+            let sin = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+            let v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            if v4.is_unspecified() || v4.is_loopback() {
+                continue;
+            }
+            IpAddr::V4(v4)
+        } else if family == libc::AF_INET6 {
+            let sin6 = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
+            let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            if v6.is_unspecified() || v6.is_loopback() {
+                continue;
+            }
+            // Skip link-local IPv6 in advertised lists (no scope ID across peers).
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                continue;
+            }
+            IpAddr::V6(v6)
+        } else {
+            continue;
+        };
+        let kind = classify_iface(&name, ip);
+        // Skip noisy Docker/Anbox/Waydroid virtual bridges.
+        if name.starts_with("docker")
+            || name.starts_with("anbox")
+            || name.starts_with("waydroid")
+            || name.starts_with("br-")
+        {
+            continue;
+        }
+        out.push(CandidateAddr { ip, port, kind });
+    }
+    unsafe { libc::freeifaddrs(ifa) };
+    out
+}
+
+#[cfg(not(all(feature = "std", unix)))]
+fn enumerate_os_candidates(_port: u16) -> Vec<CandidateAddr> {
+    Vec::new()
+}
+
+fn classify_iface(name: &str, ip: IpAddr) -> PathKind {
+    let by_ip = PathKind::classify_ip(ip);
+    if by_ip == PathKind::Tailscale {
+        return PathKind::Tailscale;
+    }
+    if name.starts_with("bridge") || name.starts_with("thunderbolt") {
+        return PathKind::Thunderbolt;
+    }
+    if name.starts_with("wl") || name.starts_with("awdl") {
+        return PathKind::Wifi;
+    }
+    if name.starts_with("eth") || name.starts_with("enp") || name.starts_with("eno") {
+        return PathKind::Lan;
+    }
+    by_ip
+}
+
+/// Broadcasts a discovery query on UDP IPv4 broadcast + subnet broadcasts and collects replies.
+#[cfg(feature = "std")]
+pub fn discover_lan(port: u16, timeout: std::time::Duration) -> Vec<(std::net::SocketAddr, Answer)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::collections::HashMap;
+    use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+    use std::time::Instant;
+
+    let nonce = crate::now_ns();
+    let query = Query::new(nonce).encode();
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_nonblocking(true);
+    let _ = sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
+    let udp: UdpSocket = sock.into();
+
+    let mut targets = vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port))];
+    for c in local_candidates(port) {
+        if let IpAddr::V4(v4) = c.ip {
+            let o = v4.octets();
+            if c.kind == PathKind::Lan || c.kind == PathKind::Wifi {
+                targets.push(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(o[0], o[1], o[2], 255),
+                    port,
+                )));
+            }
+        }
+    }
+    for t in &targets {
+        let _ = udp.send_to(&query, t);
+    }
+
+    let mut found: HashMap<[u8; FINGERPRINT_LEN], (SocketAddr, Answer)> = HashMap::new();
+    let deadline = Instant::now() + timeout;
+    let mut last_send = Instant::now();
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        if last_send.elapsed() >= std::time::Duration::from_millis(200) {
+            for t in &targets {
+                let _ = udp.send_to(&query, t);
+            }
+            last_send = Instant::now();
+        }
+        match udp.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if let Some(mut ans) = Answer::decode(&buf[..n])
+                    && ans.nonce == nonce
+                {
+                    if !ans.candidates.iter().any(|c| c.ip == src.ip() && c.port == ans.port) {
+                        ans.candidates.insert(
+                            0,
+                            CandidateAddr {
+                                ip: src.ip(),
+                                port: ans.port,
+                                kind: PathKind::classify_ip(src.ip()),
+                            },
+                        );
+                    }
+                    found.entry(ans.fingerprint).or_insert((src, ans));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    found.into_values().collect()
+}
+
+/// Sends a direct unicast discovery query to `addr` (e.g. Tailscale IP or cross-subnet IP).
+#[cfg(feature = "std")]
+pub fn probe_direct(
+    addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> Option<(std::net::SocketAddr, Answer)> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    let nonce = crate::now_ns();
+    let query = Query::new(nonce).encode();
+    let bind_addr: SocketAddr = if addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let udp = UdpSocket::bind(bind_addr).ok()?;
+    udp.set_read_timeout(Some(timeout)).ok()?;
+    udp.send_to(&query, addr).ok()?;
+    let mut buf = [0u8; 512];
+    let (n, src) = udp.recv_from(&mut buf).ok()?;
+    let mut ans = Answer::decode(&buf[..n])?;
+    if ans.nonce != nonce {
+        return None;
+    }
+    if !ans.candidates.iter().any(|c| c.ip == src.ip() && c.port == ans.port) {
+        ans.candidates.insert(
+            0,
+            CandidateAddr {
+                ip: src.ip(),
+                port: ans.port,
+                kind: PathKind::classify_ip(src.ip()),
+            },
+        );
+    }
+    Some((src, ans))
+}
+
+/// Runs a UDP discovery responder on `port` (`SO_REUSEPORT` where supported).
+#[cfg(feature = "std")]
+pub fn spawn_responder(
+    port: u16,
+    host_name: String,
+    fingerprint: [u8; FINGERPRINT_LEN],
+    caps: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::{SocketAddrV4, UdpSocket};
+    use std::sync::atomic::Ordering;
+
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    sock.set_reuse_port(true)?;
+    sock.set_broadcast(true)?;
+    sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    let udp: UdpSocket = sock.into();
+    udp.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
+
+    Ok(std::thread::Builder::new()
+        .name("crandesk-discovery".into())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            while !stop.load(Ordering::Relaxed) {
+                match udp.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if let Some(q) = Query::decode(&buf[..n]) {
+                            let answer = Answer {
+                                version: PROTOCOL_VERSION,
+                                nonce: q.nonce,
+                                port,
+                                fingerprint,
+                                caps,
+                                name: host_name.clone(),
+                                candidates: local_candidates(port),
+                            };
+                            let bytes = answer.encode();
+                            let _ = udp.send_to(&bytes, src);
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        })?)
+}

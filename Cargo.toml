@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crandesk-proto",
+    "crates/crandesk-core",
+    "crates/crandesk-ui",
+    "crates/crandesk-host",
+    "crates/crandesk-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+crandesk-proto = { path = "crates/crandesk-proto" }
+crandesk-core = { path = "crates/crandesk-core" }
+crandesk-ui = { path = "crates/crandesk-ui" }
+crandesk-host = { path = "crates/crandesk-host" }
+
+cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e", default-features = false, features = ["pure-crypto"] }
+cranvr-vt = { git = "https://github.com/samoylenkodmitry/cranvr", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e" }
+
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7", default-features = false }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7", default-features = false }
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7", default-features = false }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["checked-decode"] }
+log = "0.4"
+env_logger = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
+parking_lot = "0.12.5"
+wgpu = { package = "cranpose-wgpu", git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7", default-features = false, features = ["std"] }
+
+[patch.crates-io]
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7" }
+cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7" }
+cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "2d89380e08c1bc650ad3d18077f8b56050e9e0d7" }
+
+[profile.dev.package.lz4_flex]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
