@@ -495,6 +495,7 @@ mod linux {
         if let Ok(list) = Command::new("wl-paste").arg("--list-types").output()
             && list.status.success()
         {
+            let mut wl_items: Vec<(String, Vec<u8>)> = Vec::new();
             let types = String::from_utf8_lossy(&list.stdout);
             let has = |mime: &str| types.lines().any(|l| l.trim() == mime);
             for (mime, uti) in [
@@ -505,7 +506,7 @@ mod linux {
                 ("text/plain", "public.utf8-plain-text"),
                 ("image/png", "public.png"),
             ] {
-                if !has(mime) || items.iter().any(|(u, _)| u == uti) {
+                if !has(mime) || wl_items.iter().any(|(u, _)| u == uti) {
                     continue;
                 }
                 if let Ok(out) = Command::new("wl-paste")
@@ -514,10 +515,10 @@ mod linux {
                     && out.status.success()
                     && !out.stdout.is_empty()
                 {
-                    items.push((uti.to_owned(), out.stdout));
+                    wl_items.push((uti.to_owned(), out.stdout));
                 }
             }
-            if let Some(p) = pack_bundle(items) {
+            if let Some(p) = pack_bundle(wl_items) {
                 return Some(p);
             }
         }
