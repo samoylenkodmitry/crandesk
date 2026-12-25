@@ -70,22 +70,36 @@ impl AppController {
                 shared.lock().status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
                 let mut by_fp: HashMap<[u8; 8], PeerCard> = HashMap::new();
 
-                // 1. LAN UDP broadcast discovery
+                // 1. LAN UDP broadcast discovery — keep reachable source addr, upgrade only to faster verified candidates.
                 for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(450)) {
-                    let best = ans
-                        .candidates
-                        .iter()
-                        .map(|c| (c.kind, SocketAddr::new(c.ip, c.port)))
-                        .min_by_key(|(k, _)| *k)
-                        .unwrap_or_else(|| (PathKind::classify_ip(src.ip()), SocketAddr::new(src.ip(), ans.port)));
-                    let rtt = sys_info::probe_rtt_ms(best.1, Duration::from_millis(180));
+                    let src_addr = SocketAddr::new(src.ip(), ans.port);
+                    let src_rtt = sys_info::probe_rtt_ms(src_addr, Duration::from_millis(180));
+                    let mut chosen = (
+                        PathKind::classify_ip(src.ip()),
+                        src_addr,
+                        src_rtt,
+                    );
+                    for c in &ans.candidates {
+                        if !c.ip.is_ipv4() || c.kind >= chosen.0 {
+                            continue;
+                        }
+                        let ca = SocketAddr::new(c.ip, c.port);
+                        if ca == src_addr {
+                            continue;
+                        }
+                        if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(100))
+                            && chosen.2.is_none_or(|prev| rtt < prev + 0.5)
+                        {
+                            chosen = (c.kind, ca, Some(rtt));
+                        }
+                    }
                     by_fp.insert(
                         ans.fingerprint,
                         PeerCard {
                             name: ans.name,
-                            endpoint: best.1.to_string(),
-                            path_kind: Some(best.0),
-                            rtt_ms: rtt,
+                            endpoint: chosen.1.to_string(),
+                            path_kind: Some(chosen.0),
+                            rtt_ms: chosen.2,
                             trusted: false,
                             online: true,
                         },

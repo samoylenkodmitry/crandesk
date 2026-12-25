@@ -5,7 +5,7 @@
 
 use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
-use cranpose_core::{LaunchedEffect, delay, mutableStateOf, remember};
+use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
     Alignment, BitmapPainter, BoxSpec, Color, ColumnSpec, ContentScale, HorizontalAlignment,
     ImageBitmap, Key as UiKey, KeyEvent, KeyEventType, LinearArrangement, Modifier, PointerButton,
@@ -216,8 +216,8 @@ fn map_key(event: &KeyEvent) -> Option<(DeskKey, u8)> {
 
 #[composable]
 pub fn CranDeskApp(host: DeskHostHandle) {
-    let tick = mutableStateOf(0u64);
-    let hud_visible = mutableStateOf(true);
+    let tick = rememberMutableStateOf(|| 0u64);
+    let hud_visible = rememberMutableStateOf(|| true);
     let state = host.0.state();
     let active = state.connected_name.is_some();
 
@@ -274,7 +274,7 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec::new()
-                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 {
                     let host = host.clone();
@@ -283,7 +283,7 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                     let port = state.host_port;
                     move || {
                         Column(
-                            Modifier::empty(),
+                            Modifier::empty().weight(1.0),
                             ColumnSpec::new()
                                 .vertical_arrangement(LinearArrangement::spaced_by(2.0))
                                 .horizontal_alignment(HorizontalAlignment::Start),
@@ -293,10 +293,10 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                     Text(
                                         "CranDesk",
                                         Modifier::empty(),
-                                        text_style(24.0, Color::WHITE, true),
+                                        text_style(22.0, Color::WHITE, true),
                                     );
                                     Text(
-                                        format!("Direct LAN & Tailscale  •  {name}  •  port {port}"),
+                                        format!("{name}  •  :{port}"),
                                         Modifier::empty(),
                                         text_style(12.0, muted, false),
                                     );
@@ -306,18 +306,18 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                         Row(
                             Modifier::empty(),
                             RowSpec::new()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
+                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                             {
                                 let host = host.clone();
                                 move || {
-                                    let label = if running { "Sharing: ON" } else { "Share Screen" };
+                                    let label = if running { "Sharing" } else { "Share" };
                                     let pill_col = if running { green } else { button_bg };
                                     Box(
                                         Modifier::empty()
                                             .background(pill_col)
                                             .rounded_corners(8.0)
-                                            .padding_symmetric(14.0, 8.0)
+                                            .padding_symmetric(12.0, 8.0)
                                             .clickable({
                                                 let h = host.clone();
                                                 move |_pt| h.0.on_toggle_host()
@@ -327,7 +327,7 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                             Text(
                                                 label,
                                                 Modifier::empty(),
-                                                text_style(13.0, Color::WHITE, true),
+                                                text_style(12.0, Color::WHITE, true),
                                             );
                                         },
                                     );
@@ -335,7 +335,7 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                         Modifier::empty()
                                             .background(button_bg)
                                             .rounded_corners(8.0)
-                                            .padding_symmetric(14.0, 8.0)
+                                            .padding_symmetric(12.0, 8.0)
                                             .clickable({
                                                 let h = host.clone();
                                                 move |_pt| h.0.on_refresh_peers()
@@ -345,7 +345,7 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                             Text(
                                                 "Scan",
                                                 Modifier::empty(),
-                                                text_style(13.0, Color::WHITE, false),
+                                                text_style(12.0, Color::WHITE, false),
                                             );
                                         },
                                     );
@@ -452,11 +452,11 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                 move |_pt| h.0.on_connect(ep.clone())
                             }),
                         RowSpec::new()
-                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
                             Column(
-                                Modifier::empty(),
+                                Modifier::empty().weight(1.0),
                                 ColumnSpec::new()
                                     .vertical_arrangement(LinearArrangement::spaced_by(2.0))
                                     .horizontal_alignment(HorizontalAlignment::Start),
@@ -747,118 +747,139 @@ fn ViewerScreen(
                         let codec = state.active_codec;
                         let hv = hud_visible.clone();
                         move || {
-                            Row(
+                            Column(
                                 Modifier::empty()
                                     .background(hud_bg)
                                     .rounded_corners(8.0)
                                     .padding_symmetric(10.0, 6.0),
-                                RowSpec::new()
-                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                ColumnSpec::new()
+                                    .vertical_arrangement(LinearArrangement::spaced_by(5.0))
+                                    .horizontal_alignment(HorizontalAlignment::Start),
                                 {
                                     let h = h.clone();
                                     let name = name.clone();
                                     let hv = hv.clone();
                                     move || {
-                                        Text(
-                                            format!("{name} [{path_lbl}]"),
+                                        Row(
                                             Modifier::empty(),
-                                            text_style(11.0, Color::WHITE, true),
-                                        );
-                                        Text(
-                                            format!(
-                                                "E2E {:.1}ms (p95 {:.1})  RTT {:.2}ms  Enc {:.2}ms  Dec {:.2}ms  {:.0} fps  {:.1} Mbps",
-                                                s.total_e2e_ms,
-                                                s.p95_e2e_ms,
-                                                s.rtt_ms,
-                                                s.encode_ms,
-                                                s.decode_ms,
-                                                s.fps,
-                                                s.mbps
-                                            ),
-                                            Modifier::empty(),
-                                            text_style(11.0, e2e_col, false),
-                                        );
-                                        for mode in [
-                                            CodecMode::Auto,
-                                            CodecMode::Tiles,
-                                            CodecMode::H264,
-                                            CodecMode::Hevc,
-                                        ] {
-                                            let hc = h.clone();
-                                            let active = mode == codec;
-                                            Box(
-                                                Modifier::empty()
-                                                    .background(if active {
-                                                        accent
-                                                    } else {
-                                                        Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                    })
-                                                    .rounded_corners(4.0)
-                                                    .padding_symmetric(6.0, 3.0)
-                                                    .clickable(move |_pt| hc.0.on_set_codec(mode)),
-                                                BoxSpec::new().content_alignment(Alignment::CENTER),
+                                            RowSpec::new()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            {
+                                                let name = name.clone();
                                                 move || {
                                                     Text(
-                                                        mode.label(),
+                                                        format!("{name} [{path_lbl}]"),
                                                         Modifier::empty(),
-                                                        text_style(10.0, Color::WHITE, active),
+                                                        text_style(11.0, Color::WHITE, true),
                                                     );
-                                                },
-                                            );
-                                        }
-                                        Box(
-                                            Modifier::empty()
-                                                .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                .rounded_corners(4.0)
-                                                .padding_symmetric(6.0, 3.0)
-                                                .clickable({
-                                                    let hk = h.clone();
-                                                    move |_pt| hk.0.on_request_keyframe()
-                                                }),
-                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                            || {
-                                                Text(
-                                                    "KF",
-                                                    Modifier::empty(),
-                                                    text_style(10.0, Color::WHITE, false),
-                                                );
+                                                    Text(
+                                                        format!(
+                                                            "{:.1}ms p95:{:.1}  RTT:{:.2}  {:.0}fps  {:.1}Mb",
+                                                            s.total_e2e_ms,
+                                                            s.p95_e2e_ms,
+                                                            s.rtt_ms,
+                                                            s.fps,
+                                                            s.mbps
+                                                        ),
+                                                        Modifier::empty(),
+                                                        text_style(10.0, e2e_col, false),
+                                                    );
+                                                }
                                             },
                                         );
-                                        Box(
-                                            Modifier::empty()
-                                                .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                .rounded_corners(4.0)
-                                                .padding_symmetric(6.0, 3.0)
-                                                .clickable({
-                                                    let hv = hv.clone();
-                                                    move |_pt| hv.set(false)
-                                                }),
-                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                            || {
-                                                Text(
-                                                    "Hide",
-                                                    Modifier::empty(),
-                                                    text_style(10.0, Color::WHITE, false),
-                                                );
-                                            },
-                                        );
-                                        Box(
-                                            Modifier::empty()
-                                                .background(Color::rgba(0.65, 0.18, 0.18, 0.9))
-                                                .rounded_corners(4.0)
-                                                .padding_symmetric(8.0, 3.0)
-                                                .clickable({
-                                                    let hd = h.clone();
-                                                    move |_pt| hd.0.on_disconnect()
-                                                }),
-                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                            || {
-                                                Text(
-                                                    "Disconnect",
-                                                    Modifier::empty(),
-                                                    text_style(10.0, Color::WHITE, true),
-                                                );
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::new()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            {
+                                                let h = h.clone();
+                                                let hv = hv.clone();
+                                                move || {
+                                                    for mode in [
+                                                        CodecMode::Auto,
+                                                        CodecMode::Tiles,
+                                                        CodecMode::H264,
+                                                        CodecMode::Hevc,
+                                                    ] {
+                                                        let hc = h.clone();
+                                                        let active = mode == codec;
+                                                        Box(
+                                                            Modifier::empty()
+                                                                .background(if active {
+                                                                    accent
+                                                                } else {
+                                                                    Color::rgba(0.22, 0.24, 0.30, 0.9)
+                                                                })
+                                                                .rounded_corners(4.0)
+                                                                .padding_symmetric(6.0, 3.0)
+                                                                .clickable(move |_pt| hc.0.on_set_codec(mode)),
+                                                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                            move || {
+                                                                Text(
+                                                                    mode.label(),
+                                                                    Modifier::empty(),
+                                                                    text_style(10.0, Color::WHITE, active),
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hk = h.clone();
+                                                                move |_pt| hk.0.on_request_keyframe()
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text(
+                                                                "KF",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, false),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hv = hv.clone();
+                                                                move |_pt| hv.set(false)
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text(
+                                                                "Hide",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, false),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.65, 0.18, 0.18, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(8.0, 3.0)
+                                                            .clickable({
+                                                                let hd = h.clone();
+                                                                move |_pt| hd.0.on_disconnect()
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text(
+                                                                "Disconnect",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, true),
+                                                            );
+                                                        },
+                                                    );
+                                                }
                                             },
                                         );
                                     }
