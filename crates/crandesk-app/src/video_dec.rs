@@ -4,7 +4,8 @@
 
 use crandesk_proto::message::WireVideoCodec;
 use cranpose_services::{
-    AccessUnit, DecodeOrder, DecodedFrames, DecoderConfig, DecoderOutput, VideoCodec, VideoDecoder,
+    AccessUnit, ColorPrimaries, ColorRange, ColorTransfer, DecodeOrder, DecodedFrames,
+    DecoderConfig, DecoderOutput, DecoderStats, VideoCodec, VideoColorInfo, VideoDecoder,
 };
 use std::time::Duration;
 
@@ -48,17 +49,33 @@ impl LowLatencyDecoder {
             if !is_keyframe {
                 return Ok(None);
             }
+            // Release the existing hardware decoder BEFORE opening the new one.
+            // Mobile OMX hardware VPUs (e.g. Qualcomm Snapdragon 4K HEVC) reject a second
+            // concurrent instance with NO_MEMORY / CodecErrorInsufficientResource if the old
+            // session is still allocated when configure() runs.
+            self.decoder = None;
+            self.frames = None;
+            self.active = None;
             let vc = match codec {
                 WireVideoCodec::H264 => VideoCodec::H264,
                 WireVideoCodec::Hevc => VideoCodec::Hevc,
             };
-            let cfg = DecoderConfig::new(
+            // Depth 3 keeps minimum glass-to-glass queue latency while giving hardware decoders
+            // (including Android OMX/MediaCodec) enough buffers to overlap decode and display.
+            let mut cfg = DecoderConfig::new(
                 vc,
                 width.max(16),
                 height.max(16),
-                DecoderOutput::Frames { depth: 4 },
+                DecoderOutput::Frames { depth: 3 },
             )
-            .with_order(DecodeOrder::LowLatency);
+            .with_order(DecodeOrder::LowLatency)
+            .with_color(VideoColorInfo {
+                primaries: ColorPrimaries::Bt709,
+                range: ColorRange::Full,
+                transfer: ColorTransfer::Sdr,
+            });
+            // Cover first-IDR output-port allocation on mobile OMX decoders without tripping Full.
+            cfg.input_wait = Duration::from_millis(60);
             let dec = VideoDecoder::new(cfg).map_err(|e| format!("VideoDecoder init: {e:?}"))?;
             let frames = dec.frames();
             new_frames = Some(frames.clone());
@@ -81,5 +98,10 @@ impl LowLatencyDecoder {
 
     pub fn frames(&self) -> Option<DecodedFrames> {
         self.frames.clone()
+    }
+
+    /// Snapshot of real hardware decode timings and drop counters from Cranpose's decoder.
+    pub fn stats(&self) -> Option<DecoderStats> {
+        self.frames.as_ref().map(DecodedFrames::stats)
     }
 }

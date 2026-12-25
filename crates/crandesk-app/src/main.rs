@@ -26,6 +26,7 @@ fn main() {
     let mut connect_ep: Option<String> = None;
     let mut bench_ep: Option<String> = None;
     let mut bench_secs = 3u64;
+    let mut bench_region: Option<(f32, f32, f32, f32)> = None;
     let mut codec = CodecMode::Auto;
     let mut host_name: Option<String> = None;
 
@@ -65,6 +66,15 @@ fn main() {
                     bench_secs = v;
                 }
             }
+            "--region" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    let parts: Vec<f32> = s.split(',').filter_map(|p| p.parse().ok()).collect();
+                    if parts.len() == 4 {
+                        bench_region = Some((parts[0], parts[1], parts[2], parts[3]));
+                    }
+                }
+            }
             "--codec" => {
                 i += 1;
                 codec = match args.get(i).map(String::as_str) {
@@ -85,7 +95,7 @@ fn main() {
     }
 
     if let Some(ep) = bench_ep {
-        run_bench(&ep, bench_secs, fps, codec);
+        run_bench(&ep, bench_secs, fps, codec, bench_region);
         return;
     }
 
@@ -124,7 +134,7 @@ fn run_host(
         synthetic_height: 1080,
         max_fps: fps,
         preferred_codec: codec,
-        bitrate_bps: 40_000_000,
+        bitrate_bps: 60_000_000,
         allow_video: true,
     })
     .expect("start host");
@@ -134,7 +144,13 @@ fn run_host(
     }
 }
 
-fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
+fn run_bench(
+    endpoint: &str,
+    seconds: u64,
+    fps: u32,
+    codec: CodecMode,
+    region: Option<(f32, f32, f32, f32)>,
+) {
     let dir = default_config_dir();
     let identity = load_or_create_identity(&dir).expect("load/create identity");
     let shared = Arc::new(Mutex::new(client::ViewerShared::default()));
@@ -144,10 +160,36 @@ fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
         &identity,
         codec,
         fps,
-        40_000_000,
+        60_000_000,
         shared.clone(),
     )
     .expect("connect to host");
+
+    if let Some((x, y, w, h)) = region {
+        sess.set_region(x, y, w, h);
+    }
+
+    // Drain decoded hardware VideoFrames during headless --bench so hardware decoders
+    // complete every frame and report honest decode_ms & dropped counts.
+    let drain_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain_stop_bg = drain_stop.clone();
+    let drain_shared = shared.clone();
+    let drain_decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let drain_decoded_bg = drain_decoded.clone();
+    let drain_thread = std::thread::Builder::new()
+        .name("crandesk-bench-drain".into())
+        .spawn(move || {
+            while !drain_stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                let q = drain_shared.lock().video_frames.clone();
+                if let Some(frames) = q {
+                    while frames.next_frame().is_some() {
+                        drain_decoded_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .ok();
 
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds.max(1));
@@ -161,9 +203,15 @@ fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
         step += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
-    let (out, ) = {
+    drain_stop.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(t) = drain_thread {
+        let _ = t.join();
+    }
+    let hw_decoded_frames = drain_decoded.load(std::sync::atomic::Ordering::Relaxed);
+    let (out,) = {
         let sh = shared.lock();
         let s = sh.stats;
+        let dec_stats = sh.video_frames.as_ref().map(|f| f.stats());
         (serde_json::json!({
             "host": sh.connected_name,
             "path": sh.active_path.map(|p| p.label()),
@@ -171,15 +219,22 @@ fn run_bench(endpoint: &str, seconds: u64, fps: u32, codec: CodecMode) {
             "codec": codec.label(),
             "frame_size": sh.frame_size,
             "frame_gen": sh.frame_gen,
+            "hw_decoded_frames": hw_decoded_frames,
             "rtt_ms": s.rtt_ms,
             "encode_ms": s.encode_ms,
             "wire_ms": s.wire_ms,
             "decode_ms": s.decode_ms,
+            "hw_decode_mean_ms": dec_stats.map(|d| d.mean_decode.as_secs_f32() * 1000.0),
+            "hw_decode_max_ms": dec_stats.map(|d| d.max_decode.as_secs_f32() * 1000.0),
+            "pipeline_ms": s.pipeline_ms,
             "e2e_p50_ms": s.total_e2e_ms,
             "e2e_p95_ms": s.p95_e2e_ms,
             "e2e_p99_ms": s.p99_e2e_ms,
             "fps": s.fps,
             "mbps": s.mbps,
+            "avg_frame_kb": s.avg_frame_kb,
+            "idr_count": s.idr_count,
+            "dropped_frames": s.dropped_frames,
             "samples": s.samples,
         }),)
     };

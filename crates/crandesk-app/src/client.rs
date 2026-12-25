@@ -58,6 +58,16 @@ pub struct ViewerShared {
     pub has_video_frame: bool,
     pub incoming_clipboard: Option<String>,
     pub video_frames: Option<cranpose_services::DecodedFrames>,
+    /// Monotonic epoch bumped ONLY when UI-visible state changes (cursor, tiles, stats, status,
+    /// region, codec, connection) — NOT on every hardware video frame, since `PlayerSurfaceIntake`
+    /// wakes independently on decoded GPU frames.
+    pub ui_epoch: u64,
+}
+
+impl ViewerShared {
+    pub fn bump_ui(&mut self) {
+        self.ui_epoch = self.ui_epoch.wrapping_add(1).max(1);
+    }
 }
 
 impl Default for ViewerShared {
@@ -81,6 +91,7 @@ impl Default for ViewerShared {
             has_video_frame: false,
             incoming_clipboard: None,
             video_frames: None,
+            ui_epoch: 1,
         }
     }
 }
@@ -157,9 +168,11 @@ impl ViewerSession {
             other => return Err(format!("unexpected welcome: {other:?}")),
         };
         if requires_approval {
-            shared.lock().status_line = format!(
+            let mut sh = shared.lock();
+            sh.status_line = format!(
                 "Waiting for approval on {host_name} — open CranDesk on {host_name} and tap Allow"
             );
+            sh.bump_ui();
             let _ = sess.ctrl_rx.set_read_timeout(Some(Duration::from_secs(65)));
         }
         match sess.ctrl_rx.recv().map_err(|e| format!("read ready: {e}"))? {
@@ -207,6 +220,7 @@ impl ViewerSession {
             sh.display_size = disp_size;
             sh.region = (0.0, 0.0, 1.0, 1.0);
             sh.status_line.clear();
+            sh.bump_ui();
         }
 
         // Send initial probes immediately across ALL candidate endpoints.
@@ -309,8 +323,30 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut last_fb = Instant::now();
                 let mut need_idr = false;
+                let mut last_dec_dropped = 0u64;
+                let mut last_dec_decoded = 0u64;
+                let mut consec_dec_drops = 0u64;
+                let mut queued = std::collections::VecDeque::<VideoJob>::new();
                 while !vdec_stop.load(Ordering::Acquire) {
-                    let Ok(job) = vdec_rx.recv_timeout(Duration::from_millis(50)) else {
+                    if queued.is_empty() {
+                        match vdec_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(j) => queued.push_back(j),
+                            Err(_) => continue,
+                        }
+                    }
+                    // Drain any extra queued frames in strict FIFO order; if a newer IDR is already
+                    // waiting, skip older frames before it so the decoder never wastes time on stale
+                    // frames while ALWAYS preserving P-frame decode order.
+                    while let Ok(more) = vdec_rx.try_recv() {
+                        queued.push_back(more);
+                    }
+                    if let Some(last_idr_pos) = queued.iter().rposition(|j| j.is_key)
+                        && last_idr_pos > 0
+                    {
+                        queued.drain(..last_idr_pos);
+                        vdec_hist.lock().record_dropped(last_idr_pos as u64);
+                    }
+                    let Some(job) = queued.pop_front() else {
                         continue;
                     };
                     if need_idr && !job.is_key {
@@ -318,7 +354,9 @@ impl ViewerSession {
                     }
                     if job.is_key {
                         need_idr = false;
+                        consec_dec_drops = 0;
                     }
+                    let au_len = job.au.len();
                     let t_dec0 = now_ns();
                     let maybe_new_queue = match vdec.submit(
                         job.codec,
@@ -332,7 +370,7 @@ impl ViewerSession {
                         Err(e) => {
                             log::warn!("hardware video decode error: {e}");
                             need_idr = true;
-                            if last_fb.elapsed() > Duration::from_millis(120) {
+                            if last_fb.elapsed() > Duration::from_millis(100) {
                                 let fb = Feedback {
                                     last_complete_frame: job.frame_seq,
                                     request_keyframe: true,
@@ -345,31 +383,78 @@ impl ViewerSession {
                                 }
                                 last_fb = Instant::now();
                             }
-                            None
+                            continue;
                         }
                     };
                     let t_dec1 = now_ns();
+                    // Read true hardware decode time from Cranpose's DecoderStats when decoded
+                    // frames are completing (falls back to submit time before first completion).
+                    let dec_stats = vdec.stats();
+                    if let Some(ds) = dec_stats {
+                        if ds.decoded > last_dec_decoded {
+                            last_dec_decoded = ds.decoded;
+                            consec_dec_drops = 0;
+                        }
+                        if ds.dropped > last_dec_dropped {
+                            let delta = ds.dropped - last_dec_dropped;
+                            last_dec_dropped = ds.dropped;
+                            vdec_hist.lock().record_dropped(delta);
+                            consec_dec_drops = consec_dec_drops.saturating_add(delta);
+                            // Async hardware decode errors (e.g. -12909 after a lost reference)
+                            // increment `dropped` without failing `submit()`: self-heal with an IDR.
+                            if consec_dec_drops >= 3 && last_fb.elapsed() > Duration::from_millis(150) {
+                                need_idr = true;
+                                consec_dec_drops = 0;
+                                let fb = Feedback {
+                                    last_complete_frame: job.frame_seq,
+                                    request_keyframe: true,
+                                    lost_packets: 1,
+                                };
+                                let mut raw = [0u8; FEEDBACK_LEN];
+                                fb.encode(&mut raw);
+                                if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                    let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
+                                }
+                                last_fb = Instant::now();
+                            }
+                        }
+                    }
+                    let hw_dec_ns = dec_stats
+                        .filter(|s| s.decoded > 0 && !s.last_decode.is_zero())
+                        .map(|s| s.last_decode.as_nanos() as u64)
+                        .unwrap_or_else(|| t_dec1.saturating_sub(t_dec0));
+
                     let mut sh = vdec_shared.lock();
+                    let size_changed = sh.frame_size != (job.width, job.height);
                     sh.frame_size = (job.width, job.height);
+                    let mut ui_dirty = size_changed || !sh.has_video_frame;
                     if let Some(q) = maybe_new_queue {
                         sh.video_frames = Some(q);
+                        ui_dirty = true;
                     }
                     sh.has_video_frame = true;
                     sh.frame_gen += 1;
                     let enc_ns = job.t_encode_ns.saturating_sub(job.t_capture_ns);
-                    let dec_ns = t_dec1.saturating_sub(t_dec0);
                     let one_way = job.latest_rtt_ns / 2;
                     let e2e_ns = vdec_in_times
                         .lock()
                         .remove(&job.ack_input_seq)
-                        .map(|t_in| t_dec1.saturating_sub(t_in))
-                        .unwrap_or(one_way + enc_ns + dec_ns);
+                        .map(|t_in| t_dec1.saturating_sub(t_in).saturating_add(hw_dec_ns))
+                        .unwrap_or(one_way + enc_ns + hw_dec_ns);
                     let mut h = vdec_hist.lock();
-                    h.push(job.latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
+                    h.push_frame(
+                        job.latest_rtt_ns,
+                        enc_ns,
+                        one_way,
+                        hw_dec_ns,
+                        e2e_ns,
+                        au_len,
+                        job.is_key,
+                    );
                     let mut bc = vdec_bc.lock();
                     bc.2 += 1;
                     let secs = bc.0.elapsed().as_secs_f32();
-                    if secs >= 0.25 || sh.stats.samples == 1 {
+                    if secs >= 0.25 || sh.stats.samples == 0 {
                         let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
                         let mbps = if secs > 0.001 {
                             (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
@@ -377,13 +462,55 @@ impl ViewerSession {
                             0.0
                         };
                         sh.stats = h.snapshot(fps, mbps);
+                        ui_dirty = true;
                         if secs >= 0.25 {
                             *bc = (Instant::now(), 0, 0);
                         }
                     }
+                    if ui_dirty {
+                        sh.bump_ui();
+                    }
                 }
             })
             .map_err(|e| format!("spawn vdec: {e}"))?;
+
+        // Zero-allocation per-frame video reassembler: allocates ONE Vec<u8> of total_len
+        // per frame and writes incoming UDP fragments directly to their byte offset.
+        struct PartialVideo {
+            buf: Vec<u8>,
+            seen: Vec<u64>,
+            received: u16,
+            frag_count: u16,
+        }
+
+        impl PartialVideo {
+            fn new(total_len: usize, frag_count: u16) -> Self {
+                let words = (frag_count as usize).div_ceil(64).max(1);
+                Self {
+                    buf: vec![0u8; total_len],
+                    seen: vec![0u64; words],
+                    received: 0,
+                    frag_count,
+                }
+            }
+
+            fn insert(&mut self, idx: u16, off: usize, data: &[u8]) -> bool {
+                let i = idx as usize;
+                let word = i >> 6;
+                let bit = 1u64 << (i & 63);
+                if word >= self.seen.len() || self.seen[word] & bit != 0 {
+                    return self.received == self.frag_count;
+                }
+                if let Some(end) = off.checked_add(data.len())
+                    && end <= self.buf.len()
+                {
+                    self.buf[off..end].copy_from_slice(data);
+                    self.seen[word] |= bit;
+                    self.received += 1;
+                }
+                self.received == self.frag_count
+            }
+        }
 
         // Thread 2: UDP media/probe/cursor receive loop.
         let udp_r = udp.clone();
@@ -403,10 +530,10 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut asm = TilePacketAssembler::new();
                 let mut dec = TileDecoder::new();
-                let mut video_asm: HashMap<u32, (VideoHeader, Vec<Option<Vec<u8>>>, usize)> =
-                    HashMap::new();
+                let mut video_asm: HashMap<u32, PartialVideo> = HashMap::new();
                 let mut latest_rtt_ns = 0u64;
                 let mut last_fb = Instant::now();
+                let mut max_video_seq = 0u32;
 
                 while !stop_rx.load(Ordering::Acquire) {
                     match udp_r.recv_from(&mut buf) {
@@ -445,6 +572,7 @@ impl ViewerSession {
                                             let mut sh = shared_rx.lock();
                                             sh.active_path = Some(best.kind);
                                             sh.active_addr = best.addr.to_string();
+                                            sh.bump_ui();
                                         }
                                     }
                                 }
@@ -455,22 +583,31 @@ impl ViewerSession {
                                         let (rx, ry, rw, rh) = sh.region;
                                         let fx = (c.x as f32 / dw.max(1) as f32).clamp(0.0, 1.0);
                                         let fy = (c.y as f32 / dh.max(1) as f32).clamp(0.0, 1.0);
-                                        sh.cursor_disp = (fx, fy);
-                                        sh.cursor_norm = (
+                                        let new_norm = (
                                             (fx - rx) / rw.max(0.001),
                                             (fy - ry) / rh.max(0.001),
                                         );
-                                        sh.cursor_visible = c.visible
+                                        let new_vis = c.visible
                                             && fx >= rx
                                             && fx <= rx + rw
                                             && fy >= ry
                                             && fy <= ry + rh;
+                                        let changed = (sh.cursor_norm.0 - new_norm.0).abs() > 0.0002
+                                            || (sh.cursor_norm.1 - new_norm.1).abs() > 0.0002
+                                            || sh.cursor_visible != new_vis;
+                                        sh.cursor_disp = (fx, fy);
+                                        sh.cursor_norm = new_norm;
+                                        sh.cursor_visible = new_vis;
+                                        if changed {
+                                            sh.bump_ui();
+                                        }
                                     }
                                 }
                                 KIND_TILE => {
                                     let t_dec0 = now_ns();
                                     match asm.push(plain) {
                                         Ok(Some((hdr, payload))) => {
+                                            let payload_len = payload.len();
                                             let mut sh = shared_rx.lock();
                                             let mut fb = std::mem::replace(
                                                 &mut sh.latest_frame,
@@ -481,11 +618,12 @@ impl ViewerSession {
                                             if let Err(ref e) = decoded {
                                                 log::warn!("tile decode err: {e:?}");
                                             }
-                                            if let Ok(_rgba) = decoded {
+                                            if decoded.is_ok() {
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
                                                 if hdr.flags & tile_flags::FRAME_END != 0 {
                                                     sh.frame_gen += 1;
+                                                    sh.bump_ui();
                                                     let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
                                                     let dec_ns = t_dec1.saturating_sub(t_dec0);
                                                     let one_way = latest_rtt_ns / 2;
@@ -495,7 +633,16 @@ impl ViewerSession {
                                                         .map(|t_in| t_dec1.saturating_sub(t_in))
                                                         .unwrap_or_else(|| one_way + enc_ns + dec_ns);
                                                     let mut h = hist_rx.lock();
-                                                    h.push(latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
+                                                    let is_key = hdr.flags & tile_flags::KEYFRAME != 0;
+                                                    h.push_frame(
+                                                        latest_rtt_ns,
+                                                        enc_ns,
+                                                        one_way,
+                                                        dec_ns,
+                                                        e2e_ns,
+                                                        payload_len,
+                                                        is_key,
+                                                    );
                                                     let mut bc = bc_rx.lock();
                                                     bc.2 += 1;
                                                     let secs = bc.0.elapsed().as_secs_f32();
@@ -537,23 +684,42 @@ impl ViewerSession {
                                     if let Some(hdr) = VideoHeader::decode(plain)
                                         && hdr.frag_count > 0
                                         && (hdr.frag_index as usize) < hdr.frag_count as usize
+                                        && hdr.total_len > 0
+                                        && hdr.total_len <= 16 * 1024 * 1024
                                     {
-                                        let payload = plain[VIDEO_HEADER_LEN..].to_vec();
-                                        let entry = video_asm.entry(hdr.frame_seq).or_insert_with(|| {
-                                            (hdr, vec![None; hdr.frag_count as usize], 0)
-                                        });
-                                        if entry.1[hdr.frag_index as usize].is_none() {
-                                            entry.1[hdr.frag_index as usize] = Some(payload);
-                                            entry.2 += 1;
+                                        let frag = &plain[VIDEO_HEADER_LEN..];
+                                        let is_key = hdr.flags
+                                            & crandesk_proto::wire::video_flags::KEYFRAME
+                                            != 0;
+                                        if hdr.frame_seq > max_video_seq {
+                                            max_video_seq = hdr.frame_seq;
                                         }
-                                        if entry.2 == hdr.frag_count as usize {
-                                            let (_, parts, _) =
-                                                video_asm.remove(&hdr.frame_seq).unwrap();
-                                            let mut au = Vec::with_capacity(hdr.total_len as usize);
-                                            for p in parts.into_iter().flatten() {
-                                                au.extend_from_slice(&p);
+                                        // Fast path for single-packet P-frames (zero HashMap lookup/insert!).
+                                        let completed_au = if hdr.frag_count == 1
+                                            && hdr.frag_offset == 0
+                                            && frag.len() == hdr.total_len as usize
+                                        {
+                                            Some(frag.to_vec())
+                                        } else {
+                                            let entry = video_asm
+                                                .entry(hdr.frame_seq)
+                                                .or_insert_with(|| {
+                                                    PartialVideo::new(
+                                                        hdr.total_len as usize,
+                                                        hdr.frag_count,
+                                                    )
+                                                });
+                                            if entry.insert(
+                                                hdr.frag_index,
+                                                hdr.frag_offset as usize,
+                                                frag,
+                                            ) {
+                                                video_asm.remove(&hdr.frame_seq).map(|p| p.buf)
+                                            } else {
+                                                None
                                             }
-                                            let is_key = hdr.flags & crandesk_proto::wire::video_flags::KEYFRAME != 0;
+                                        };
+                                        if let Some(au) = completed_au {
                                             let _ = vdec_tx.send(VideoJob {
                                                 codec: hdr.codec,
                                                 width: hdr.width as u32,
@@ -566,21 +732,26 @@ impl ViewerSession {
                                                 t_encode_ns: hdr.t_encode_ns,
                                                 latest_rtt_ns,
                                             });
-                                            let min_keep = hdr.frame_seq.saturating_sub(6);
-                                            let before = video_asm.len();
-                                            video_asm.retain(|&s, _| s >= min_keep);
-                                            if video_asm.len() < before
-                                                && last_fb.elapsed() > Duration::from_millis(120)
-                                            {
+                                        }
+                                        // Fast packet-loss detection: prune any incomplete frame >= 2
+                                        // behind the newest arrived frame and immediately request recovery.
+                                        let min_keep = max_video_seq.saturating_sub(2);
+                                        let before = video_asm.len();
+                                        video_asm.retain(|&s, _| s >= min_keep);
+                                        let lost = before.saturating_sub(video_asm.len());
+                                        if lost > 0 {
+                                            hist_rx.lock().record_dropped(lost as u64);
+                                            if last_fb.elapsed() > Duration::from_millis(100) {
                                                 let fb = Feedback {
                                                     last_complete_frame: hdr.frame_seq,
                                                     request_keyframe: true,
-                                                    lost_packets: (before - video_asm.len()) as u16,
+                                                    lost_packets: lost as u16,
                                                 };
                                                 let mut raw = [0u8; FEEDBACK_LEN];
                                                 fb.encode(&mut raw);
                                                 if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
-                                                    let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                                                    let _ = udp_r
+                                                        .send_to(pbuf.datagram(), *target_rx.lock());
                                                 }
                                                 last_fb = Instant::now();
                                             }
@@ -616,6 +787,7 @@ impl ViewerSession {
                                 let mut sh = shared_ctrl.lock();
                                 sh.frame_size = (first.width, first.height);
                                 sh.display_size = (first.width, first.height);
+                                sh.bump_ui();
                             }
                         }
                         Ok(ControlMsg::Clipboard { text, .. }) => {
@@ -623,6 +795,7 @@ impl ViewerSession {
                             let mut sh = shared_ctrl.lock();
                             sh.incoming_clipboard = Some(text);
                             sh.status_line = format!("Copied {len} chars from host clipboard.");
+                            sh.bump_ui();
                         }
                         Ok(ControlMsg::ClipboardImage { png, .. }) => {
                             let kb = png.len().div_ceil(1024);
@@ -635,8 +808,10 @@ impl ViewerSession {
                                     } else {
                                         crandesk_host::clipboard::write_clipboard_png(&png);
                                     }
-                                    sh_w.lock().status_line =
+                                    let mut sh = sh_w.lock();
+                                    sh.status_line =
                                         format!("Copied {kb} KB image from host clipboard.");
+                                    sh.bump_ui();
                                 })
                                 .ok();
                         }
@@ -658,10 +833,12 @@ impl ViewerSession {
                                     {
                                         sh_w.lock().incoming_clipboard = Some(txt.to_owned());
                                     }
-                                    sh_w.lock().status_line = format!(
+                                    let mut sh = sh_w.lock();
+                                    sh.status_line = format!(
                                         "Copied {n_fmts} formats ({} KB) from host clipboard.",
                                         total.div_ceil(1024)
                                     );
+                                    sh.bump_ui();
                                 })
                                 .ok();
                         }
@@ -685,6 +862,7 @@ impl ViewerSession {
                     sh.active_addr.clear();
                     sh.has_video_frame = false;
                     sh.status_line = "Disconnected from host.".into();
+                    sh.bump_ui();
                 }
             })
             .map_err(|e| format!("spawn ctrl rx: {e}"))?;
@@ -720,6 +898,7 @@ impl ViewerSession {
             sh.cursor_disp = (fx, fy);
             sh.cursor_norm = ((fx - rx) / rw.max(0.001), (fy - ry) / rh.max(0.001));
             sh.cursor_visible = true;
+            sh.bump_ui();
         }
         let mut raw = Vec::with_capacity(64);
         encode_input_datagram(seq, t_in, &action, &mut raw);
@@ -745,11 +924,15 @@ impl ViewerSession {
     }
 
     pub fn set_codec(&self, codec: CodecMode) {
-        self.shared.lock().active_codec = codec;
+        {
+            let mut sh = self.shared.lock();
+            sh.active_codec = codec;
+            sh.bump_ui();
+        }
         let _ = self.ctrl_tx.lock().send(&ControlMsg::Preferences {
             codec,
             max_fps: 240,
-            bitrate_bps: 40_000_000,
+            bitrate_bps: 60_000_000,
         });
     }
 
@@ -798,6 +981,7 @@ impl ViewerSession {
                 return;
             }
             sh.region = (x, y, w, h);
+            sh.bump_ui();
         }
         let _ = self
             .ctrl_tx
@@ -812,6 +996,7 @@ impl ViewerSession {
         sh.connected_name = None;
         sh.active_path = None;
         sh.active_addr.clear();
+        sh.bump_ui();
     }
 }
 
@@ -837,4 +1022,34 @@ pub(crate) fn parse_endpoint(raw: &str) -> Result<SocketAddr, String> {
         .find(|a| a.is_ipv4())
         .or_else(|| with_port.to_socket_addrs().ok().and_then(|mut it| it.next()))
         .ok_or_else(|| format!("no address for {with_port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    /// Mirrors the FIFO + IDR skip logic in `crandesk-client-vdec` to verify P-frames are never
+    /// reordered when multiple frames accumulate while the decoder is busy.
+    fn pop_next_decode_order(queued: &mut VecDeque<(u32, bool)>, incoming: &[(u32, bool)]) -> Option<(u32, bool)> {
+        queued.extend(incoming.iter().copied());
+        if let Some(last_idr_pos) = queued.iter().rposition(|&(_, is_key)| is_key)
+            && last_idr_pos > 0
+        {
+            queued.drain(..last_idr_pos);
+        }
+        queued.pop_front()
+    }
+
+    #[test]
+    fn vdec_queue_preserves_strict_fifo_order_and_fast_forwards_idrs() {
+        let mut q = VecDeque::new();
+        assert_eq!(pop_next_decode_order(&mut q, &[(1, true), (2, false), (3, false), (4, false)]), Some((1, true)));
+        assert_eq!(pop_next_decode_order(&mut q, &[(5, false)]), Some((2, false)));
+        assert_eq!(pop_next_decode_order(&mut q, &[]), Some((3, false)));
+        assert_eq!(pop_next_decode_order(&mut q, &[(6, false)]), Some((4, false)));
+        // When a newer IDR arrives while older P-frames are still buffered, skip straight to IDR.
+        assert_eq!(pop_next_decode_order(&mut q, &[(7, true), (8, false)]), Some((7, true)));
+        assert_eq!(pop_next_decode_order(&mut q, &[]), Some((8, false)));
+        assert_eq!(pop_next_decode_order(&mut q, &[]), None);
+    }
 }

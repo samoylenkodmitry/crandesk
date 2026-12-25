@@ -18,6 +18,10 @@ use std::time::Duration;
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
+    /// Desired encoded output dimensions (equals `width`/`height` unless hardware downscaling via
+    /// `VTPixelTransferSession` is requested to avoid blurry ScreenCaptureKit scaling).
+    pub target_width: u32,
+    pub target_height: u32,
     pub stride: usize,
     pub is_bgra: bool,
     pub pixels: Vec<u8>,
@@ -32,6 +36,13 @@ pub struct CapturedFrame {
 }
 
 impl CapturedFrame {
+    /// Effective encoded output dimensions for this frame.
+    pub fn stream_size(&self) -> (u32, u32) {
+        let tw = if self.target_width > 0 { self.target_width } else { self.width };
+        let th = if self.target_height > 0 { self.target_height } else { self.height };
+        (tw, th)
+    }
+
     /// Returns true when this frame carries a zero-copy native GPU buffer for hardware encoding.
     pub fn has_native_pb(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -95,6 +106,28 @@ impl CapturedFrame {
     }
 }
 
+/// Metadata carried through an asynchronous hardware video encoder for each submitted frame.
+#[derive(Clone, Copy, Debug)]
+pub struct EncodedVideoMeta {
+    pub width: u16,
+    pub height: u16,
+    pub codec: WireVideoCodec,
+    pub cursor_baked: bool,
+    pub ack_input_seq: u32,
+    pub t_capture_ns: u64,
+}
+
+/// One completed Annex-B access unit delivered asynchronously from a hardware encoder.
+pub struct EncodedVideoUnit {
+    pub au: Vec<u8>,
+    pub is_key: bool,
+    pub t_encode_ns: u64,
+    pub meta: EncodedVideoMeta,
+}
+
+/// Callback invoked immediately on encoder completion (e.g. VideoToolbox callback thread).
+pub type VideoOutputSink = std::sync::Arc<dyn Fn(EncodedVideoUnit) + Send + Sync>;
+
 /// Newly discovered cursor bitmap referenced by `CursorPos::cursor_id`.
 #[derive(Clone, Debug)]
 pub struct CursorBitmapData {
@@ -129,11 +162,38 @@ pub trait CursorCapturer: Send {
 /// Hardware or fast video encoder trait.
 pub trait VideoEncoder: Send {
     fn codec(&self) -> WireVideoCodec;
+    /// Synchronous encode fallback (used by tests or encoders without async callbacks).
     fn encode(
         &mut self,
         frame: &CapturedFrame,
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String>;
+    /// Submits a frame for asynchronous pipelined encoding when the backend supports a
+    /// completion callback; returns `Ok(true)` if submitted, `Ok(false)` if dropped due to
+    /// backpressure (encoder already busy), or `Err` on fatal encoder error.
+    fn submit_async(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+        meta: EncodedVideoMeta,
+        sink: &VideoOutputSink,
+    ) -> Result<bool, String> {
+        if let Some((au, is_key)) = self.encode(frame, force_keyframe)? {
+            sink(EncodedVideoUnit {
+                au,
+                is_key,
+                t_encode_ns: crandesk_proto::now_ns(),
+                meta,
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Number of frames currently in flight inside the hardware encoder.
+    fn in_flight(&self) -> usize {
+        0
+    }
 }
 
 /// Creates the best native capturer, cursor tracker, and input injector for this OS.

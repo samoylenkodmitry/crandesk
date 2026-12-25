@@ -52,8 +52,16 @@ struct PeersFile {
     peers: BTreeMap<String, TrustedPeer>,
 }
 
-/// Default configuration directory (`~/.config/crandesk`, or `Library/Application Support/crandesk` on iOS).
+/// Default configuration directory (`~/.config/crandesk`, `Library/Application Support/crandesk`
+/// on iOS, or `/data/data/<package>/files/crandesk` on Android).
 pub fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Ok(cmdline) = fs::read_to_string("/proc/self/cmdline") {
+        let pkg = cmdline.split('\0').next().unwrap_or("").trim();
+        if !pkg.is_empty() && pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
+            return PathBuf::from("/data/data").join(pkg).join("files").join("crandesk");
+        }
+    }
     #[cfg(target_os = "ios")]
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()

@@ -800,31 +800,81 @@ fn serve_session(
         })
         .map_err(|e| format!("spawn ctrl rx: {e}"))?;
 
-    // Main session thread: capture + cursor poll + adaptive tile/video encode + send.
-    let mut tile_enc = TileEncoder::new(DEFAULT_TILE_SIZE);
-    let mut adaptive = AdaptiveController::new();
-    let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
-    let mut video_dims = (0u32, 0u32, WireVideoCodec::H264);
-    let mut last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)> = None;
-    let mut frame_seq = 0u32;
-    let mut pbuf = PacketBuf::new();
-    let mut last_send = Instant::now() - Duration::from_secs(1);
+    // Thread 3: Decoupled cursor polling loop (2 ms cadence, completely independent of
+    // capture & hardware encode latency so cursor motion stays instant).
+    let cursor_udp = udp.clone();
+    let cursor_udp_tx = udp_tx.clone();
+    let cursor_ctrl_tx = ctrl_tx.clone();
+    let cursor_peer = peer_udp.clone();
+    let cursor_disp = display_state.clone();
+    let cursor_done = session_done.clone();
+    let cursor_stop = stop.clone();
+    let cursor_thread = thread::Builder::new()
+        .name("crandesk-host-cursor".into())
+        .spawn(move || {
+            let mut c_pbuf = PacketBuf::new();
+            while !cursor_done.load(Ordering::Acquire) && !cursor_stop.load(Ordering::Acquire) {
+                let target = *cursor_peer.lock();
+                if let Some(udp_dst) = target {
+                    let disp = cursor_disp.lock().clone();
+                    if let Some((cpos, maybe_bmp)) = cursor.poll(&disp) {
+                        if let Some(bmp) = maybe_bmp {
+                            let _ = cursor_ctrl_tx.lock().send(&ControlMsg::CursorBitmap {
+                                id: bmp.id,
+                                width: bmp.width,
+                                height: bmp.height,
+                                hotspot_x: bmp.hotspot_x,
+                                hotspot_y: bmp.hotspot_y,
+                                rgba: bmp.rgba,
+                            });
+                        }
+                        let mut raw = [0u8; CURSOR_POS_LEN];
+                        cpos.encode(&mut raw);
+                        if cursor_udp_tx.seal(&raw, &mut c_pbuf).is_ok() {
+                            let _ = cursor_udp.send_to(c_pbuf.datagram(), udp_dst);
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .map_err(|e| format!("spawn cursor: {e}"))?;
 
-    let send_video_au = |au: &[u8],
-                         is_key: bool,
-                         cursor_baked: bool,
-                         wc: WireVideoCodec,
-                         width: u16,
-                         height: u16,
-                         fseq: u32,
-                         ack_seq: u32,
-                         t_cap: u64,
-                         t_enc: u64,
-                         udp_dst: SocketAddr,
-                         pbuf: &mut PacketBuf| {
+    // Main session thread: capture + adaptive tile/video encode + async zero-alloc UDP send.
+    struct VideoSenderState {
+        pkt: Vec<u8>,
+        pbuf: PacketBuf,
+        frame_seq: u32,
+        last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)>,
+    }
+
+    fn spin_pause(dur: Duration) {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn send_video_au(
+        st: &mut VideoSenderState,
+        udp: &UdpSocket,
+        udp_tx: &crandesk_proto::session::DatagramTx,
+        au: &[u8],
+        is_key: bool,
+        cursor_baked: bool,
+        wc: WireVideoCodec,
+        width: u16,
+        height: u16,
+        ack_seq: u32,
+        t_cap: u64,
+        t_enc: u64,
+        udp_dst: SocketAddr,
+    ) {
+        st.frame_seq = st.frame_seq.wrapping_add(1);
+        let fseq = st.frame_seq;
         let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
         let frag_count = au.len().div_ceil(max_chunk).max(1);
-        let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
+        let wireless_pace = frag_count > 32 && !udp_dst.ip().is_loopback();
         for idx in 0..frag_count {
             let off = idx * max_chunk;
             let end = (off + max_chunk).min(au.len());
@@ -849,20 +899,78 @@ fn serve_session(
                 frag_index: idx as u16,
                 frag_count: frag_count as u16,
             };
-            pkt.resize(VIDEO_HEADER_LEN, 0);
+            st.pkt.clear();
+            st.pkt.resize(VIDEO_HEADER_LEN, 0);
             let hslice: &mut [u8; VIDEO_HEADER_LEN] =
-                (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
+                (&mut st.pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
             hdr.encode(hslice);
-            pkt.extend_from_slice(&au[off..end]);
-            if udp_tx.seal(&pkt, pbuf).is_ok() {
-                let _ = udp.send_to(pbuf.datagram(), udp_dst);
+            st.pkt.extend_from_slice(&au[off..end]);
+            if udp_tx.seal(&st.pkt, &mut st.pbuf).is_ok() {
+                let _ = udp.send_to(st.pbuf.datagram(), udp_dst);
             }
-            // Gently pace large IDR bursts so Wi-Fi RX buffers never tail-drop initial keyframes.
-            if frag_count > 16 && idx % 8 == 7 {
-                thread::sleep(Duration::from_micros(60));
+            // Brief sub-30µs spin pace only on large multi-packet IDRs over Wi-Fi/LAN so RX
+            // ring buffers never tail-drop, without macOS thread::sleep's 300µs oversleep tax.
+            if wireless_pace && idx % 16 == 15 {
+                spin_pause(Duration::from_micros(25));
             }
         }
+    }
+
+    let sender_state = Arc::new(Mutex::new(VideoSenderState {
+        pkt: Vec::with_capacity(MAX_UDP_PAYLOAD),
+        pbuf: PacketBuf::new(),
+        frame_seq: 0,
+        last_idr: None,
+    }));
+
+    let video_sink: crate::VideoOutputSink = {
+        let st_arc = sender_state.clone();
+        let udp_cb = udp.clone();
+        let udp_tx_cb = udp_tx.clone();
+        let peer_cb = peer_udp.clone();
+        let done_cb = session_done.clone();
+        Arc::new(move |unit: crate::EncodedVideoUnit| {
+            if done_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(udp_dst) = *peer_cb.lock() else {
+                return;
+            };
+            let mut st = st_arc.lock();
+            send_video_au(
+                &mut st,
+                &udp_cb,
+                &udp_tx_cb,
+                &unit.au,
+                unit.is_key,
+                unit.meta.cursor_baked,
+                unit.meta.codec,
+                unit.meta.width,
+                unit.meta.height,
+                unit.meta.ack_input_seq,
+                unit.meta.t_capture_ns,
+                unit.t_encode_ns,
+                udp_dst,
+            );
+            if unit.is_key {
+                st.last_idr = Some((
+                    unit.au,
+                    unit.meta.width,
+                    unit.meta.height,
+                    unit.meta.codec,
+                    unit.meta.cursor_baked,
+                ));
+            }
+        })
     };
+
+    let mut tile_enc = TileEncoder::new(DEFAULT_TILE_SIZE);
+    let mut adaptive = AdaptiveController::new();
+    let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
+    let mut video_dims = (0u32, 0u32, WireVideoCodec::H264);
+    let mut last_send = Instant::now() - Duration::from_secs(1);
+    #[cfg(target_os = "macos")]
+    let mut still_frame: Option<(crate::CapturedFrame, Instant, bool)> = None;
 
     while !session_done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
         let target = *peer_udp.lock();
@@ -871,27 +979,7 @@ fn serve_session(
             continue;
         };
 
-        // 1. Poll cursor independently of screen capture.
-        let disp = display_state.lock().clone();
-        if let Some((cpos, maybe_bmp)) = cursor.poll(&disp) {
-            if let Some(bmp) = maybe_bmp {
-                let _ = ctrl_tx.lock().send(&ControlMsg::CursorBitmap {
-                    id: bmp.id,
-                    width: bmp.width,
-                    height: bmp.height,
-                    hotspot_x: bmp.hotspot_x,
-                    hotspot_y: bmp.hotspot_y,
-                    rgba: bmp.rgba,
-                });
-            }
-            let mut raw = [0u8; CURSOR_POS_LEN];
-            cpos.encode(&mut raw);
-            if udp_tx.seal(&raw, &mut pbuf).is_ok() {
-                let _ = udp.send_to(pbuf.datagram(), udp_dst);
-            }
-        }
-
-        // 2. Pace capture to requested FPS ceiling.
+        // 1. Apply any codec / bitrate / ROI updates immediately.
         let (codec_mode, fps, br) = *pref_state.lock();
         if codec_mode != pref_codec {
             capturer.set_prefer_yuv(cfg.allow_video && codec_mode != CodecMode::Tiles);
@@ -902,41 +990,55 @@ fn serve_session(
         pref_codec = codec_mode;
         max_fps = fps;
         bitrate_bps = br;
-        let min_interval = Duration::from_secs_f64(1.0 / max_fps.max(1) as f64);
-        if last_send.elapsed() < min_interval {
-            thread::sleep(Duration::from_micros(250));
-            continue;
-        }
 
         let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
-            // Static desktop: if the viewer asked for a keyframe (or lost part of the first IDR),
-            // immediately retransmit the cached IDR so the screen never stalls waiting for motion.
-            if force_key.load(Ordering::Acquire)
-                && let Some((ref au, w, h, wc, baked)) = last_idr
+            // Static desktop:
+            // (a) Immediately retransmit cached IDR if viewer asked for a keyframe.
+            if force_key.load(Ordering::Acquire) {
+                let mut st = sender_state.lock();
+                if let Some((au, w, h, wc, baked)) = st.last_idr.clone() {
+                    force_key.store(false, Ordering::Release);
+                    let now = now_ns();
+                    let ack_seq = last_input_seq.load(Ordering::Acquire);
+                    send_video_au(
+                        &mut st, &udp, &udp_tx, &au, true, baked, wc, w, h, ack_seq, now, now,
+                        udp_dst,
+                    );
+                    last_send = Instant::now();
+                    continue;
+                }
+            }
+            // (b) 250 ms post-motion stillness crispness refinement (snaps text back to peak QP=18).
+            #[cfg(target_os = "macos")]
+            if let Some((ref mut cached, at, ref mut needs_refresh)) = still_frame
+                && *needs_refresh
+                && at.elapsed() >= Duration::from_millis(250)
+                && let Some(ref mut venc) = video_encoder
+                && venc.in_flight() == 0
             {
-                force_key.store(false, Ordering::Release);
-                frame_seq = frame_seq.wrapping_add(1);
-                let now = now_ns();
-                let ack_seq = last_input_seq.load(Ordering::Acquire);
-                send_video_au(
-                    au,
-                    true,
-                    baked,
-                    wc,
-                    w,
-                    h,
-                    frame_seq,
-                    ack_seq,
-                    now,
-                    now,
-                    udp_dst,
-                    &mut pbuf,
-                );
-                last_send = Instant::now();
+                *needs_refresh = false;
+                cached.t_capture_ns = now_ns();
+                let (sw, sh) = cached.stream_size();
+                let meta = crate::EncodedVideoMeta {
+                    width: sw as u16,
+                    height: sh as u16,
+                    codec: venc.codec(),
+                    cursor_baked: cached.cursor_baked,
+                    ack_input_seq: last_input_seq.load(Ordering::Acquire),
+                    t_capture_ns: cached.t_capture_ns,
+                };
+                let _ = venc.submit_async(cached, false, meta, &video_sink);
             }
             continue;
         };
+
+        // Respect max_fps without dropping vsync-jittered SCStream frames (60 Hz callbacks can
+        // legitimately arrive 15.5 ms apart; 80% guard prevents halving 60 fps -> 30 fps).
+        let min_interval = Duration::from_secs_f64(0.80 / max_fps.max(1) as f64);
         let force = force_key.swap(false, Ordering::AcqRel);
+        if !force && !frame.has_native_pb() && last_send.elapsed() < min_interval {
+            continue;
+        }
         let ack_seq = last_input_seq.load(Ordering::Acquire);
 
         let want_video = cfg.allow_video && pref_codec != CodecMode::Tiles;
@@ -956,16 +1058,44 @@ fn serve_session(
                 Vec::new(),
             )
         } else {
-            frame.ensure_pixels();
-            let (tiles, dirty_frac) = tile_enc.encode(
-                frame.width,
-                frame.height,
-                frame.stride,
-                frame.is_bgra,
-                &frame.pixels,
-                force,
-                frame.damage_rects.as_deref(),
-            );
+            let (tiles, dirty_frac) = {
+                #[cfg(target_os = "macos")]
+                let direct = if frame.pixels.is_empty()
+                    && let Some(ref pb) = frame.native_pb
+                    && pb.pixel_format() == 0x4247_5241
+                {
+                    pb.with_pixels(|data, stride| {
+                        tile_enc.encode(
+                            frame.width,
+                            frame.height,
+                            stride,
+                            true,
+                            data,
+                            force,
+                            frame.damage_rects.as_deref(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let direct: Option<(Vec<crandesk_core::DirtyTile>, f32)> = None;
+
+                if let Some(res) = direct {
+                    res
+                } else {
+                    frame.ensure_pixels();
+                    tile_enc.encode(
+                        frame.width,
+                        frame.height,
+                        frame.stride,
+                        frame.is_bgra,
+                        &frame.pixels,
+                        force,
+                        frame.damage_rects.as_deref(),
+                    )
+                }
+            };
             let choice = if want_video {
                 adaptive.choose(pref_codec, dirty_frac, true, true)
             } else {
@@ -981,46 +1111,63 @@ fn serve_session(
             } else {
                 WireVideoCodec::H264
             };
-            if video_encoder.is_none() || video_dims != (frame.width, frame.height, wc) {
-                video_encoder =
-                    video_enc::open_video_encoder(wc, frame.width, frame.height, max_fps, bitrate_bps);
-                video_dims = (frame.width, frame.height, wc);
+            let (sw, sh) = frame.stream_size();
+            if video_encoder.is_none() || video_dims != (sw, sh, wc) {
+                video_encoder = video_enc::open_video_encoder(
+                    wc,
+                    sw,
+                    sh,
+                    max_fps,
+                    bitrate_bps,
+                    Some(video_sink.clone()),
+                );
+                video_dims = (sw, sh, wc);
             }
             if let Some(ref mut venc) = video_encoder {
-                match venc.encode(&frame, force) {
-                    Ok(Some((au, is_key))) => {
-                        let t_enc = now_ns();
-                        frame_seq = frame_seq.wrapping_add(1);
-                        send_video_au(
-                            &au,
-                            is_key,
-                            frame.cursor_baked,
-                            wc,
-                            frame.width as u16,
-                            frame.height as u16,
-                            frame_seq,
-                            ack_seq,
-                            frame.t_capture_ns,
-                            t_enc,
-                            udp_dst,
-                            &mut pbuf,
-                        );
-                        if is_key {
-                            last_idr = Some((
-                                au,
-                                frame.width as u16,
-                                frame.height as u16,
-                                wc,
-                                frame.cursor_baked,
-                            ));
-                        }
+                let meta = crate::EncodedVideoMeta {
+                    width: sw as u16,
+                    height: sh as u16,
+                    codec: wc,
+                    cursor_baked: frame.cursor_baked,
+                    ack_input_seq: ack_seq,
+                    t_capture_ns: frame.t_capture_ns,
+                };
+                match venc.submit_async(&frame, force, meta, &video_sink) {
+                    Ok(submitted) => {
                         sent_video = true;
-                        last_send = Instant::now();
+                        if submitted {
+                            last_send = Instant::now();
+                            #[cfg(target_os = "macos")]
+                            if let Some(ref pb) = frame.native_pb {
+                                still_frame = Some((
+                                    crate::CapturedFrame {
+                                        width: frame.width,
+                                        height: frame.height,
+                                        target_width: frame.target_width,
+                                        target_height: frame.target_height,
+                                        stride: frame.stride,
+                                        is_bgra: frame.is_bgra,
+                                        pixels: Vec::new(),
+                                        native_pb: Some(pb.clone()),
+                                        damage_rects: None,
+                                        cursor_baked: frame.cursor_baked,
+                                        t_capture_ns: frame.t_capture_ns,
+                                    },
+                                    Instant::now(),
+                                    true,
+                                ));
+                            }
+                        } else if force {
+                            // Never drop a requested keyframe on backpressure.
+                            force_key.store(true, Ordering::Release);
+                        }
                     }
-                    Ok(None) => {}
                     Err(e) => {
                         log::warn!("video encode failed: {e}");
                         video_encoder = None;
+                        if force {
+                            force_key.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1028,9 +1175,11 @@ fn serve_session(
 
         if !sent_video && !tiles.is_empty() && matches!(choice, StreamChoice::Tiles) {
             let t_enc = now_ns();
-            frame_seq = frame_seq.wrapping_add(1);
+            let mut st = sender_state.lock();
+            st.frame_seq = st.frame_seq.wrapping_add(1);
+            let fseq = st.frame_seq;
             let pkts = packetize_tiles(
-                frame_seq,
+                fseq,
                 frame.width as u16,
                 frame.height as u16,
                 &tiles,
@@ -1042,12 +1191,12 @@ fn serve_session(
                 MAX_UDP_PAYLOAD,
             );
             for pkt in pkts {
-                if let Err(e) = udp_tx.seal(&pkt, &mut pbuf) {
+                if let Err(e) = udp_tx.seal(&pkt, &mut st.pbuf) {
                     log::warn!("udp_tx.seal failed: {e}");
                     continue;
                 }
-                if let Err(e) = udp.send_to(pbuf.datagram(), udp_dst) {
-                    log::warn!("udp.send_to failed (len={}): {e}", pbuf.datagram().len());
+                if let Err(e) = udp.send_to(st.pbuf.datagram(), udp_dst) {
+                    log::warn!("udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
                 }
             }
             last_send = Instant::now();
@@ -1058,5 +1207,6 @@ fn serve_session(
     let _ = ctrl_tx.lock().send(&ControlMsg::Bye);
     let _ = udp_thread.join();
     let _ = ctrl_thread.join();
+    let _ = cursor_thread.join();
     Ok(())
 }

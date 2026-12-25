@@ -176,6 +176,8 @@ impl ScreenCapturer for SyntheticCapturer {
         Ok(Some(CapturedFrame {
             width: self.width,
             height: self.height,
+            target_width: self.width,
+            target_height: self.height,
             stride,
             is_bgra: true,
             pixels: self.pixels.clone(),

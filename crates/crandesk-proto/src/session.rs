@@ -207,7 +207,9 @@ pub fn tune_udp(sock: &UdpSocket) {
     {
         use std::os::unix::io::AsRawFd;
         let fd = sock.as_raw_fd();
-        let tos: libc::c_int = 0xb8; // DSCP EF (Expedited Forwarding) -> WMM AC_VO/AC_VI priority
+        // DSCP CS4 (0x80) maps to 802.11e WMM AC_VI (Video) which preserves AMPDU aggregation
+        // and larger TXOP bursts for 4K video/IDR packets while keeping higher priority than BE.
+        let tos: libc::c_int = 0x80;
         unsafe {
             libc::setsockopt(
                 fd,
@@ -220,8 +222,8 @@ pub fn tune_udp(sock: &UdpSocket) {
         #[cfg(target_os = "macos")]
         {
             const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
-            const NET_SERVICE_TYPE_VO: libc::c_int = 4; // Interactive Voice low-latency WMM queue
-            let svc = NET_SERVICE_TYPE_VO;
+            const NET_SERVICE_TYPE_VI: libc::c_int = 5; // Interactive Video WMM AC_VI queue
+            let svc = NET_SERVICE_TYPE_VI;
             unsafe {
                 libc::setsockopt(
                     fd,

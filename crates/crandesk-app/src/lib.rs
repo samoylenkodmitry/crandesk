@@ -28,7 +28,14 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+struct DiskUiCache {
+    last_refresh: Instant,
+    pending_approvals: Vec<PendingApprovalUi>,
+    trusted_peers: Vec<TrustedPeerUi>,
+}
 
 pub struct AppController {
     self_name: String,
@@ -40,6 +47,8 @@ pub struct AppController {
     session: Arc<Mutex<Option<ViewerSession>>>,
     host: Arc<Mutex<Option<RunningHost>>>,
     last_bitmap: Arc<Mutex<(u64, Option<ImageBitmap>)>>,
+    disk_cache: Arc<Mutex<DiskUiCache>>,
+    lobby_epoch: Arc<AtomicU64>,
 }
 
 impl AppController {
@@ -60,6 +69,12 @@ impl AppController {
             session: Arc::new(Mutex::new(None)),
             host: Arc::new(Mutex::new(None)),
             last_bitmap: Arc::new(Mutex::new((0, None))),
+            disk_cache: Arc::new(Mutex::new(DiskUiCache {
+                last_refresh: Instant::now() - Duration::from_secs(10),
+                pending_approvals: Vec::new(),
+                trusted_peers: Vec::new(),
+            })),
+            lobby_epoch: Arc::new(AtomicU64::new(1)),
         };
         if start_sharing {
             ctrl.toggle_host();
@@ -71,16 +86,63 @@ impl AppController {
         ctrl
     }
 
+    fn invalidate_disk_cache(&self) {
+        self.disk_cache.lock().last_refresh = Instant::now() - Duration::from_secs(10);
+        self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn refresh_disk_cache_if_stale(&self) -> bool {
+        let mut cache = self.disk_cache.lock();
+        if cache.last_refresh.elapsed() < Duration::from_millis(500) {
+            return false;
+        }
+        cache.last_refresh = Instant::now();
+        let pending: Vec<PendingApprovalUi> = read_pending_approvals(&self.config_dir)
+            .into_iter()
+            .map(|p| PendingApprovalUi {
+                id: p.id,
+                name: p.name,
+                peer_addr: p.peer_addr,
+                code_display: crandesk_proto::format_code(p.code),
+            })
+            .collect();
+        let trusted: Vec<TrustedPeerUi> = {
+            let mut ts = self.trust_store.lock();
+            ts.reload_if_changed();
+            ts.peers()
+                .map(|p| TrustedPeerUi {
+                    name: p.name.clone(),
+                    pubkey_hex: p.pubkey_hex.clone(),
+                    last_addr: p.last_addr.clone().unwrap_or_default(),
+                    allow_control: p.allow_control,
+                })
+                .collect()
+        };
+        let changed = pending != cache.pending_approvals || trusted != cache.trusted_peers;
+        if changed {
+            cache.pending_approvals = pending;
+            cache.trusted_peers = trusted;
+            self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
     pub fn refresh_peers(&self) {
         let peers = self.peers.clone();
         let shared = self.shared.clone();
         let trust = self.trust_store.clone();
+        let lobby_epoch = self.lobby_epoch.clone();
         let self_fp = fingerprint(&self.identity.public_key());
         let self_pub_hex = to_hex(&self.identity.public_key());
         std::thread::Builder::new()
             .name("crandesk-scan".into())
             .spawn(move || {
-                shared.lock().status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
+                {
+                    let mut sh = shared.lock();
+                    sh.status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
+                    sh.bump_ui();
+                }
+                lobby_epoch.fetch_add(1, Ordering::AcqRel);
                 let mut by_fp: HashMap<[u8; 8], PeerCard> = HashMap::new();
                 let local_ips: Vec<std::net::IpAddr> = local_candidates(DEFAULT_PORT)
                     .into_iter()
@@ -204,7 +266,12 @@ impl AppController {
                 });
                 let online_count = cards.iter().filter(|c| c.online).count();
                 *peers.lock() = cards;
-                shared.lock().status_line = format!("Found {online_count} online peer(s).");
+                {
+                    let mut sh = shared.lock();
+                    sh.status_line = format!("Found {online_count} online peer(s).");
+                    sh.bump_ui();
+                }
+                lobby_epoch.fetch_add(1, Ordering::AcqRel);
             })
             .ok();
     }
@@ -217,7 +284,11 @@ impl AppController {
         let name = self.self_name.clone();
         let shared = self.shared.clone();
         let session = self.session.clone();
-        shared.lock().status_line = format!("Connecting to {endpoint}...");
+        {
+            let mut sh = shared.lock();
+            sh.status_line = format!("Connecting to {endpoint}...");
+            sh.bump_ui();
+        }
         std::thread::Builder::new()
             .name("crandesk-connect".into())
             .spawn(move || {
@@ -227,8 +298,9 @@ impl AppController {
                             .iter()
                             .any(|c| c.ip == addr.ip());
                     if is_local {
-                        shared.lock().status_line =
-                            "Cannot connect to this device itself.".into();
+                        let mut sh = shared.lock();
+                        sh.status_line = "Cannot connect to this device itself.".into();
+                        sh.bump_ui();
                         return;
                     }
                 }
@@ -238,14 +310,16 @@ impl AppController {
                     &id,
                     CodecMode::Auto,
                     240,
-                    40_000_000,
+                    60_000_000,
                     shared.clone(),
                 ) {
                     Ok(s) => {
                         *session.lock() = Some(s);
                     }
                     Err(e) => {
-                        shared.lock().status_line = format!("Connect failed: {e}");
+                        let mut sh = shared.lock();
+                        sh.status_line = format!("Connect failed: {e}");
+                        sh.bump_ui();
                     }
                 }
             })
@@ -256,7 +330,10 @@ impl AppController {
         let mut slot = self.host.lock();
         if let Some(h) = slot.take() {
             h.stop();
-            self.shared.lock().status_line = "Screen sharing stopped.".into();
+            let mut sh = self.shared.lock();
+            sh.status_line = "Screen sharing stopped.".into();
+            sh.bump_ui();
+            self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
             return;
         }
         let cfg = HostConfig {
@@ -270,47 +347,43 @@ impl AppController {
             synthetic_height: 1080,
             max_fps: 240,
             preferred_codec: CodecMode::Auto,
-            bitrate_bps: 40_000_000,
+            bitrate_bps: 60_000_000,
             allow_video: true,
         };
         match start_host(cfg) {
             Ok(h) => {
-                self.shared.lock().status_line = format!("Sharing on port {}", h.port);
+                let mut sh = self.shared.lock();
+                sh.status_line = format!("Sharing on port {}", h.port);
+                sh.bump_ui();
                 *slot = Some(h);
+                self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
             }
             Err(e) => {
-                self.shared.lock().status_line = format!("Host failed: {e}");
+                let mut sh = self.shared.lock();
+                sh.status_line = format!("Host failed: {e}");
+                sh.bump_ui();
             }
         }
     }
 }
 
 impl DeskUiHost for AppController {
+    fn ui_epoch(&self) -> u64 {
+        self.refresh_disk_cache_if_stale();
+        let sh_epoch = self.shared.lock().ui_epoch;
+        let l_epoch = self.lobby_epoch.load(Ordering::Acquire);
+        sh_epoch.wrapping_add(l_epoch).max(1)
+    }
+
     fn state(&self) -> DeskUiState {
+        self.refresh_disk_cache_if_stale();
         let sh = self.shared.lock();
         let using_hw_video = sh.video_frames.is_some()
             && matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
             && sh.has_video_frame;
-        let pending_approvals = read_pending_approvals(&self.config_dir)
-            .into_iter()
-            .map(|p| PendingApprovalUi {
-                id: p.id,
-                name: p.name,
-                peer_addr: p.peer_addr,
-                code_display: crandesk_proto::format_code(p.code),
-            })
-            .collect();
-        let trusted_peers = {
-            let mut ts = self.trust_store.lock();
-            ts.reload_if_changed();
-            ts.peers()
-                .map(|p| TrustedPeerUi {
-                    name: p.name.clone(),
-                    pubkey_hex: p.pubkey_hex.clone(),
-                    last_addr: p.last_addr.clone().unwrap_or_default(),
-                    allow_control: p.allow_control,
-                })
-                .collect()
+        let (pending_approvals, trusted_peers) = {
+            let cache = self.disk_cache.lock();
+            (cache.pending_approvals.clone(), cache.trusted_peers.clone())
         };
         DeskUiState {
             self_name: self.self_name.clone(),
@@ -416,7 +489,11 @@ impl DeskUiHost for AppController {
     fn on_paste_clipboard(&self, text: String) {
         let session = self.session.clone();
         let shared = self.shared.clone();
-        shared.lock().status_line = "Sending clipboard...".into();
+        {
+            let mut sh = shared.lock();
+            sh.status_line = "Sending clipboard...".into();
+            sh.bump_ui();
+        }
         std::thread::Builder::new()
             .name("crandesk-paste".into())
             .spawn(move || {
@@ -433,7 +510,9 @@ impl DeskUiHost for AppController {
                 };
                 let read_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 let Some(payload) = payload else {
-                    shared.lock().status_line = "Clipboard is empty.".into();
+                    let mut sh = shared.lock();
+                    sh.status_line = "Clipboard is empty.".into();
+                    sh.bump_ui();
                     return;
                 };
                 if let Some(ref s) = *session.lock() {
@@ -448,17 +527,21 @@ impl DeskUiHost for AppController {
                                 "paste sent bundle {fmt_log} ({total} bytes, read {read_ms:.2} ms, total {:.2} ms)",
                                 t0.elapsed().as_secs_f32() * 1000.0
                             );
-                            shared.lock().status_line = format!(
+                            let mut sh = shared.lock();
+                            sh.status_line = format!(
                                 "Pasted {n_fmts} formats ({} KB) to host.",
                                 total.div_ceil(1024)
                             );
+                            sh.bump_ui();
                         }
                         crandesk_host::clipboard::ClipboardPayload::ImagePng(png) => {
                             if png.len() > crandesk_host::clipboard::MAX_CLIPBOARD_BYTES {
-                                shared.lock().status_line = format!(
+                                let mut sh = shared.lock();
+                                sh.status_line = format!(
                                     "Clipboard image too large ({:.1} MB > 14 MB limit).",
                                     png.len() as f32 / (1024.0 * 1024.0)
                                 );
+                                sh.bump_ui();
                                 return;
                             }
                             let kb = png.len().div_ceil(1024);
@@ -468,7 +551,9 @@ impl DeskUiHost for AppController {
                                 "paste sent PNG ({len} bytes, read {read_ms:.2} ms, total {:.2} ms)",
                                 t0.elapsed().as_secs_f32() * 1000.0
                             );
-                            shared.lock().status_line = format!("Pasted {kb} KB image to host.");
+                            let mut sh = shared.lock();
+                            sh.status_line = format!("Pasted {kb} KB image to host.");
+                            sh.bump_ui();
                         }
                         crandesk_host::clipboard::ClipboardPayload::Text(t) => {
                             let chars = t.chars().count();
@@ -478,7 +563,9 @@ impl DeskUiHost for AppController {
                                 "paste sent text ({bytes} bytes, read {read_ms:.2} ms, total {:.2} ms)",
                                 t0.elapsed().as_secs_f32() * 1000.0
                             );
-                            shared.lock().status_line = format!("Pasted {chars} chars to host.");
+                            let mut sh = shared.lock();
+                            sh.status_line = format!("Pasted {chars} chars to host.");
+                            sh.bump_ui();
                         }
                     }
                 }
@@ -503,18 +590,22 @@ impl DeskUiHost for AppController {
             ApprovalDecision::ViewOnly
         };
         let _ = write_approval_decision(&self.config_dir, &id, decision);
+        self.invalidate_disk_cache();
     }
 
     fn on_deny_peer(&self, id: String) {
         let _ = write_approval_decision(&self.config_dir, &id, ApprovalDecision::Deny);
+        self.invalidate_disk_cache();
     }
 
     fn on_set_peer_control(&self, pubkey_hex: String, allow_control: bool) {
         let _ = self.trust_store.lock().set_allow_control(&pubkey_hex, allow_control);
+        self.invalidate_disk_cache();
     }
 
     fn on_revoke_peer(&self, pubkey_hex: String) {
         let _ = self.trust_store.lock().revoke(&pubkey_hex);
+        self.invalidate_disk_cache();
     }
 }
 
