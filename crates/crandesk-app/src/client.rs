@@ -349,21 +349,9 @@ impl ViewerSession {
                                             if let Err(ref e) = decoded {
                                                 log::warn!("tile decode err: {e:?}");
                                             }
-                                            if let Ok(rgba) = decoded {
+                                            if let Ok(_rgba) = decoded {
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
-                                                if sh.dirty_patches.len() > 2048 {
-                                                    sh.dirty_patches.clear();
-                                                }
-                                                sh.dirty_patches.push(DirtyPatch {
-                                                    frame_w: hdr.frame_w as u32,
-                                                    frame_h: hdr.frame_h as u32,
-                                                    x: hdr.x as u32,
-                                                    y: hdr.y as u32,
-                                                    w: hdr.w as u32,
-                                                    h: hdr.h as u32,
-                                                    rgba,
-                                                });
                                                 if hdr.flags & tile_flags::FRAME_END != 0 {
                                                     sh.frame_gen += 1;
                                                     let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);

@@ -893,6 +893,7 @@ dependencies = [
  "cranpose-wgpu",
  "cranvr-proto",
  "env_logger",
+ "libc",
  "log",
  "parking_lot",
  "serde_json",

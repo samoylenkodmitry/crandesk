@@ -1,6 +1,7 @@
 //! CranDesk multiplatform Cranpose app (`desktop`, `android`, `ios`).
 
 pub mod client;
+pub mod sys_info;
 pub mod video_dec;
 
 use crate::client::ViewerSession;
@@ -10,11 +11,13 @@ use crandesk_core::{TrustStore, default_config_dir, load_or_create_identity};
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
-    discovery::discover_lan,
+    discovery::{discover_lan, probe_direct},
     message::{CodecMode, InputAction, PathKind},
 };
 use crandesk_ui::{CranDeskApp, DeskHostHandle, DeskUiHost, DeskUiState, PeerCard};
 use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,10 +38,7 @@ impl AppController {
         let identity = load_or_create_identity(&dir)
             .unwrap_or_else(|_| Identity::generate().expect("generate identity"));
         let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
-        let self_name = std::env::var("HOSTNAME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "crandesk-node".into());
+        let self_name = sys_info::local_hostname();
 
         let ctrl = Self {
             self_name,
@@ -67,27 +67,72 @@ impl AppController {
         std::thread::Builder::new()
             .name("crandesk-scan".into())
             .spawn(move || {
-                shared.lock().status_line = "Scanning LAN for CranDesk peers...".into();
-                let found = discover_lan(DEFAULT_PORT, Duration::from_millis(600));
-                let mut cards: Vec<PeerCard> = found
-                    .into_iter()
-                    .map(|(src, ans)| {
-                        let best_kind = ans
-                            .candidates
-                            .iter()
-                            .map(|c| c.kind)
-                            .min()
-                            .unwrap_or_else(|| PathKind::classify_ip(src.ip()));
+                shared.lock().status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
+                let mut by_fp: HashMap<[u8; 8], PeerCard> = HashMap::new();
+
+                // 1. LAN UDP broadcast discovery
+                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(450)) {
+                    let best = ans
+                        .candidates
+                        .iter()
+                        .map(|c| (c.kind, SocketAddr::new(c.ip, c.port)))
+                        .min_by_key(|(k, _)| *k)
+                        .unwrap_or_else(|| (PathKind::classify_ip(src.ip()), SocketAddr::new(src.ip(), ans.port)));
+                    let rtt = sys_info::probe_rtt_ms(best.1, Duration::from_millis(180));
+                    by_fp.insert(
+                        ans.fingerprint,
                         PeerCard {
                             name: ans.name,
-                            endpoint: format!("{}:{}", src.ip(), ans.port),
-                            path_kind: Some(best_kind),
-                            rtt_ms: None,
+                            endpoint: best.1.to_string(),
+                            path_kind: Some(best.0),
+                            rtt_ms: rtt,
                             trusted: false,
                             online: true,
+                        },
+                    );
+                }
+
+                // 2. Tailscale direct unicast discovery (automatically prefers LAN candidate if faster!)
+                for ts in sys_info::tailscale_peers() {
+                    let probe_addr = SocketAddr::new(ts.ip, DEFAULT_PORT);
+                    let t0 = std::time::Instant::now();
+                    if let Some((src, ans)) = probe_direct(probe_addr, Duration::from_millis(220)) {
+                        let ts_rtt = t0.elapsed().as_secs_f32() * 1000.0;
+                        // Pick best advertised local candidate and measure its RTT if reachable.
+                        let mut chosen = (PathKind::classify_ip(src.ip()), SocketAddr::new(src.ip(), ans.port), ts_rtt);
+                        for c in &ans.candidates {
+                            if !c.ip.is_ipv4() || c.kind >= chosen.0 {
+                                continue;
+                            }
+                            let ca = SocketAddr::new(c.ip, c.port);
+                            if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(120))
+                                && rtt < chosen.2 + 0.5
+                            {
+                                chosen = (c.kind, ca, rtt);
+                            }
                         }
-                    })
-                    .collect();
+                        let replace = by_fp
+                            .get(&ans.fingerprint)
+                            .is_none_or(|prev| prev.rtt_ms.unwrap_or(f32::MAX) > chosen.2);
+                        if replace {
+                            by_fp.insert(
+                                ans.fingerprint,
+                                PeerCard {
+                                    name: ans.name,
+                                    endpoint: chosen.1.to_string(),
+                                    path_kind: Some(chosen.0),
+                                    rtt_ms: Some(chosen.2),
+                                    trusted: false,
+                                    online: true,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                let mut cards: Vec<PeerCard> = by_fp.into_values().collect();
+
+                // 3. Previously trusted peers not currently answering
                 for saved in trust.lock().peers() {
                     if let Some(addr) = &saved.last_addr
                         && !cards.iter().any(|c| c.endpoint.starts_with(addr.as_str()))
@@ -102,9 +147,20 @@ impl AppController {
                         });
                     }
                 }
-                let n = cards.len();
+
+                cards.sort_by(|a, b| {
+                    (!a.online)
+                        .cmp(&(!b.online))
+                        .then_with(|| {
+                            a.rtt_ms
+                                .unwrap_or(9999.0)
+                                .partial_cmp(&b.rtt_ms.unwrap_or(9999.0))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+                let online_count = cards.iter().filter(|c| c.online).count();
                 *peers.lock() = cards;
-                shared.lock().status_line = format!("Found {n} peer(s).");
+                shared.lock().status_line = format!("Found {online_count} online peer(s).");
             })
             .ok();
     }
@@ -172,6 +228,9 @@ impl AppController {
 impl DeskUiHost for AppController {
     fn state(&self) -> DeskUiState {
         let sh = self.shared.lock();
+        let using_hw_video = sh.video_frames.is_some()
+            && matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
+            && sh.last_video_nal.is_some();
         DeskUiState {
             self_name: self.self_name.clone(),
             host_running: self.host.lock().is_some(),
@@ -185,6 +244,8 @@ impl DeskUiHost for AppController {
             stats: sh.stats,
             status_line: sh.status_line.clone(),
             show_hud: true,
+            safe_top_dp: if cfg!(target_os = "ios") { 44.0 } else { 0.0 },
+            using_hw_video,
         }
     }
 
@@ -211,11 +272,17 @@ impl DeskUiHost for AppController {
         if !sh.cursor_visible {
             return None;
         }
-        Some((
-            sh.cursor_norm.0 * sh.frame_size.0 as f32,
-            sh.cursor_norm.1 * sh.frame_size.1 as f32,
-            None,
-        ))
+        Some((sh.cursor_norm.0, sh.cursor_norm.1, None))
+    }
+
+    fn video_frames(&self) -> Option<cranpose::DecodedFrames> {
+        let sh = self.shared.lock();
+        if sh.last_video_nal.is_none()
+            || !matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
+        {
+            return None;
+        }
+        sh.video_frames.clone()
     }
 
     fn on_refresh_peers(&self) {
@@ -264,8 +331,9 @@ pub fn CranDeskRoot(host: DeskHostHandle) {
 #[cfg(all(feature = "android", target_os = "android"))]
 #[composable]
 fn AndroidEntry() {
-    let ctrl = cranpose_core::remember(|| DeskHostHandle(std::rc::Rc::new(AppController::new(None, false))))
-        .with(Clone::clone);
+    let ctrl =
+        cranpose_core::remember(|| DeskHostHandle(std::rc::Rc::new(AppController::new(None, false))))
+            .with(Clone::clone);
     CranDeskRoot(ctrl);
 }
 

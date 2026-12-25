@@ -16,7 +16,6 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 crandesk-proto = { path = "crates/crandesk-proto" }
 crandesk-core = { path = "crates/crandesk-core" }
-crandesk-ui = { path = "crates/crandesk-ui" }
 crandesk-host = { path = "crates/crandesk-host" }
 
 cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e", default-features = false, features = ["pure-crypto"] }

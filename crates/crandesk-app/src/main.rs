@@ -103,12 +103,7 @@ fn run_host(name: Option<String>, port: u16, synthetic: bool, fps: u32, codec: C
     let dir = default_config_dir();
     let identity = load_or_create_identity(&dir).expect("load/create identity");
     let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
-    let node_name = name.unwrap_or_else(|| {
-        std::env::var("HOSTNAME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "crandesk-host".into())
-    });
+    let node_name = name.unwrap_or_else(crandesk_app::sys_info::local_hostname);
     let _host = start_host(HostConfig {
         name: node_name,
         port,
