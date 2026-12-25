@@ -66,7 +66,7 @@ impl CapturedFrame {
                         let dst = &mut out[row * w * 4..(row + 1) * w * 4];
                         for col in 0..w {
                             let y = yr[col] as i32;
-                            let cb = uvr[(col & !1)] as i32 - 128;
+                            let cb = uvr[col & !1] as i32 - 128;
                             let cr = uvr[(col & !1) + 1] as i32 - 128;
                             // Full-range BT.709 integer approximation.
                             let r = (y + ((403 * cr) >> 8)).clamp(0, 255) as u8;

@@ -151,22 +151,30 @@ impl ViewerSession {
             .map_err(|e| format!("send hello: {e}"))?;
 
         let welcome = sess.ctrl_rx.recv().map_err(|e| format!("read welcome: {e}"))?;
-        let (host_name, active_display, displays, host_cands) = match welcome {
+        let (host_name, _active_display, displays, host_cands, requires_approval) = match welcome {
             ControlMsg::HostWelcome {
                 host_name,
                 active_display,
                 displays,
                 candidates,
+                requires_approval,
                 ..
-            } => (host_name, active_display, displays, candidates),
+            } => (host_name, active_display, displays, candidates, requires_approval),
             ControlMsg::Rejected { reason } => return Err(format!("rejected: {reason}")),
             other => return Err(format!("unexpected welcome: {other:?}")),
         };
+        if requires_approval {
+            shared.lock().status_line =
+                format!("Waiting for approval on {host_name} (check its CranDesk app)...");
+            let _ = sess.ctrl_rx.set_read_timeout(Some(Duration::from_secs(65)));
+        }
         match sess.ctrl_rx.recv().map_err(|e| format!("read ready: {e}"))? {
             ControlMsg::SessionReady { .. } => {}
             ControlMsg::Rejected { reason } => return Err(format!("rejected: {reason}")),
             other => return Err(format!("expected SessionReady, got {other:?}")),
         }
+        let _ = sess.ctrl_rx.set_read_timeout(None);
+        let active_display = _active_display;
 
         if !addr.ip().is_loopback() {
             for c in host_cands {

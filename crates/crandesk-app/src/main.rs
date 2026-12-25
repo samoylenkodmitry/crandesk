@@ -20,6 +20,7 @@ fn main() {
 
     let mut host_mode = false;
     let mut synthetic = false;
+    let mut auto_trust = false;
     let mut port = DEFAULT_PORT;
     let mut fps = 240u32;
     let mut connect_ep: Option<String> = None;
@@ -33,6 +34,7 @@ fn main() {
         match args[i].as_str() {
             "--host" => host_mode = true,
             "--synthetic" => synthetic = true,
+            "--auto-trust" => auto_trust = true,
             "--port" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
@@ -78,7 +80,7 @@ fn main() {
     }
 
     if host_mode {
-        run_host(host_name, port, synthetic, fps, codec);
+        run_host(host_name, port, synthetic, auto_trust, fps, codec);
         return;
     }
 
@@ -99,7 +101,14 @@ fn main() {
     }
 }
 
-fn run_host(name: Option<String>, port: u16, synthetic: bool, fps: u32, codec: CodecMode) {
+fn run_host(
+    name: Option<String>,
+    port: u16,
+    synthetic: bool,
+    auto_trust: bool,
+    fps: u32,
+    codec: CodecMode,
+) {
     let dir = default_config_dir();
     let identity = load_or_create_identity(&dir).expect("load/create identity");
     let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
@@ -109,7 +118,7 @@ fn run_host(name: Option<String>, port: u16, synthetic: bool, fps: u32, codec: C
         port,
         identity,
         trust_store,
-        auto_trust: true,
+        auto_trust,
         synthetic,
         synthetic_width: 1920,
         synthetic_height: 1080,

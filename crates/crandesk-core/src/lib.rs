@@ -9,7 +9,11 @@ pub mod stats;
 pub mod tile;
 
 pub use adaptive::{AdaptiveController, StreamChoice};
-pub use pairing::{TrustStore, TrustedPeer, default_config_dir, load_or_create_identity};
+pub use pairing::{
+    ApprovalDecision, PendingApprovalRecord, TrustStore, TrustedPeer, clear_pending_approval,
+    default_config_dir, load_or_create_identity, poll_approval_decision, read_pending_approvals,
+    write_approval_decision, write_pending_approval,
+};
 pub use path_select::{PathSample, PathSelector, SelectedPath};
 pub use stats::{LatencyHistogram, LatencySnapshot};
 pub use tile::{

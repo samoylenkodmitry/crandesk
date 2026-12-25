@@ -7,7 +7,10 @@ pub mod video_dec;
 use crate::client::ViewerSession;
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
-use crandesk_core::{TrustStore, default_config_dir, load_or_create_identity};
+use crandesk_core::{
+    ApprovalDecision, TrustStore, default_config_dir, load_or_create_identity,
+    read_pending_approvals, write_approval_decision,
+};
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
@@ -16,7 +19,10 @@ use crandesk_proto::{
     identity::to_hex,
     message::{CodecMode, InputAction, PathKind},
 };
-use crandesk_ui::{CranDeskApp, DeskHostHandle, DeskUiHost, DeskUiState, PeerCard};
+use crandesk_ui::{
+    CranDeskApp, DeskHostHandle, DeskUiHost, DeskUiState, PeerCard, PendingApprovalUi,
+    TrustedPeerUi,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,6 +31,7 @@ use std::time::Duration;
 
 pub struct AppController {
     self_name: String,
+    config_dir: std::path::PathBuf,
     identity: Identity,
     trust_store: Arc<Mutex<TrustStore>>,
     peers: Arc<Mutex<Vec<PeerCard>>>,
@@ -44,6 +51,7 @@ impl AppController {
 
         let ctrl = Self {
             self_name,
+            config_dir: dir,
             identity,
             trust_store,
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -256,7 +264,7 @@ impl AppController {
             port: DEFAULT_PORT,
             identity: self.identity.clone(),
             trust_store: self.trust_store.clone(),
-            auto_trust: true,
+            auto_trust: false,
             synthetic: false,
             synthetic_width: 1920,
             synthetic_height: 1080,
@@ -283,11 +291,34 @@ impl DeskUiHost for AppController {
         let using_hw_video = sh.video_frames.is_some()
             && matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
             && sh.has_video_frame;
+        let pending_approvals = read_pending_approvals(&self.config_dir)
+            .into_iter()
+            .map(|p| PendingApprovalUi {
+                id: p.id,
+                name: p.name,
+                peer_addr: p.peer_addr,
+                code_display: crandesk_proto::format_code(p.code),
+            })
+            .collect();
+        let trusted_peers = {
+            let mut ts = self.trust_store.lock();
+            ts.reload_if_changed();
+            ts.peers()
+                .map(|p| TrustedPeerUi {
+                    name: p.name.clone(),
+                    pubkey_hex: p.pubkey_hex.clone(),
+                    last_addr: p.last_addr.clone().unwrap_or_default(),
+                    allow_control: p.allow_control,
+                })
+                .collect()
+        };
         DeskUiState {
             self_name: self.self_name.clone(),
             host_running: self.host.lock().is_some(),
             host_port: DEFAULT_PORT,
             peers: self.peers.lock().clone(),
+            pending_approvals,
+            trusted_peers,
             connected_name: sh.connected_name.clone(),
             active_path: sh.active_path,
             active_addr: sh.active_addr.clone(),
@@ -371,6 +402,27 @@ impl DeskUiHost for AppController {
         if let Some(ref s) = *self.session.lock() {
             s.send_input(action);
         }
+    }
+
+    fn on_approve_peer(&self, id: String, allow_control: bool) {
+        let decision = if allow_control {
+            ApprovalDecision::AllowControl
+        } else {
+            ApprovalDecision::ViewOnly
+        };
+        let _ = write_approval_decision(&self.config_dir, &id, decision);
+    }
+
+    fn on_deny_peer(&self, id: String) {
+        let _ = write_approval_decision(&self.config_dir, &id, ApprovalDecision::Deny);
+    }
+
+    fn on_set_peer_control(&self, pubkey_hex: String, allow_control: bool) {
+        let _ = self.trust_store.lock().set_allow_control(&pubkey_hex, allow_control);
+    }
+
+    fn on_revoke_peer(&self, pubkey_hex: String) {
+        let _ = self.trust_store.lock().revoke(&pubkey_hex);
     }
 }
 

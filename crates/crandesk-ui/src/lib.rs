@@ -7,9 +7,9 @@ use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
 use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
-    Alignment, BitmapPainter, BoxSpec, Color, ColumnSpec, ContentScale, HorizontalAlignment,
-    ImageBitmap, Key as UiKey, KeyEvent, KeyEventType, LinearArrangement, Modifier, PointerButton,
-    PointerEventKind, RowSpec, Size, TextFieldState, VerticalAlignment,
+    Alignment, BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale,
+    HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent, KeyEventType, LinearArrangement,
+    Modifier, PointerButton, PointerEventKind, RowSpec, Size, TextFieldState, VerticalAlignment,
 };
 use crandesk_core::LatencySnapshot;
 use crandesk_proto::message::{CodecMode, InputAction, Key as DeskKey, MouseButton, PathKind, mods};
@@ -27,6 +27,24 @@ pub struct PeerCard {
     pub online: bool,
 }
 
+/// Pending first-time connection awaiting approval on this host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingApprovalUi {
+    pub id: String,
+    pub name: String,
+    pub peer_addr: String,
+    pub code_display: String,
+}
+
+/// Previously approved peer with live one-way remote control toggle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustedPeerUi {
+    pub name: String,
+    pub pubkey_hex: String,
+    pub last_addr: String,
+    pub allow_control: bool,
+}
+
 /// Snapshot of the live viewer/lobby state pulled into Cranpose composition.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeskUiState {
@@ -34,6 +52,8 @@ pub struct DeskUiState {
     pub host_running: bool,
     pub host_port: u16,
     pub peers: Vec<PeerCard>,
+    pub pending_approvals: Vec<PendingApprovalUi>,
+    pub trusted_peers: Vec<TrustedPeerUi>,
     pub connected_name: Option<String>,
     pub active_path: Option<PathKind>,
     pub active_addr: String,
@@ -62,6 +82,10 @@ pub trait DeskUiHost {
     fn on_set_codec(&self, codec: CodecMode);
     fn on_request_keyframe(&self);
     fn on_input(&self, action: InputAction);
+    fn on_approve_peer(&self, _id: String, _allow_control: bool) {}
+    fn on_deny_peer(&self, _id: String) {}
+    fn on_set_peer_control(&self, _pubkey_hex: String, _allow_control: bool) {}
+    fn on_revoke_peer(&self, _pubkey_hex: String) {}
 }
 
 /// `PartialEq`-compatible handle wrapping a [`DeskUiHost`] for Cranpose `#[composable]` args.
@@ -407,6 +431,13 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                 },
             );
 
+            if !state.pending_approvals.is_empty() {
+                for req in state.pending_approvals.iter().cloned() {
+                    let h = host.clone();
+                    ApprovalBanner(h, req);
+                }
+            }
+
             if !state.status_line.is_empty() {
                 Text(
                     state.status_line.clone(),
@@ -536,6 +567,188 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                     );
                 }
             }
+
+            if !state.trusted_peers.is_empty() {
+                Text(
+                    format!("Trusted Peers — Permissions on This PC ({})", state.trusted_peers.len()),
+                    Modifier::empty(),
+                    text_style(12.0, muted, true),
+                );
+                for tp in state.trusted_peers.iter().cloned() {
+                    let h = host.clone();
+                    Row(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .background(card_bg)
+                            .rounded_corners(10.0)
+                            .padding(12.0),
+                        RowSpec::new()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            Column(
+                                Modifier::empty().weight(1.0),
+                                ColumnSpec::new()
+                                    .vertical_arrangement(LinearArrangement::spaced_by(2.0))
+                                    .horizontal_alignment(HorizontalAlignment::Start),
+                                {
+                                    let p = tp.clone();
+                                    move || {
+                                        Text(
+                                            p.name.clone(),
+                                            Modifier::empty(),
+                                            text_style(14.0, Color::WHITE, true),
+                                        );
+                                        let sub = if p.last_addr.is_empty() {
+                                            "paired peer".to_owned()
+                                        } else {
+                                            p.last_addr.clone()
+                                        };
+                                        Text(
+                                            sub,
+                                            Modifier::empty(),
+                                            text_style(11.0, muted, false),
+                                        );
+                                    }
+                                },
+                            );
+                            let h_tog = h.clone();
+                            let pk_tog = tp.pubkey_hex.clone();
+                            let allowed = tp.allow_control;
+                            Box(
+                                Modifier::empty()
+                                    .background(if allowed { green } else { Color::rgba(0.24, 0.27, 0.34, 1.0) })
+                                    .rounded_corners(6.0)
+                                    .padding_symmetric(10.0, 6.0)
+                                    .clickable(move |_pt| h_tog.0.on_set_peer_control(pk_tog.clone(), !allowed)),
+                                BoxSpec::new().content_alignment(Alignment::CENTER),
+                                move || {
+                                    let lbl = if allowed {
+                                        "Allow this peer to use my PC: ON"
+                                    } else {
+                                        "Allow this peer to use my PC: OFF"
+                                    };
+                                    Text(
+                                        lbl,
+                                        Modifier::empty(),
+                                        text_style(11.0, Color::WHITE, true),
+                                    );
+                                },
+                            );
+                            let h_rev = h.clone();
+                            let pk_rev = tp.pubkey_hex.clone();
+                            Box(
+                                Modifier::empty()
+                                    .background(Color::rgba(0.55, 0.18, 0.18, 1.0))
+                                    .rounded_corners(6.0)
+                                    .padding_symmetric(10.0, 6.0)
+                                    .clickable(move |_pt| h_rev.0.on_revoke_peer(pk_rev.clone())),
+                                BoxSpec::new().content_alignment(Alignment::CENTER),
+                                || {
+                                    Text(
+                                        "Forget",
+                                        Modifier::empty(),
+                                        text_style(11.0, Color::WHITE, false),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[composable]
+fn ApprovalBanner(host: DeskHostHandle, req: PendingApprovalUi) {
+    let bg = Color::rgba(0.16, 0.20, 0.30, 0.96);
+    let green = Color::rgba(0.20, 0.72, 0.42, 1.0);
+    let blue = Color::rgba(0.24, 0.56, 0.92, 1.0);
+    let red = Color::rgba(0.68, 0.20, 0.20, 1.0);
+    let muted = Color::rgba(0.76, 0.80, 0.88, 1.0);
+    Row(
+        Modifier::empty()
+            .fill_max_width()
+            .background(bg)
+            .rounded_corners(10.0)
+            .padding(12.0),
+        RowSpec::new()
+            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            Column(
+                Modifier::empty().weight(1.0),
+                ColumnSpec::new()
+                    .vertical_arrangement(LinearArrangement::spaced_by(2.0))
+                    .horizontal_alignment(HorizontalAlignment::Start),
+                {
+                    let r = req.clone();
+                    move || {
+                        Text(
+                            format!("Approve connection from {}?", r.name),
+                            Modifier::empty(),
+                            text_style(13.0, Color::WHITE, true),
+                        );
+                        Text(
+                            format!("{}  •  Code: {}", r.peer_addr, r.code_display),
+                            Modifier::empty(),
+                            text_style(11.0, muted, false),
+                        );
+                    }
+                },
+            );
+            let h1 = host.clone();
+            let id1 = req.id.clone();
+            Box(
+                Modifier::empty()
+                    .background(green)
+                    .rounded_corners(6.0)
+                    .padding_symmetric(10.0, 6.0)
+                    .clickable(move |_pt| h1.0.on_approve_peer(id1.clone(), true)),
+                BoxSpec::new().content_alignment(Alignment::CENTER),
+                || {
+                    Text(
+                        "Allow + Control",
+                        Modifier::empty(),
+                        text_style(11.0, Color::WHITE, true),
+                    );
+                },
+            );
+            let h2 = host.clone();
+            let id2 = req.id.clone();
+            Box(
+                Modifier::empty()
+                    .background(blue)
+                    .rounded_corners(6.0)
+                    .padding_symmetric(10.0, 6.0)
+                    .clickable(move |_pt| h2.0.on_approve_peer(id2.clone(), false)),
+                BoxSpec::new().content_alignment(Alignment::CENTER),
+                || {
+                    Text(
+                        "View Only",
+                        Modifier::empty(),
+                        text_style(11.0, Color::WHITE, true),
+                    );
+                },
+            );
+            let h3 = host.clone();
+            let id3 = req.id.clone();
+            Box(
+                Modifier::empty()
+                    .background(red)
+                    .rounded_corners(6.0)
+                    .padding_symmetric(10.0, 6.0)
+                    .clickable(move |_pt| h3.0.on_deny_peer(id3.clone())),
+                BoxSpec::new().content_alignment(Alignment::CENTER),
+                || {
+                    Text(
+                        "Deny",
+                        Modifier::empty(),
+                        text_style(11.0, Color::WHITE, true),
+                    );
+                },
+            );
         },
     );
 }
@@ -581,151 +794,196 @@ fn ViewerScreen(
     let show_hud = hud_visible.get();
     let top_pad = 10.0 + state.safe_top_dp;
 
-    Box(
-        Modifier::empty()
-            .fill_max_size()
-            .background(Color::BLACK)
-            .on_preview_key_event({
-                let h = host.clone();
-                move |event| {
-                    let pressed = matches!(event.type_(), KeyEventType::KeyDown);
-                    if let Some((key, modifiers)) = map_key(event) {
-                        h.0.on_input(InputAction::Key {
-                            key,
-                            pressed,
-                            modifiers,
-                        });
-                        return true;
-                    }
-                    if pressed && event.has_text() {
-                        h.0.on_input(InputAction::Text {
-                            text: event.text().to_owned(),
-                        });
-                        return true;
-                    }
-                    false
-                }
-            })
-            .pointer_input((fw as u32, fh as u32), {
-                let h = host.clone();
-                let vs = view_size.with(Clone::clone);
-                move |scope| {
-                    let h = h.clone();
-                    let vs = vs.clone();
-                    async move {
-                        scope
-                            .await_pointer_event_scope(|ev_scope| async move {
-                                loop {
-                                    let event = ev_scope.await_pointer_event().await;
-                                    let sz = ev_scope.size();
-                                    vs.set((sz.width.max(1.0), sz.height.max(1.0)));
-                                    let (nx, ny) = map_pointer(
-                                        event.position.x,
-                                        event.position.y,
-                                        sz.width,
-                                        sz.height,
-                                        fw,
-                                        fh,
-                                    );
-                                    match event.kind {
-                                        PointerEventKind::Move => {
-                                            h.0.on_input(InputAction::PointerMoveAbs { x: nx, y: ny });
+    BoxWithConstraints(
+        Modifier::empty().fill_max_size().background(Color::BLACK),
+        move |bwc| {
+            let cs = bwc.constraints();
+            if cs.max_width.is_finite() && cs.max_height.is_finite() && cs.max_width > 1.0 && cs.max_height > 1.0 {
+                view_size.with(|c| c.set((cs.max_width, cs.max_height)));
+            }
+            let frame = frame.clone();
+            let cursor = cursor.clone();
+            let state = state.clone();
+            let host = host.clone();
+            let hud_visible = hud_visible.clone();
+            let view_size = view_size.clone();
+            Box(
+                Modifier::empty()
+                    .fill_max_size()
+                    .on_preview_key_event({
+                        let h = host.clone();
+                        move |event| {
+                            let pressed = matches!(event.type_(), KeyEventType::KeyDown);
+                            if let Some((key, modifiers)) = map_key(event) {
+                                h.0.on_input(InputAction::Key {
+                                    key,
+                                    pressed,
+                                    modifiers,
+                                });
+                                return true;
+                            }
+                            if pressed && event.has_text() {
+                                h.0.on_input(InputAction::Text {
+                                    text: event.text().to_owned(),
+                                });
+                                return true;
+                            }
+                            false
+                        }
+                    })
+                    .pointer_input((fw as u32, fh as u32), {
+                        let h = host.clone();
+                        let vs = view_size.with(Clone::clone);
+                        move |scope| {
+                            let h = h.clone();
+                            let vs = vs.clone();
+                            async move {
+                                scope
+                                    .await_pointer_event_scope(|ev_scope| async move {
+                                        loop {
+                                            let event = ev_scope.await_pointer_event().await;
+                                            let sz = ev_scope.size();
+                                            let (vw, vh) = if sz.width > 1.0 && sz.height > 1.0 {
+                                                vs.set((sz.width, sz.height));
+                                                (sz.width, sz.height)
+                                            } else {
+                                                vs.get()
+                                            };
+                                            let (nx, ny) = map_pointer(
+                                                event.position.x,
+                                                event.position.y,
+                                                vw,
+                                                vh,
+                                                fw,
+                                                fh,
+                                            );
+                                            match event.kind {
+                                                PointerEventKind::Move => {
+                                                    h.0.on_input(InputAction::PointerMoveAbs { x: nx, y: ny });
+                                                }
+                                                PointerEventKind::Down => {
+                                                    h.0.on_input(InputAction::PointerButton {
+                                                        button: MouseButton::Left,
+                                                        pressed: true,
+                                                        x: nx,
+                                                        y: ny,
+                                                    });
+                                                }
+                                                PointerEventKind::Up => {
+                                                    h.0.on_input(InputAction::PointerButton {
+                                                        button: MouseButton::Left,
+                                                        pressed: false,
+                                                        x: nx,
+                                                        y: ny,
+                                                    });
+                                                }
+                                                PointerEventKind::ButtonDown(btn) => {
+                                                    h.0.on_input(InputAction::PointerButton {
+                                                        button: map_mouse_button(btn),
+                                                        pressed: true,
+                                                        x: nx,
+                                                        y: ny,
+                                                    });
+                                                }
+                                                PointerEventKind::ButtonUp(btn) => {
+                                                    h.0.on_input(InputAction::PointerButton {
+                                                        button: map_mouse_button(btn),
+                                                        pressed: false,
+                                                        x: nx,
+                                                        y: ny,
+                                                    });
+                                                }
+                                                PointerEventKind::Scroll => {
+                                                    h.0.on_input(InputAction::Scroll {
+                                                        dx: event.scroll_delta.x,
+                                                        dy: event.scroll_delta.y,
+                                                    });
+                                                }
+                                                _ => {}
+                                            }
                                         }
-                                        PointerEventKind::Down => {
-                                            h.0.on_input(InputAction::PointerButton {
-                                                button: MouseButton::Left,
-                                                pressed: true,
-                                                x: nx,
-                                                y: ny,
-                                            });
-                                        }
-                                        PointerEventKind::Up => {
-                                            h.0.on_input(InputAction::PointerButton {
-                                                button: MouseButton::Left,
-                                                pressed: false,
-                                                x: nx,
-                                                y: ny,
-                                            });
-                                        }
-                                        PointerEventKind::ButtonDown(btn) => {
-                                            h.0.on_input(InputAction::PointerButton {
-                                                button: map_mouse_button(btn),
-                                                pressed: true,
-                                                x: nx,
-                                                y: ny,
-                                            });
-                                        }
-                                        PointerEventKind::ButtonUp(btn) => {
-                                            h.0.on_input(InputAction::PointerButton {
-                                                button: map_mouse_button(btn),
-                                                pressed: false,
-                                                x: nx,
-                                                y: ny,
-                                            });
-                                        }
-                                        PointerEventKind::Scroll => {
-                                            h.0.on_input(InputAction::Scroll {
-                                                dx: event.scroll_delta.x,
-                                                dy: event.scroll_delta.y,
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            })
-                            .await;
-                    }
-                }
-            }),
-        BoxSpec::new().content_alignment(Alignment::TOP_START),
-        move || {
-            let hw_frames = if state.using_hw_video {
-                host.0.video_frames()
-            } else {
-                None
-            };
-            if let Some(frames) = hw_frames {
-                VideoSurfaceLayer(frames);
-            } else if let Some(bmp) = frame.clone() {
-                Image(
-                    BitmapPainter(bmp),
-                    Some("Remote desktop".into()),
-                    Modifier::empty().fill_max_size(),
-                    Alignment::CENTER,
-                    ContentScale::Fit,
-                    1.0,
-                    None,
-                );
-            } else {
-                Box(
-                    Modifier::empty().fill_max_size(),
-                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                    || {
-                        Text(
-                            "Waiting for first frame...",
-                            Modifier::empty(),
-                            text_style(14.0, Color::WHITE, false),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }),
+                BoxSpec::new().content_alignment(Alignment::TOP_START),
+                move || {
+                    let hw_frames = if state.using_hw_video {
+                        host.0.video_frames()
+                    } else {
+                        None
+                    };
+                    if let Some(frames) = hw_frames {
+                        VideoSurfaceLayer(frames);
+                    } else if let Some(bmp) = frame.clone() {
+                        Image(
+                            BitmapPainter(bmp),
+                            Some("Remote desktop".into()),
+                            Modifier::empty().fill_max_size(),
+                            Alignment::CENTER,
+                            ContentScale::Fit,
+                            1.0,
+                            None,
                         );
-                    },
-                );
-            }
+                    } else {
+                        Box(
+                            Modifier::empty().fill_max_size(),
+                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                            || {
+                                Text(
+                                    "Waiting for first frame...",
+                                    Modifier::empty(),
+                                    text_style(14.0, Color::WHITE, false),
+                                );
+                            },
+                        );
+                    }
 
-            // Local instant cursor indicator mapped cleanly inside the fitted remote rect.
-            if let Some((cx_norm, cy_norm, _bmp)) = &cursor {
-                let (vw, vh) = view_size.with(|c| c.get());
-                let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
-                let sx = ox + cx_norm.clamp(0.0, 1.0) * rw;
-                let sy = oy + cy_norm.clamp(0.0, 1.0) * rh;
-                Box(
-                    Modifier::empty()
-                        .offset(sx - 3.0, sy - 3.0)
-                        .size(Size::new(6.0, 6.0))
-                        .background(Color::rgba(1.0, 1.0, 1.0, 0.92))
-                        .rounded_corners(3.0),
-                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                    || {},
-                );
-            }
+                    // Local instant cursor indicator mapped cleanly inside the fitted remote rect.
+                    if let Some((cx_norm, cy_norm, _bmp)) = &cursor {
+                        let (vw, vh) = view_size.with(|c| c.get());
+                        let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
+                        let sx = ox + cx_norm.clamp(0.0, 1.0) * rw;
+                        let sy = oy + cy_norm.clamp(0.0, 1.0) * rh;
+                        Box(
+                            Modifier::empty()
+                                .offset(sx - 3.0, sy - 3.0)
+                                .size(Size::new(6.0, 6.0))
+                                .background(Color::rgba(1.0, 1.0, 1.0, 0.92))
+                                .rounded_corners(3.0),
+                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                            || {},
+                        );
+                    }
+
+                    if !state.pending_approvals.is_empty() {
+                        Box(
+                            Modifier::empty().fill_max_width().padding_symmetric(10.0, top_pad + 56.0),
+                            BoxSpec::new().content_alignment(Alignment::TOP_START),
+                            {
+                                let h = host.clone();
+                                let reqs = state.pending_approvals.clone();
+                                move || {
+                                    Column(
+                                        Modifier::empty().fill_max_width(),
+                                        ColumnSpec::new()
+                                            .vertical_arrangement(LinearArrangement::spaced_by(8.0))
+                                            .horizontal_alignment(HorizontalAlignment::Start),
+                                        {
+                                            let h = h.clone();
+                                            let reqs = reqs.clone();
+                                            move || {
+                                                for req in reqs.iter().cloned() {
+                                                    ApprovalBanner(h.clone(), req);
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    }
 
             // Compact live latency HUD bar
             if show_hud {
@@ -905,6 +1163,8 @@ fn ViewerScreen(
                     },
                 );
             }
+        },
+            );
         },
     );
 }

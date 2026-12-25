@@ -3,7 +3,9 @@
 
 use crate::{open_native_backend, video_enc};
 use crandesk_core::{
-    AdaptiveController, DEFAULT_TILE_SIZE, StreamChoice, TileEncoder, TrustStore, packetize_tiles,
+    AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE, PendingApprovalRecord, StreamChoice,
+    TileEncoder, TrustStore, clear_pending_approval, packetize_tiles, poll_approval_decision,
+    write_pending_approval,
 };
 use crandesk_proto::{
     Identity, MAGIC, MAX_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
@@ -230,34 +232,15 @@ fn serve_session(
     let displays = capturer.displays();
     let active_display = displays.first().cloned().ok_or("no displays available")?;
 
-    let already_trusted = cfg.trust_store.lock().is_trusted(&sess.info.peer_key);
+    let peer_key = sess.info.peer_key;
+    let already_trusted = {
+        let mut ts = cfg.trust_store.lock();
+        ts.reload_if_changed();
+        ts.is_trusted(&peer_key)
+    };
     let host_nonce = cranvr_proto::identity::random_bytes().map_err(|e| e.to_string())?;
-    let commit = secure::approval_commit(&host_nonce, &sess.info.transcript, &sess.info.peer_key);
-
-    if !already_trusted {
-        let code = secure::approval_code(
-            &sess.info.transcript,
-            &sess.info.peer_key,
-            &host_nonce,
-            &client_nonce,
-        );
-        log::info!(
-            "new viewer '{client_name}' from {peer_tcp} pairing code: {}",
-            format_code(code)
-        );
-        if cfg.auto_trust {
-            cfg.trust_store.lock().trust(
-                &sess.info.peer_key,
-                client_name.clone(),
-                Some(peer_tcp.ip().to_string()),
-            );
-        } else {
-            let _ = sess.ctrl_tx.send(&ControlMsg::Rejected {
-                reason: format!("untrusted peer; approve code {}", format_code(code)),
-            });
-            return Err("peer not trusted".into());
-        }
-    }
+    let commit = secure::approval_commit(&host_nonce, &sess.info.transcript, &peer_key);
+    let requires_approval = !already_trusted && !cfg.auto_trust;
 
     sess.ctrl_tx
         .send(&ControlMsg::HostWelcome {
@@ -267,15 +250,100 @@ fn serve_session(
             active_display: active_display.index,
             candidates: local_candidates(cfg.port),
             active_codec: pref_codec,
-            requires_approval: false,
+            requires_approval,
             approval_commit: commit,
         })
         .map_err(|e| format!("send welcome: {e}"))?;
+
+    let mut initial_control_allowed = true;
+    if !already_trusted {
+        let code = secure::approval_code(
+            &sess.info.transcript,
+            &peer_key,
+            &host_nonce,
+            &client_nonce,
+        );
+        log::info!(
+            "new viewer '{client_name}' from {peer_tcp} pairing code: {}",
+            format_code(code)
+        );
+        if cfg.auto_trust {
+            cfg.trust_store.lock().trust_with_control(
+                &peer_key,
+                client_name.clone(),
+                Some(peer_tcp.ip().to_string()),
+                true,
+            );
+        } else {
+            let store_dir = cfg.trust_store.lock().dir().to_path_buf();
+            let req_id = format!("{:x}", now_ns());
+            let created_unix_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let rec = PendingApprovalRecord {
+                id: req_id.clone(),
+                name: client_name.clone(),
+                peer_addr: peer_tcp.ip().to_string(),
+                pubkey_hex: crandesk_proto::identity::to_hex(&peer_key),
+                code,
+                created_unix_s,
+            };
+            let _ = write_pending_approval(&store_dir, &rec);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let decision = loop {
+                if stop.load(Ordering::Acquire) {
+                    break Some(ApprovalDecision::Deny);
+                }
+                if let Some(d) = poll_approval_decision(&store_dir, &req_id) {
+                    break Some(d);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(150));
+            };
+            clear_pending_approval(&store_dir, &req_id);
+            match decision {
+                Some(ApprovalDecision::AllowControl) => {
+                    initial_control_allowed = true;
+                    cfg.trust_store.lock().trust_with_control(
+                        &peer_key,
+                        client_name.clone(),
+                        Some(peer_tcp.ip().to_string()),
+                        true,
+                    );
+                }
+                Some(ApprovalDecision::ViewOnly) => {
+                    initial_control_allowed = false;
+                    cfg.trust_store.lock().trust_with_control(
+                        &peer_key,
+                        client_name.clone(),
+                        Some(peer_tcp.ip().to_string()),
+                        false,
+                    );
+                }
+                Some(ApprovalDecision::Deny) | None => {
+                    let _ = sess.ctrl_tx.send(&ControlMsg::Rejected {
+                        reason: "connection declined by host".into(),
+                    });
+                    return Err("peer not approved".into());
+                }
+            }
+        }
+    } else if !cfg.auto_trust {
+        initial_control_allowed = cfg.trust_store.lock().is_control_allowed(&peer_key);
+    }
+
     sess.ctrl_tx
         .send(&ControlMsg::SessionReady {
-            approval_required: false,
+            approval_required: requires_approval,
         })
         .map_err(|e| format!("send ready: {e}"))?;
+
+    let control_allowed = Arc::new(AtomicBool::new(initial_control_allowed));
+    let last_trust_check = Arc::new(Mutex::new(Instant::now()));
+    let trust_for_input = cfg.trust_store.clone();
+    let auto_trust_flag = cfg.auto_trust;
 
     let session_done = Arc::new(AtomicBool::new(false));
     let force_key = Arc::new(AtomicBool::new(true));
@@ -305,6 +373,9 @@ fn serve_session(
     let force_key_udp = force_key.clone();
     let last_seq_udp = last_input_seq.clone();
     let disp_udp = display_state.clone();
+    let ctrl_allow_udp = control_allowed.clone();
+    let last_check_udp = last_trust_check.clone();
+    let trust_udp = trust_for_input.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
@@ -357,6 +428,22 @@ fn serve_session(
                             }
                             KIND_INPUT => {
                                 *peer_udp_rx.lock() = Some(src);
+                                if !auto_trust_flag
+                                    && last_check_udp.lock().elapsed() >= Duration::from_millis(250)
+                                {
+                                    *last_check_udp.lock() = Instant::now();
+                                    let mut ts = trust_udp.lock();
+                                    ts.reload_if_changed();
+                                    if !ts.is_trusted(&peer_key) {
+                                        done_udp.store(true, Ordering::Release);
+                                        continue;
+                                    }
+                                    ctrl_allow_udp
+                                        .store(ts.is_control_allowed(&peer_key), Ordering::Release);
+                                }
+                                if !ctrl_allow_udp.load(Ordering::Acquire) {
+                                    continue;
+                                }
                                 if let Some((seq, _t_in, action)) = decode_input_datagram(plain) {
                                     last_seq_udp.store(seq, Ordering::Release);
                                     let disp = disp_udp.lock().clone();
@@ -393,11 +480,23 @@ fn serve_session(
     let pref_ctrl = pref_state.clone();
     let key_ctrl = force_key.clone();
     let last_seq_ctrl = last_input_seq.clone();
+    let trust_ctrl = trust_for_input.clone();
+    let ctrl_allow_ctrl = control_allowed.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
             let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut last_poll = Instant::now();
             while !done_ctrl.load(Ordering::Acquire) && !stop_ctrl.load(Ordering::Acquire) {
+                if !auto_trust_flag && last_poll.elapsed() >= Duration::from_millis(250) {
+                    last_poll = Instant::now();
+                    let mut ts = trust_ctrl.lock();
+                    ts.reload_if_changed();
+                    if !ts.is_trusted(&peer_key) {
+                        break;
+                    }
+                    ctrl_allow_ctrl.store(ts.is_control_allowed(&peer_key), Ordering::Release);
+                }
                 match ctrl_rx.recv() {
                     Ok(ControlMsg::Ping { seq, t0_ns }) => {
                         let t1_ns = now_ns();
@@ -420,7 +519,9 @@ fn serve_session(
                         key_ctrl.store(true, Ordering::Release);
                     }
                     Ok(ControlMsg::ReliableInput { seq, .. }) => {
-                        last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
+                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                            last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
+                        }
                     }
                     Ok(ControlMsg::Bye) => break,
                     Ok(_) => {}

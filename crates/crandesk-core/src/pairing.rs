@@ -6,12 +6,40 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn default_true() -> bool {
+    true
+}
+
 /// One trusted peer stored on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub name: String,
     pub pubkey_hex: String,
     pub last_addr: Option<String>,
+    /// Whether this peer may inject mouse/keyboard/scroll input on this PC (one-way control).
+    #[serde(default = "default_true")]
+    pub allow_control: bool,
+}
+
+/// Decision recorded by the user for a first-time incoming connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    AllowControl,
+    ViewOnly,
+    Deny,
+}
+
+/// Pending first-time connection awaiting user approval (cross-process via `<config>/approvals`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalRecord {
+    pub id: String,
+    pub name: String,
+    pub peer_addr: String,
+    pub pubkey_hex: String,
+    pub code: u32,
+    pub created_unix_s: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -61,26 +89,68 @@ pub fn load_or_create_identity(dir: &Path) -> std::io::Result<Identity> {
 /// Trusted peer registry stored alongside `identity.json`.
 #[derive(Clone, Debug, Default)]
 pub struct TrustStore {
+    dir: PathBuf,
     path: PathBuf,
     peers: BTreeMap<String, TrustedPeer>,
+    last_mtime: Option<SystemTime>,
 }
 
 impl TrustStore {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("trusted_peers.json");
+        let last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let peers = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<PeersFile>(&s).ok())
             .map(|f| f.peers)
             .unwrap_or_default();
-        Self { path, peers }
+        Self {
+            dir: dir.to_path_buf(),
+            path,
+            peers,
+            last_mtime,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Reloads `trusted_peers.json` from disk if another process (e.g. GUI app) updated it.
+    pub fn reload_if_changed(&mut self) {
+        let cur = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if cur != self.last_mtime {
+            self.last_mtime = cur;
+            self.peers = fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<PeersFile>(&s).ok())
+                .map(|f| f.peers)
+                .unwrap_or_default();
+        }
     }
 
     pub fn is_trusted(&self, pubkey: &[u8; KEY_LEN]) -> bool {
         self.peers.contains_key(&identity::to_hex(pubkey))
     }
 
+    pub fn is_control_allowed(&self, pubkey: &[u8; KEY_LEN]) -> bool {
+        self.peers
+            .get(&identity::to_hex(pubkey))
+            .is_some_and(|p| p.allow_control)
+    }
+
     pub fn trust(&mut self, pubkey: &[u8; KEY_LEN], name: String, last_addr: Option<String>) {
+        self.trust_with_control(pubkey, name, last_addr, true);
+    }
+
+    pub fn trust_with_control(
+        &mut self,
+        pubkey: &[u8; KEY_LEN],
+        name: String,
+        last_addr: Option<String>,
+        allow_control: bool,
+    ) {
+        self.reload_if_changed();
         let hex = identity::to_hex(pubkey);
         self.peers.insert(
             hex.clone(),
@@ -88,16 +158,36 @@ impl TrustStore {
                 name,
                 pubkey_hex: hex,
                 last_addr,
+                allow_control,
             },
         );
         let _ = self.save();
+    }
+
+    pub fn set_allow_control(&mut self, pubkey_hex: &str, allow: bool) -> bool {
+        self.reload_if_changed();
+        if let Some(p) = self.peers.get_mut(pubkey_hex) {
+            p.allow_control = allow;
+            let _ = self.save();
+            return true;
+        }
+        false
+    }
+
+    pub fn revoke(&mut self, pubkey_hex: &str) -> bool {
+        self.reload_if_changed();
+        if self.peers.remove(pubkey_hex).is_some() {
+            let _ = self.save();
+            return true;
+        }
+        false
     }
 
     pub fn peers(&self) -> impl Iterator<Item = &TrustedPeer> {
         self.peers.values()
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
+    pub fn save(&mut self) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -105,8 +195,92 @@ impl TrustStore {
             peers: self.peers.clone(),
         })
         .map_err(std::io::Error::other)?;
-        write_private_file(&self.path, json.as_bytes())
+        write_private_file(&self.path, json.as_bytes())?;
+        self.last_mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        Ok(())
     }
+}
+
+fn approvals_dir(dir: &Path) -> PathBuf {
+    dir.join("approvals")
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Writes a pending first-time approval request visible to the local CranDesk GUI.
+pub fn write_pending_approval(dir: &Path, rec: &PendingApprovalRecord) -> std::io::Result<()> {
+    let adir = approvals_dir(dir);
+    fs::create_dir_all(&adir)?;
+    let path = adir.join(format!("{}.pending.json", rec.id));
+    let json = serde_json::to_string_pretty(rec).map_err(std::io::Error::other)?;
+    write_private_file(&path, json.as_bytes())
+}
+
+/// Lists fresh (<90s old) pending incoming connections awaiting user decision.
+pub fn read_pending_approvals(dir: &Path) -> Vec<PendingApprovalRecord> {
+    let adir = approvals_dir(dir);
+    let Ok(entries) = fs::read_dir(&adir) else {
+        return Vec::new();
+    };
+    let now = now_unix_s();
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".pending.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<PendingApprovalRecord>(&raw) else {
+            continue;
+        };
+        if now.saturating_sub(rec.created_unix_s) > 90 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let decision_path = adir.join(format!("{}.decision.json", rec.id));
+        if decision_path.exists() {
+            continue;
+        }
+        out.push(rec);
+    }
+    out.sort_by_key(|r| r.created_unix_s);
+    out
+}
+
+/// Records the user's decision for a pending incoming connection.
+pub fn write_approval_decision(
+    dir: &Path,
+    id: &str,
+    decision: ApprovalDecision,
+) -> std::io::Result<()> {
+    let adir = approvals_dir(dir);
+    fs::create_dir_all(&adir)?;
+    let path = adir.join(format!("{id}.decision.json"));
+    let json = serde_json::to_string(&decision).map_err(std::io::Error::other)?;
+    write_private_file(&path, json.as_bytes())
+}
+
+/// Checks whether the user has answered a pending approval request.
+pub fn poll_approval_decision(dir: &Path, id: &str) -> Option<ApprovalDecision> {
+    let path = approvals_dir(dir).join(format!("{id}.decision.json"));
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<ApprovalDecision>(&raw).ok()
+}
+
+/// Removes pending request and decision files once handled or timed out.
+pub fn clear_pending_approval(dir: &Path, id: &str) {
+    let adir = approvals_dir(dir);
+    let _ = fs::remove_file(adir.join(format!("{id}.pending.json")));
+    let _ = fs::remove_file(adir.join(format!("{id}.decision.json")));
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
