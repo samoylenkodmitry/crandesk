@@ -32,6 +32,7 @@ crandesk --bench 192.168.1.5:9970 --seconds 3 --fps 200 --codec tiles
 | Path | Resolution / Mode | FPS | Encode | Decode | RTT | E2E p50 | Notes |
 |---|---|---:|---:|---:|---:|---:|---|
 | Loopback (Mac M5) | 1920×1080 Tiles | 217 | 0.016 ms | 0.009 ms | 0.120 ms | **0.284 ms** | p95 4.69 ms, p99 5.00 ms (582 samples) |
+| Loopback (Mac M5) | 1920×1080 HW HEVC (`cranvr-vt` + `VideoDecoder`) | 94 | 0.629 ms | 0.598 ms | 1.87 ms | **9.34 ms** | 0.57 Mbps (214 samples); best for full-screen motion |
 | Mac M5 → Linux Intel UHD 730 (LAN) | 1920×1080 Tiles | 232 | 0.036 ms | 0.012 ms | 3.65 ms | **1.91 ms** | 3.36 Mbps (408 samples) |
 | Mac M5 → Linux Intel UHD 730 (via Tailscale IP) | 1920×1080 Tiles | — | 0.011 ms | 0.013 ms | 4.43 ms | **2.25 ms** | Auto-upgraded from TS IP to direct LAN |
 | Mac M5 → Linux RTX 2070 (Tailscale direct) | 1920×1080 Tiles | ~177 | 0.020 ms | 0.012 ms | 4.28 ms | **2.17 ms** | 466 samples |
