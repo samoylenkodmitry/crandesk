@@ -1,6 +1,7 @@
 //! CranDesk multiplatform Cranpose app (`desktop`, `android`, `ios`).
 
 pub mod client;
+pub mod ios_clip;
 pub mod sys_info;
 pub mod video_dec;
 
@@ -413,7 +414,22 @@ impl DeskUiHost for AppController {
 
     fn on_paste_clipboard(&self, text: String) {
         if let Some(ref s) = *self.session.lock() {
-            s.send_clipboard_paste(text);
+            if let Some(png) = crate::ios_clip::read_png() {
+                s.send_clipboard_image(png);
+                return;
+            }
+            match crandesk_host::clipboard::read_clipboard() {
+                Some(crandesk_host::clipboard::ClipboardPayload::ImagePng(png)) => {
+                    s.send_clipboard_image(png);
+                }
+                Some(crandesk_host::clipboard::ClipboardPayload::Text(t)) if !t.is_empty() => {
+                    s.send_clipboard_paste(t);
+                }
+                _ if !text.is_empty() => {
+                    s.send_clipboard_paste(text);
+                }
+                _ => {}
+            }
         }
     }
 

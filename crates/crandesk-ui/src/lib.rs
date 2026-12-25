@@ -195,6 +195,9 @@ struct GestureState {
     drag_start: Option<Point>,
     drag_last: Option<Point>,
     middle_panning: bool,
+    /// Mobile tap+tap-hold+move left-button drag lock (text selection / window drag).
+    last_tap_up: Option<(Point, std::time::Instant)>,
+    dragging_left: bool,
 }
 
 fn map_mouse_button(btn: PointerButton) -> MouseButton {
@@ -1066,6 +1069,25 @@ fn ViewerScreen(
                                                         {
                                                             g.drag_start = Some(event.position);
                                                             drag_st.set(Some((vx, vy, vx, vy)));
+                                                        } else if g.touches.len() == 1
+                                                            && cur_tool == ViewerTool::Pointer
+                                                            && let Some((prev_pt, prev_at)) = g.last_tap_up.take()
+                                                            && prev_at.elapsed() <= std::time::Duration::from_millis(400)
+                                                            && {
+                                                                let ddx = event.position.x - prev_pt.x;
+                                                                let ddy = event.position.y - prev_pt.y;
+                                                                ddx * ddx + ddy * ddy <= 28.0 * 28.0
+                                                            }
+                                                        {
+                                                            // Second tap down soon after first tap: hold Left button for drag/text selection (or double-click on lift).
+                                                            g.dragging_left = true;
+                                                            h.0.on_input(InputAction::PointerMoveAbs { x: dx, y: dy });
+                                                            h.0.on_input(InputAction::PointerButton {
+                                                                button: MouseButton::Left,
+                                                                pressed: true,
+                                                                x: dx,
+                                                                y: dy,
+                                                            });
                                                         }
                                                     }
                                                     PointerEventKind::Move => {
@@ -1135,9 +1157,9 @@ fn ViewerScreen(
                                                                 h.0.on_set_region(
                                                                     next.0, next.1, next.2, next.3,
                                                                 );
-                                                            } else if moved {
-                                                                // In Pointer mode, 1-finger drag always drives cursor (even edge-to-edge when zoomed).
-                                                                // Use 2-finger drag or Pan mode to pan.
+                                                            } else if g.dragging_left || moved {
+                                                                // In Pointer mode, tap+tap-hold+move drags with Left held down;
+                                                                // 1-finger drag drives cursor edge-to-edge; 2-finger drag or Pan mode pans.
                                                                 h.0.on_input(InputAction::PointerMoveAbs {
                                                                     x: dx,
                                                                     y: dy,
@@ -1154,7 +1176,16 @@ fn ViewerScreen(
                                                         if event.kind == PointerEventKind::Up
                                                             && g.touches.is_empty()
                                                         {
-                                                            if cur_tool == ViewerTool::ZoomArea {
+                                                            if g.dragging_left {
+                                                                g.dragging_left = false;
+                                                                g.last_tap_up = None;
+                                                                h.0.on_input(InputAction::PointerButton {
+                                                                    button: MouseButton::Left,
+                                                                    pressed: false,
+                                                                    x: dx,
+                                                                    y: dy,
+                                                                });
+                                                            } else if cur_tool == ViewerTool::ZoomArea {
                                                                 if let Some(start) = g.drag_start.take() {
                                                                     let (sx, sy) = map_pointer(
                                                                         start.x, start.y, vw, vh, fw, fh,
@@ -1188,8 +1219,10 @@ fn ViewerScreen(
                                                                 let button = if held
                                                                     >= std::time::Duration::from_millis(450)
                                                                 {
+                                                                    g.last_tap_up = None;
                                                                     MouseButton::Right
                                                                 } else {
+                                                                    g.last_tap_up = Some((event.position, std::time::Instant::now()));
                                                                     MouseButton::Left
                                                                 };
                                                                 h.0.on_input(InputAction::PointerButton {
@@ -1205,6 +1238,17 @@ fn ViewerScreen(
                                                                     y: dy,
                                                                 });
                                                             }
+                                                        } else if event.kind == PointerEventKind::Cancel
+                                                            && g.dragging_left
+                                                        {
+                                                            g.dragging_left = false;
+                                                            g.last_tap_up = None;
+                                                            h.0.on_input(InputAction::PointerButton {
+                                                                button: MouseButton::Left,
+                                                                pressed: false,
+                                                                x: dx,
+                                                                y: dy,
+                                                            });
                                                         }
                                                     }
                                                     _ => {}
@@ -1318,6 +1362,7 @@ fn ViewerScreen(
                                                     }
                                                 }
                                                 PointerEventKind::ButtonDown(btn) => {
+                                                    let _ = vf_ptr.request_focus();
                                                     if btn == PointerButton::Middle
                                                         && (reg.2 < 0.99 || reg.3 < 0.99)
                                                     {
@@ -1592,11 +1637,10 @@ fn ViewerScreen(
                                                             .clickable({
                                                                 let hp = h.clone();
                                                                 move |_pt| {
-                                                                    if let Some(txt) = ClipboardManager::default().text()
-                                                                        && !txt.is_empty()
-                                                                    {
-                                                                        hp.0.on_paste_clipboard(txt);
-                                                                    }
+                                                                    let txt = ClipboardManager::default()
+                                                                        .text()
+                                                                        .unwrap_or_default();
+                                                                    hp.0.on_paste_clipboard(txt);
                                                                 }
                                                             }),
                                                         BoxSpec::new().content_alignment(Alignment::CENTER),

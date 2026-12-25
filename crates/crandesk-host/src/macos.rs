@@ -24,6 +24,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
 
@@ -81,6 +84,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, chars: *const u16);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CFRelease(cf: *const c_void);
 }
@@ -472,11 +476,17 @@ impl ScreenCapturer for MacCapturer {
 
 pub struct MacInput {
     pressed_mask: u8,
+    click_state: i64,
+    last_click: Option<(MouseButton, CGPoint, Instant)>,
 }
 
 impl MacInput {
     pub fn new() -> Self {
-        Self { pressed_mask: 0 }
+        Self {
+            pressed_mask: 0,
+            click_state: 1,
+            last_click: None,
+        }
     }
 
     fn move_event_kind(&self) -> (u32, u32) {
@@ -489,6 +499,24 @@ impl MacInput {
         } else {
             (5, 0) // kCGEventMouseMoved
         }
+    }
+
+    fn next_click_state(&mut self, button: MouseButton, pt: CGPoint) -> i64 {
+        let now = Instant::now();
+        let next = match self.last_click {
+            Some((prev_btn, prev_pt, prev_at))
+                if prev_btn == button
+                    && now.duration_since(prev_at) <= Duration::from_millis(450)
+                    && (pt.x - prev_pt.x).abs() <= 6.0
+                    && (pt.y - prev_pt.y).abs() <= 6.0 =>
+            {
+                (self.click_state + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.click_state = next;
+        self.last_click = Some((button, pt, now));
+        next
     }
 }
 
@@ -513,6 +541,18 @@ impl InputInjector for MacInput {
                     let (kind, btn) = self.move_event_kind();
                     let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, to_pt(*x, *y), btn);
                     if !ev.is_null() {
+                        if self.pressed_mask != 0 {
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                                btn as i64,
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_MOUSE_EVENT_CLICK_STATE,
+                                self.click_state.max(1),
+                            );
+                        }
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }
@@ -526,6 +566,18 @@ impl InputInjector for MacInput {
                     };
                     let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, pt, btn);
                     if !ev.is_null() {
+                        if self.pressed_mask != 0 {
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                                btn as i64,
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_MOUSE_EVENT_CLICK_STATE,
+                                self.click_state.max(1),
+                            );
+                        }
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }
@@ -536,6 +588,7 @@ impl InputInjector for MacInput {
                     x,
                     y,
                 } => {
+                    let pt = to_pt(*x, *y);
                     let bit = match button {
                         MouseButton::Left => 1u8,
                         MouseButton::Right => 2u8,
@@ -546,6 +599,11 @@ impl InputInjector for MacInput {
                     } else {
                         self.pressed_mask &= !bit;
                     }
+                    let click_state = if *pressed {
+                        self.next_click_state(*button, pt)
+                    } else {
+                        self.click_state.max(1)
+                    };
                     let (kind, btn) = match (button, pressed) {
                         (MouseButton::Left, true) => (1, 0),
                         (MouseButton::Left, false) => (2, 0),
@@ -553,11 +611,15 @@ impl InputInjector for MacInput {
                         (MouseButton::Right, false) => (4, 1),
                         (MouseButton::Middle, true) => (25, 2),
                         (MouseButton::Middle, false) => (26, 2),
-                        (_, true) => (25, 2),
-                        (_, false) => (26, 2),
+                        (MouseButton::Back, true) => (25, 3),
+                        (MouseButton::Back, false) => (26, 3),
+                        (MouseButton::Forward, true) => (25, 4),
+                        (MouseButton::Forward, false) => (26, 4),
                     };
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, to_pt(*x, *y), btn);
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, pt, btn);
                     if !ev.is_null() {
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }

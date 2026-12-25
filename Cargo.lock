@@ -895,6 +895,7 @@ dependencies = [
  "env_logger",
  "libc",
  "log",
+ "objc2 0.6.5",
  "parking_lot",
  "serde_json",
 ]

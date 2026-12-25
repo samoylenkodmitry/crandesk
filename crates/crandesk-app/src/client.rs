@@ -617,6 +617,16 @@ impl ViewerSession {
                             sh.incoming_clipboard = Some(text);
                             sh.status_line = format!("Copied {len} chars from host clipboard.");
                         }
+                        Ok(ControlMsg::ClipboardImage { png, .. }) => {
+                            let kb = png.len().div_ceil(1024);
+                            if cfg!(target_os = "ios") {
+                                crate::ios_clip::write_png(&png);
+                            } else {
+                                crandesk_host::clipboard::write_clipboard_png(&png);
+                            }
+                            shared_ctrl.lock().status_line =
+                                format!("Copied {kb} KB image from host clipboard.");
+                        }
                         Ok(ControlMsg::Bye) => break,
                         Ok(_) => {}
                         Err(crandesk_proto::session::SessionError::Proto(
@@ -705,6 +715,14 @@ impl ViewerSession {
             .ctrl_tx
             .lock()
             .send(&ControlMsg::Clipboard { seq, text });
+    }
+
+    pub fn send_clipboard_image(&self, png: Vec<u8>) {
+        let seq = now_ns();
+        let _ = self
+            .ctrl_tx
+            .lock()
+            .send(&ControlMsg::ClipboardImage { seq, png });
     }
 
     pub fn set_region(&self, x: f32, y: f32, w: f32, h: f32) {

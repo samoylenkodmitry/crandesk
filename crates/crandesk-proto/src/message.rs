@@ -332,8 +332,10 @@ pub enum ControlMsg {
     /// Client selects a normalized region-of-interest `[0.0, 1.0]` in display space.
     /// The host crops capture and encoding to this rectangle so only visible pixels traverse the wire.
     SetRegion { x: f32, y: f32, w: f32, h: f32 },
-    /// Client asks the host to send its current OS clipboard text via `ControlMsg::Clipboard`.
+    /// Client asks the host to send its current OS clipboard (image PNG or text).
     RequestClipboard,
+    /// PNG-encoded image clipboard synchronization.
+    ClipboardImage { seq: u64, png: Vec<u8> },
 }
 
 /// Clamps a normalized region-of-interest rectangle `(x, y, w, h)` to valid bounds.

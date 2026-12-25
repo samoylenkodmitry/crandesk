@@ -1,5 +1,6 @@
 //! Platform host backends and low-latency streaming server for CranDesk.
 
+pub mod clipboard;
 pub mod server;
 pub mod synthetic;
 pub mod video_enc;

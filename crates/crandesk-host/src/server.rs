@@ -555,17 +555,33 @@ fn serve_session(
                         key_ctrl.store(true, Ordering::Release);
                     }
                     Ok(ControlMsg::RequestClipboard) => {
-                        if let Some(text) = read_host_clipboard() {
-                            let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
-                                seq: now_ns(),
-                                text,
-                            });
+                        match crate::clipboard::read_clipboard() {
+                            Some(crate::clipboard::ClipboardPayload::ImagePng(png)) => {
+                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::ClipboardImage {
+                                    seq: now_ns(),
+                                    png,
+                                });
+                            }
+                            Some(crate::clipboard::ClipboardPayload::Text(text)) => {
+                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
+                                    seq: now_ns(),
+                                    text,
+                                });
+                            }
+                            None => {}
                         }
                     }
                     Ok(ControlMsg::Clipboard { text, .. }) => {
                         if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            write_host_clipboard(&text);
+                            crate::clipboard::write_clipboard_text(&text);
                             thread::sleep(Duration::from_millis(25));
+                            paste_ctrl.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(ControlMsg::ClipboardImage { png, .. }) => {
+                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                            crate::clipboard::write_clipboard_png(&png);
+                            thread::sleep(Duration::from_millis(35));
                             paste_ctrl.store(true, Ordering::Release);
                         }
                     }
@@ -782,59 +798,4 @@ fn serve_session(
     let _ = udp_thread.join();
     let _ = ctrl_thread.join();
     Ok(())
-}
-
-fn read_host_clipboard() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("pbpaste").output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        for (cmd, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-o", "-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--output"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(cmd).args(args).output()
-                && out.status.success()
-            {
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        None
-    }
-}
-
-fn write_host_clipboard(text: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(target_os = "linux")]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-i", "-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let candidates: &[(&str, &[&str])] = &[];
-
-    for (cmd, args) in candidates {
-        if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().is_ok_and(|s| s.success()) {
-                return;
-            }
-        }
-    }
 }
