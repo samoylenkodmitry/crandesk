@@ -8,9 +8,9 @@ use cranpose::text::{FontWeight, TextUnit};
 use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
     Alignment, BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale,
-    HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent, KeyEventType, LinearArrangement,
-    Modifier, PointerButton, PointerEventKind, PointerId, PointerSource, RowSpec, Size,
-    TextFieldState, VerticalAlignment,
+    FocusRequester, HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent, KeyEventType,
+    LinearArrangement, Modifier, PointerButton, PointerEventKind, PointerId, PointerSource,
+    RowSpec, Size, TextFieldState, VerticalAlignment, clipboard_session::ClipboardManager,
 };
 use crandesk_core::LatencySnapshot;
 use crandesk_proto::message::{CodecMode, InputAction, Key as DeskKey, MouseButton, PathKind, mods};
@@ -84,6 +84,11 @@ pub trait DeskUiHost {
     fn on_set_codec(&self, codec: CodecMode);
     fn on_request_keyframe(&self);
     fn on_set_region(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    fn on_take_clipboard(&self) {}
+    fn on_paste_clipboard(&self, _text: String) {}
+    fn take_received_clipboard(&self) -> Option<String> {
+        None
+    }
     fn on_input(&self, action: InputAction);
     fn on_approve_peer(&self, _id: String, _allow_control: bool) {}
     fn on_deny_peer(&self, _id: String) {}
@@ -127,7 +132,22 @@ fn fit_rect(vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
 
 fn map_pointer(px: f32, py: f32, vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32) {
     let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
-    (((px - ox) / rw).clamp(0.0, 1.0), ((py - oy) / rh).clamp(0.0, 1.0))
+    // Tiny 4 dp edge snap so mice and mobile fingers hit exact edges (0.0 / 1.0) effortlessly.
+    let nx = if px - ox <= 4.0 {
+        0.0
+    } else if ox + rw - px <= 4.0 {
+        1.0
+    } else {
+        ((px - ox) / rw).clamp(0.0, 1.0)
+    };
+    let ny = if py - oy <= 4.0 {
+        0.0
+    } else if oy + rh - py <= 4.0 {
+        1.0
+    } else {
+        ((py - oy) / rh).clamp(0.0, 1.0)
+    };
+    (nx, ny)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +328,9 @@ pub fn CranDeskApp(host: DeskHostHandle) {
         }
     });
     let _ = tick.get();
+    if let Some(clip) = host.0.take_received_clipboard() {
+        ClipboardManager::default().set_text(&clip);
+    }
 
     let manual_addr = remember(|| TextFieldState::new("")).with(Clone::clone);
     let bg = Color::rgba(0.055, 0.065, 0.085, 1.0);
@@ -851,6 +874,69 @@ fn ViewerScreen(
     let tool = rememberMutableStateOf(|| ViewerTool::Pointer);
     let drag_rect = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
     let gestures = remember(|| std::rc::Rc::new(std::cell::RefCell::new(GestureState::default())));
+    let kbd_open = rememberMutableStateOf(|| false);
+    let kbd_state = remember(|| TextFieldState::new("\u{200B}")).with(Clone::clone);
+    let viewer_focus = remember(FocusRequester::new).with(Clone::clone);
+    let kbd_focus = remember(FocusRequester::new).with(Clone::clone);
+    let kbd_is_open = kbd_open.get();
+
+    // Forward typed text or Backspace from the mobile software keyboard bridge field.
+    if kbd_is_open {
+        let cur_text = kbd_state.text();
+        if cur_text != "\u{200B}" {
+            if cur_text.is_empty() {
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Backspace,
+                    pressed: true,
+                    modifiers: 0,
+                });
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Backspace,
+                    pressed: false,
+                    modifiers: 0,
+                });
+            } else {
+                let cleaned = cur_text.replace('\u{200B}', "");
+                for ch in cleaned.split_inclusive('\n') {
+                    if let Some(prefix) = ch.strip_suffix('\n') {
+                        if !prefix.is_empty() {
+                            host.0.on_input(InputAction::Text {
+                                text: prefix.to_owned(),
+                            });
+                        }
+                        host.0.on_input(InputAction::Key {
+                            key: DeskKey::Enter,
+                            pressed: true,
+                            modifiers: 0,
+                        });
+                        host.0.on_input(InputAction::Key {
+                            key: DeskKey::Enter,
+                            pressed: false,
+                            modifiers: 0,
+                        });
+                    } else if !ch.is_empty() {
+                        host.0.on_input(InputAction::Text {
+                            text: ch.to_owned(),
+                        });
+                    }
+                }
+            }
+            kbd_state.set_text("\u{200B}");
+        }
+    }
+
+    // Keep hardware keyboard focus on the viewer canvas (or shift focus to soft-keyboard field when opened).
+    let vf_eff = viewer_focus.clone();
+    let kf_eff = kbd_focus.clone();
+    LaunchedEffect(kbd_is_open, move |_| async move {
+        delay(Duration::from_millis(30)).await;
+        if kbd_is_open {
+            let _ = kf_eff.request_focus();
+        } else {
+            let _ = vf_eff.request_focus();
+        }
+    });
+
     let active_tool = tool.get();
     let zoom_factor = 1.0 / initial_reg.2.max(initial_reg.3).max(0.10);
     let show_hud = hud_visible.get();
@@ -873,9 +959,16 @@ fn ViewerScreen(
             let tool = tool.clone();
             let drag_rect = drag_rect.clone();
             let gestures = gestures.clone();
+            let kbd_open = kbd_open.clone();
+            let kbd_state = kbd_state.clone();
+            let kbd_focus = kbd_focus.clone();
+            let viewer_focus = viewer_focus.clone();
+            let vf_ptr = viewer_focus.clone();
             Box(
                 Modifier::empty()
                     .fill_max_size()
+                    .focus_requester(&viewer_focus)
+                    .focusable()
                     .on_preview_key_event({
                         let h = host.clone();
                         move |event| {
@@ -904,6 +997,7 @@ fn ViewerScreen(
                         let tool_st = tool.clone();
                         let drag_st = drag_rect.clone();
                         let gs = gestures.with(Clone::clone);
+                        let vf_ptr = vf_ptr.clone();
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -911,6 +1005,7 @@ fn ViewerScreen(
                             let tool_st = tool_st.clone();
                             let drag_st = drag_st.clone();
                             let gs = gs.clone();
+                            let vf_ptr = vf_ptr.clone();
                             async move {
                                 scope
                                     .await_pointer_event_scope(|ev_scope| async move {
@@ -1041,23 +1136,12 @@ fn ViewerScreen(
                                                                     next.0, next.1, next.2, next.3,
                                                                 );
                                                             } else if moved {
-                                                                // Single-finger drag in Pointer mode moves/drags remotely when unzoomed, or pans when zoomed.
-                                                                if reg.2 < 0.99 || reg.3 < 0.99 {
-                                                                    let dvx = (event.position.x - prev_pos.x)
-                                                                        / rw_px.max(1.0);
-                                                                    let dvy = (event.position.y - prev_pos.y)
-                                                                        / rh_px.max(1.0);
-                                                                    let next = pan_region(reg, dvx, dvy);
-                                                                    rc.set(next);
-                                                                    h.0.on_set_region(
-                                                                        next.0, next.1, next.2, next.3,
-                                                                    );
-                                                                } else {
-                                                                    h.0.on_input(InputAction::PointerMoveAbs {
-                                                                        x: dx,
-                                                                        y: dy,
-                                                                    });
-                                                                }
+                                                                // In Pointer mode, 1-finger drag always drives cursor (even edge-to-edge when zoomed).
+                                                                // Use 2-finger drag or Pan mode to pan.
+                                                                h.0.on_input(InputAction::PointerMoveAbs {
+                                                                    x: dx,
+                                                                    y: dy,
+                                                                });
                                                             }
                                                         }
                                                     }
@@ -1178,6 +1262,7 @@ fn ViewerScreen(
                                                     }
                                                 }
                                                 PointerEventKind::Down => {
+                                                    let _ = vf_ptr.request_focus();
                                                     let mut g = gs.borrow_mut();
                                                     if cur_tool == ViewerTool::ZoomArea {
                                                         g.drag_start = Some(event.position);
@@ -1397,6 +1482,10 @@ fn ViewerScreen(
                         let rc_outer = region_cell.with(Clone::clone);
                         let tool_outer = tool.clone();
                         let cur_outer = cursor.clone();
+                        let kbd_outer = kbd_open.clone();
+                        let kbd_st_outer = kbd_state.clone();
+                        let kf_outer = kbd_focus.clone();
+                        let vf_outer = viewer_focus.clone();
                         move || {
                             Column(
                                 Modifier::empty()
@@ -1413,6 +1502,10 @@ fn ViewerScreen(
                                     let rc_mid = rc_outer.clone();
                                     let tool_mid = tool_outer.clone();
                                     let cur_mid = cur_outer.clone();
+                                    let kbd_mid = kbd_outer.clone();
+                                    let kbd_st_mid = kbd_st_outer.clone();
+                                    let kf_mid = kf_outer.clone();
+                                    let vf_mid = vf_outer.clone();
                                     move || {
                                         Row(
                                             Modifier::empty(),
@@ -1453,7 +1546,64 @@ fn ViewerScreen(
                                                 let rc_hud = rc_mid.clone();
                                                 let tool_hud = tool_mid.clone();
                                                 let cur_cur = cur_mid.clone();
+                                                let kbd_hud = kbd_mid.clone();
                                                 move || {
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(if kbd_is_open {
+                                                                accent
+                                                            } else {
+                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
+                                                            })
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let kb = kbd_hud.clone();
+                                                                move |_pt| kb.set(!kbd_is_open)
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        move || {
+                                                            Text(
+                                                                "Kbd",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, kbd_is_open),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let ht = h.clone();
+                                                                move |_pt| ht.0.on_take_clipboard()
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text("Take", Modifier::empty(), text_style(10.0, Color::WHITE, false));
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hp = h.clone();
+                                                                move |_pt| {
+                                                                    if let Some(txt) = ClipboardManager::default().text()
+                                                                        && !txt.is_empty()
+                                                                    {
+                                                                        hp.0.on_paste_clipboard(txt);
+                                                                    }
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text("Paste", Modifier::empty(), text_style(10.0, Color::WHITE, false));
+                                                        },
+                                                    );
                                                     // Zoom & gesture controls (true host-side ROI crop + mobile helpers)
                                                     Box(
                                                         Modifier::empty()
@@ -1609,6 +1759,18 @@ fn ViewerScreen(
                                                             Text("R-Clk", Modifier::empty(), text_style(10.0, Color::WHITE, false));
                                                         },
                                                     );
+                                                }
+                                            },
+                                        );
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::new()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            {
+                                                let h = h.clone();
+                                                let hv = hv.clone();
+                                                move || {
                                                     for mode in [
                                                         CodecMode::Auto,
                                                         CodecMode::Tiles,
@@ -1694,6 +1856,81 @@ fn ViewerScreen(
                                                 }
                                             },
                                         );
+                                        if kbd_is_open {
+                                            Row(
+                                                Modifier::empty(),
+                                                RowSpec::new()
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(5.0))
+                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                {
+                                                    let h = h.clone();
+                                                    let kb_st = kbd_st_mid.clone();
+                                                    let kf = kf_mid.clone();
+                                                    let kb_open = kbd_mid.clone();
+                                                    let vf = vf_mid.clone();
+                                                    move || {
+                                                        BasicTextField(
+                                                            kb_st.clone(),
+                                                            Modifier::empty()
+                                                                .focus_requester(&kf)
+                                                                .size(Size::new(110.0, 24.0))
+                                                                .background(Color::rgba(0.10, 0.12, 0.16, 0.95))
+                                                                .rounded_corners(4.0)
+                                                                .padding_symmetric(6.0, 3.0),
+                                                            text_style(11.0, Color::WHITE, false),
+                                                        );
+                                                        for (lbl, key, m) in [
+                                                            ("Esc", DeskKey::Escape, 0u8),
+                                                            ("Tab", DeskKey::Tab, 0u8),
+                                                            ("Ret", DeskKey::Enter, 0u8),
+                                                            ("Bksp", DeskKey::Backspace, 0u8),
+                                                            ("^C", DeskKey::Char(b'c'), mods::CTRL),
+                                                            ("CmdV", DeskKey::Char(b'v'), mods::META),
+                                                        ] {
+                                                            let hk = h.clone();
+                                                            Box(
+                                                                Modifier::empty()
+                                                                    .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                                    .rounded_corners(4.0)
+                                                                    .padding_symmetric(6.0, 3.0)
+                                                                    .clickable(move |_pt| {
+                                                                        hk.0.on_input(InputAction::Key {
+                                                                            key,
+                                                                            pressed: true,
+                                                                            modifiers: m,
+                                                                        });
+                                                                        hk.0.on_input(InputAction::Key {
+                                                                            key,
+                                                                            pressed: false,
+                                                                            modifiers: m,
+                                                                        });
+                                                                    }),
+                                                                BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                                move || {
+                                                                    Text(lbl, Modifier::empty(), text_style(10.0, Color::WHITE, false));
+                                                                },
+                                                            );
+                                                        }
+                                                        let ko = kb_open.clone();
+                                                        let vf2 = vf.clone();
+                                                        Box(
+                                                            Modifier::empty()
+                                                                .background(accent)
+                                                                .rounded_corners(4.0)
+                                                                .padding_symmetric(7.0, 3.0)
+                                                                .clickable(move |_pt| {
+                                                                    ko.set(false);
+                                                                    let _ = vf2.request_focus();
+                                                                }),
+                                                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                            || {
+                                                                Text("Done", Modifier::empty(), text_style(10.0, Color::WHITE, true));
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
                                     }
                                 },
                             );

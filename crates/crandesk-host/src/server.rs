@@ -360,6 +360,7 @@ fn serve_session(
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
     let region_state = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
+    let pending_paste = Arc::new(AtomicBool::new(false));
 
     let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
     let udp_tx = Arc::new(sess.udp_tx);
@@ -377,6 +378,7 @@ fn serve_session(
     let ctrl_allow_udp = control_allowed.clone();
     let last_check_udp = last_trust_check.clone();
     let trust_udp = trust_for_input.clone();
+    let paste_udp = pending_paste.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
@@ -385,6 +387,32 @@ fn serve_session(
             let mut buf = [0u8; 2048];
             let mut pbuf = PacketBuf::new();
             while !done_udp.load(Ordering::Acquire) && !stop_udp.load(Ordering::Acquire) {
+                if paste_udp.swap(false, Ordering::AcqRel)
+                    && ctrl_allow_udp.load(Ordering::Acquire)
+                {
+                    let disp = disp_udp.lock().clone();
+                    let mod_flag = if cfg!(target_os = "macos") {
+                        crandesk_proto::message::mods::META
+                    } else {
+                        crandesk_proto::message::mods::CTRL
+                    };
+                    injector.inject(
+                        &crandesk_proto::message::InputAction::Key {
+                            key: crandesk_proto::message::Key::Char(b'v'),
+                            pressed: true,
+                            modifiers: mod_flag,
+                        },
+                        &disp,
+                    );
+                    injector.inject(
+                        &crandesk_proto::message::InputAction::Key {
+                            key: crandesk_proto::message::Key::Char(b'v'),
+                            pressed: false,
+                            modifiers: mod_flag,
+                        },
+                        &disp,
+                    );
+                }
                 match udp_rx_sock.recv_from(&mut buf) {
                     Ok((n, src)) => {
                         if reply_if_discovery(
@@ -484,6 +512,7 @@ fn serve_session(
     let trust_ctrl = trust_for_input.clone();
     let ctrl_allow_ctrl = control_allowed.clone();
     let region_ctrl = region_state.clone();
+    let paste_ctrl = pending_paste.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
@@ -524,6 +553,21 @@ fn serve_session(
                         *region_ctrl.lock() =
                             Some(crandesk_proto::message::sanitize_region(x, y, w, h));
                         key_ctrl.store(true, Ordering::Release);
+                    }
+                    Ok(ControlMsg::RequestClipboard) => {
+                        if let Some(text) = read_host_clipboard() {
+                            let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
+                                seq: now_ns(),
+                                text,
+                            });
+                        }
+                    }
+                    Ok(ControlMsg::Clipboard { text, .. }) => {
+                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                            write_host_clipboard(&text);
+                            thread::sleep(Duration::from_millis(25));
+                            paste_ctrl.store(true, Ordering::Release);
+                        }
                     }
                     Ok(ControlMsg::ReliableInput { seq, .. }) => {
                         if ctrl_allow_ctrl.load(Ordering::Acquire) {
@@ -738,4 +782,59 @@ fn serve_session(
     let _ = udp_thread.join();
     let _ = ctrl_thread.join();
     Ok(())
+}
+
+fn read_host_clipboard() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (cmd, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(cmd).args(args).output()
+                && out.status.success()
+            {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn write_host_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "linux")]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-i", "-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates: &[(&str, &[&str])] = &[];
+
+    for (cmd, args) in candidates {
+        if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return;
+            }
+        }
+    }
 }

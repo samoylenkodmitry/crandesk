@@ -55,6 +55,7 @@ pub struct ViewerShared {
     pub cursor_norm: (f32, f32),
     pub cursor_visible: bool,
     pub has_video_frame: bool,
+    pub incoming_clipboard: Option<String>,
     pub video_frames: Option<cranpose_services::DecodedFrames>,
 }
 
@@ -76,6 +77,7 @@ impl Default for ViewerShared {
             cursor_norm: (0.5, 0.5),
             cursor_visible: false,
             has_video_frame: false,
+            incoming_clipboard: None,
             video_frames: None,
         }
     }
@@ -609,6 +611,12 @@ impl ViewerSession {
                                 shared_ctrl.lock().frame_size = (first.width, first.height);
                             }
                         }
+                        Ok(ControlMsg::Clipboard { text, .. }) => {
+                            let len = text.chars().count();
+                            let mut sh = shared_ctrl.lock();
+                            sh.incoming_clipboard = Some(text);
+                            sh.status_line = format!("Copied {len} chars from host clipboard.");
+                        }
                         Ok(ControlMsg::Bye) => break,
                         Ok(_) => {}
                         Err(crandesk_proto::session::SessionError::Proto(
@@ -685,6 +693,18 @@ impl ViewerSession {
 
     pub fn request_keyframe(&self) {
         let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestKeyFrame);
+    }
+
+    pub fn request_clipboard(&self) {
+        let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestClipboard);
+    }
+
+    pub fn send_clipboard_paste(&self, text: String) {
+        let seq = now_ns();
+        let _ = self
+            .ctrl_tx
+            .lock()
+            .send(&ControlMsg::Clipboard { seq, text });
     }
 
     pub fn set_region(&self, x: f32, y: f32, w: f32, h: f32) {

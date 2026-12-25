@@ -405,6 +405,22 @@ impl DeskUiHost for AppController {
         }
     }
 
+    fn on_take_clipboard(&self) {
+        if let Some(ref s) = *self.session.lock() {
+            s.request_clipboard();
+        }
+    }
+
+    fn on_paste_clipboard(&self, text: String) {
+        if let Some(ref s) = *self.session.lock() {
+            s.send_clipboard_paste(text);
+        }
+    }
+
+    fn take_received_clipboard(&self) -> Option<String> {
+        self.shared.lock().incoming_clipboard.take()
+    }
+
     fn on_input(&self, action: InputAction) {
         if let Some(ref s) = *self.session.lock() {
             s.send_input(action);

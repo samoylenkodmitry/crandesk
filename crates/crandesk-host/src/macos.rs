@@ -501,8 +501,8 @@ impl Default for MacInput {
 impl InputInjector for MacInput {
     fn inject(&mut self, action: &InputAction, _display: &DisplayInfo) {
         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-        let w = bounds.size.x.max(1.0);
-        let h = bounds.size.y.max(1.0);
+        let w = (bounds.size.x - 1.0).max(0.0);
+        let h = (bounds.size.y - 1.0).max(0.0);
         let to_pt = |nx: f32, ny: f32| CGPoint {
             x: bounds.origin.x + nx.clamp(0.0, 1.0) as f64 * w,
             y: bounds.origin.y + ny.clamp(0.0, 1.0) as f64 * h,
