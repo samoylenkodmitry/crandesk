@@ -584,7 +584,7 @@ mod linux_ffmpeg {
                     "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
                     "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "h264", "pipe:1",
                 ]);
             }
             ("nvenc", WireVideoCodec::Hevc) => {
@@ -592,7 +592,7 @@ mod linux_ffmpeg {
                     "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
                     "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "hevc", "pipe:1",
                 ]);
             }
             ("vaapi_lp", WireVideoCodec::H264) => {
@@ -601,7 +601,7 @@ mod linux_ffmpeg {
                     "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
                     "-c:v", "h264_vaapi", "-low_power", "1", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "h264", "pipe:1",
                 ]);
             }
             ("vaapi_lp", WireVideoCodec::Hevc) => {
@@ -610,7 +610,7 @@ mod linux_ffmpeg {
                     "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
                     "-c:v", "hevc_vaapi", "-low_power", "1", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "hevc", "pipe:1",
                 ]);
             }
             ("vaapi", WireVideoCodec::H264) => {
@@ -619,7 +619,7 @@ mod linux_ffmpeg {
                     "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
                     "-c:v", "h264_vaapi", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "h264", "pipe:1",
                 ]);
             }
             ("vaapi", WireVideoCodec::Hevc) => {
@@ -628,7 +628,7 @@ mod linux_ffmpeg {
                     "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
                     "-c:v", "hevc_vaapi", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
-                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
+                    "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "hevc", "pipe:1",
                 ]);
             }
             _ => return Err("unsupported backend".into()),
@@ -732,24 +732,41 @@ mod linux_ffmpeg {
             }
             self.write_frame(frame)?;
 
-            // FFmpeg's rawvideo + VA-API filtergraph holds 1 frame on cold start before emitting
-            // the first IDR; prime it with a duplicate frame on frame 0 so static desktops deliver
-            // the initial IDR immediately instead of stalling until desktop motion occurs.
-            let first_chunk = match self.rx.recv_timeout(Duration::from_millis(35)) {
+            // First frame after spawn pays VA-API pipeline init (~80-180 ms) before emitting
+            // the full IDR; steady-state frames finish in 3-20 ms.
+            let first_wait = if self.frames_sent == 0 {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_millis(45)
+            };
+            let first_chunk = match self.rx.recv_timeout(first_wait) {
                 Ok(chunk) => Some(chunk),
                 Err(_) if self.frames_sent == 0 => {
+                    // Fallback prime in case a driver's filtergraph buffers 1 frame on cold start.
                     self.write_frame(frame)?;
-                    self.rx.recv_timeout(Duration::from_millis(80)).ok()
+                    self.rx.recv_timeout(Duration::from_millis(200)).ok()
                 }
                 Err(_) => None,
             };
             let Some(chunk) = first_chunk else {
                 return Ok(None);
             };
+            let mut last_len = chunk.len();
             self.pending.extend_from_slice(&chunk);
+            // With `-fflags +flush_packets`, FFmpeg flushes each packet in contiguous 32 KiB
+            // writes (or a single short write for small P-frames). Keep draining while full
+            // pipe chunks arrive so large desktop IDRs are never split mid-NALU.
             loop {
-                match self.rx.recv_timeout(Duration::from_micros(1200)) {
-                    Ok(more) => self.pending.extend_from_slice(&more),
+                let gap = if last_len >= 16 * 1024 || self.frames_sent == 0 {
+                    Duration::from_millis(12)
+                } else {
+                    Duration::from_micros(1500)
+                };
+                match self.rx.recv_timeout(gap) {
+                    Ok(more) => {
+                        last_len = more.len();
+                        self.pending.extend_from_slice(&more);
+                    }
                     Err(_) => break,
                 }
             }
