@@ -11,7 +11,9 @@ use crandesk_core::{TrustStore, default_config_dir, load_or_create_identity};
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
-    discovery::{discover_lan, probe_direct},
+    discovery::{discover_lan, local_candidates, probe_direct},
+    fingerprint,
+    identity::to_hex,
     message::{CodecMode, InputAction, PathKind},
 };
 use crandesk_ui::{CranDeskApp, DeskHostHandle, DeskUiHost, DeskUiState, PeerCard};
@@ -64,16 +66,25 @@ impl AppController {
         let peers = self.peers.clone();
         let shared = self.shared.clone();
         let trust = self.trust_store.clone();
+        let self_fp = fingerprint(&self.identity.public_key());
+        let self_pub_hex = to_hex(&self.identity.public_key());
         std::thread::Builder::new()
             .name("crandesk-scan".into())
             .spawn(move || {
                 shared.lock().status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
                 let mut by_fp: HashMap<[u8; 8], PeerCard> = HashMap::new();
+                let local_ips: Vec<std::net::IpAddr> = local_candidates(DEFAULT_PORT)
+                    .into_iter()
+                    .map(|c| c.ip)
+                    .collect();
 
-                // 1. LAN UDP broadcast discovery — keep reachable source addr, upgrade only to faster verified candidates.
-                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(450)) {
+                // 1. LAN UDP broadcast discovery — skip self, keep reachable source addr, upgrade only to faster verified candidates.
+                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(900)) {
+                    if ans.fingerprint == self_fp || src.ip().is_loopback() {
+                        continue;
+                    }
                     let src_addr = SocketAddr::new(src.ip(), ans.port);
-                    let src_rtt = sys_info::probe_rtt_ms(src_addr, Duration::from_millis(180));
+                    let src_rtt = sys_info::probe_rtt_ms(src_addr, Duration::from_millis(350));
                     let mut chosen = (
                         PathKind::classify_ip(src.ip()),
                         src_addr,
@@ -87,7 +98,7 @@ impl AppController {
                         if ca == src_addr {
                             continue;
                         }
-                        if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(100))
+                        if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(200))
                             && chosen.2.is_none_or(|prev| rtt < prev + 0.5)
                         {
                             chosen = (c.kind, ca, Some(rtt));
@@ -108,9 +119,15 @@ impl AppController {
 
                 // 2. Tailscale direct unicast discovery (automatically prefers LAN candidate if faster!)
                 for ts in sys_info::tailscale_peers() {
+                    if local_ips.contains(&ts.ip) {
+                        continue;
+                    }
                     let probe_addr = SocketAddr::new(ts.ip, DEFAULT_PORT);
                     let t0 = std::time::Instant::now();
-                    if let Some((src, ans)) = probe_direct(probe_addr, Duration::from_millis(220)) {
+                    if let Some((src, ans)) = probe_direct(probe_addr, Duration::from_millis(350)) {
+                        if ans.fingerprint == self_fp || src.ip().is_loopback() {
+                            continue;
+                        }
                         let ts_rtt = t0.elapsed().as_secs_f32() * 1000.0;
                         // Pick best advertised local candidate and measure its RTT if reachable.
                         let mut chosen = (PathKind::classify_ip(src.ip()), SocketAddr::new(src.ip(), ans.port), ts_rtt);
@@ -119,7 +136,7 @@ impl AppController {
                                 continue;
                             }
                             let ca = SocketAddr::new(c.ip, c.port);
-                            if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(120))
+                            if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(200))
                                 && rtt < chosen.2 + 0.5
                             {
                                 chosen = (c.kind, ca, rtt);
@@ -146,9 +163,13 @@ impl AppController {
 
                 let mut cards: Vec<PeerCard> = by_fp.into_values().collect();
 
-                // 3. Previously trusted peers not currently answering
+                // 3. Previously trusted peers not currently answering (excluding self)
                 for saved in trust.lock().peers() {
+                    if saved.pubkey_hex == self_pub_hex {
+                        continue;
+                    }
                     if let Some(addr) = &saved.last_addr
+                        && !addr.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || local_ips.contains(&ip))
                         && !cards.iter().any(|c| c.endpoint.starts_with(addr.as_str()))
                     {
                         cards.push(PeerCard {
@@ -181,26 +202,43 @@ impl AppController {
 
     pub fn connect(&self, endpoint: String) {
         let id = self.identity.clone();
+        let self_fp = fingerprint(&self.identity.public_key());
         let name = self.self_name.clone();
         let shared = self.shared.clone();
         let session = self.session.clone();
         shared.lock().status_line = format!("Connecting to {endpoint}...");
         std::thread::Builder::new()
             .name("crandesk-connect".into())
-            .spawn(move || match ViewerSession::connect(
-                &endpoint,
-                &name,
-                &id,
-                CodecMode::Auto,
-                240,
-                40_000_000,
-                shared.clone(),
-            ) {
-                Ok(s) => {
-                    *session.lock() = Some(s);
+            .spawn(move || {
+                if let Ok(addr) = client::parse_endpoint(&endpoint) {
+                    let is_local = addr.ip().is_loopback()
+                        || local_candidates(DEFAULT_PORT)
+                            .iter()
+                            .any(|c| c.ip == addr.ip());
+                    let is_self_fp = !is_local
+                        && probe_direct(addr, Duration::from_millis(250))
+                            .is_some_and(|(_, ans)| ans.fingerprint == self_fp);
+                    if is_local || is_self_fp {
+                        shared.lock().status_line =
+                            "Cannot connect to this device itself.".into();
+                        return;
+                    }
                 }
-                Err(e) => {
-                    shared.lock().status_line = format!("Connect failed: {e}");
+                match ViewerSession::connect(
+                    &endpoint,
+                    &name,
+                    &id,
+                    CodecMode::Auto,
+                    240,
+                    40_000_000,
+                    shared.clone(),
+                ) {
+                    Ok(s) => {
+                        *session.lock() = Some(s);
+                    }
+                    Err(e) => {
+                        shared.lock().status_line = format!("Connect failed: {e}");
+                    }
                 }
             })
             .ok();

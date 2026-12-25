@@ -592,7 +592,7 @@ impl Drop for ViewerSession {
     }
 }
 
-fn parse_endpoint(raw: &str) -> Result<SocketAddr, String> {
+pub(crate) fn parse_endpoint(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return Ok(sa);
