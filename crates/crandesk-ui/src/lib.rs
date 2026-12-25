@@ -73,6 +73,11 @@ pub struct DeskUiState {
 /// Platform adapter backing [`CranDeskApp`].
 pub trait DeskUiHost {
     fn state(&self) -> DeskUiState;
+    /// Lightweight monotonic epoch bumped only when UI-visible state changes (cursor, tiles,
+    /// HUD stats, status, approvals). Returning `0` falls back to periodic polling.
+    fn ui_epoch(&self) -> u64 {
+        0
+    }
     fn current_frame(&self) -> Option<ImageBitmap>;
     fn cursor_overlay(&self) -> Option<(f32, f32, Option<ImageBitmap>)>;
     /// Returns active low-latency decoded hardware video frames when in H.264/HEVC mode.
@@ -481,15 +486,23 @@ pub fn CranDeskApp(host: DeskHostHandle) {
     let active = state.connected_name.is_some();
 
     let tick_set = tick.clone();
+    let host_poll = host.clone();
     LaunchedEffect(active, move |_| async move {
         let interval = if active {
-            Duration::from_millis(4)
+            Duration::from_millis(8)
         } else {
             Duration::from_millis(250)
         };
+        let mut last_epoch = host_poll.0.ui_epoch();
         loop {
             delay(interval).await;
-            tick_set.set(tick_set.get().wrapping_add(1));
+            let ep = host_poll.0.ui_epoch();
+            // Only recompose when UI-visible state actually changed (PlayerSurfaceIntake
+            // renders hardware video frames on its own without full-tree recomposition!).
+            if ep == 0 || ep != last_epoch {
+                last_epoch = ep;
+                tick_set.set(tick_set.get().wrapping_add(1));
+            }
         }
     });
     let _ = tick.get();
@@ -1006,11 +1019,7 @@ fn VideoSurfaceLayer(frames: cranpose::DecodedFrames) {
         Modifier::empty().fill_max_size(),
         ContentScale::Fit,
         |queue, presenter| {
-            let mut newest = None;
-            while let Some(frame) = queue.next_frame() {
-                newest = Some(frame);
-            }
-            if let Some(frame) = newest {
+            if let Some(frame) = queue.latest_frame() {
                 let _ = presenter.present(frame, None);
             }
         },
@@ -2039,7 +2048,8 @@ fn ViewerScreen(
                                                     );
                                                     Text(
                                                         format!(
-                                                            "{:.1}ms p95:{:.1}  RTT:{:.2}  {:.0}fps  {:.1}Mb",
+                                                            "pipe:{:.1}ms  e2e:{:.1} (p95:{:.1})  RTT:{:.1}  {:.0}fps  {:.1}Mb",
+                                                            s.pipeline_ms,
                                                             s.total_e2e_ms,
                                                             s.p95_e2e_ms,
                                                             s.rtt_ms,

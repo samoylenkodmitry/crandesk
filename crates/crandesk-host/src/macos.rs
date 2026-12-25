@@ -13,7 +13,9 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_graphics::kCGColorSpaceSRGB;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_video::kCVImageBufferYCbCrMatrix_ITU_R_709_2;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
@@ -31,6 +33,7 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
+const K_CV_PIXEL_FORMAT_420_10BIT_FULL: u32 = 0x7866_3230; // 'xf20'
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,6 +66,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
@@ -193,8 +199,12 @@ pub struct MacCapturer {
     phys_w: u32,
     phys_h: u32,
     max_w: u32,
+    capture_6k: bool,
+    ten_bit: bool,
     cap_w: u32,
     cap_h: u32,
+    stream_w: u32,
+    stream_h: u32,
     fps: u32,
     prefer_yuv: bool,
     region: (f32, f32, f32, f32),
@@ -208,24 +218,87 @@ pub struct MacCapturer {
 
 unsafe impl Send for MacCapturer {}
 
-impl MacCapturer {
-    fn region_output_size(
-        phys_w: u32,
-        phys_h: u32,
-        max_w: u32,
-        region: (f32, f32, f32, f32),
-    ) -> (u32, u32) {
-        let rw = (region.2 as f64 * phys_w as f64).max(320.0);
-        let rh = (region.3 as f64 * phys_h as f64).max(180.0);
-        // Cap both width and height to `max_w` so tall portrait crops on Retina/6K displays
-        // keep exact aspect ratio and fast hardware VideoToolbox encode.
-        let scale = (max_w as f64 / rw).min(max_w as f64 / rh).min(1.0);
-        // Quantize to multiples of 16 so panning keeps encoder dimensions constant (no IDR stall).
-        let w = (((rw * scale).round() as u32).max(320) + 8) & !15;
-        let h = (((rh * scale).round() as u32).max(180) + 8) & !15;
-        (w.max(320), h.max(180))
+fn display_pixel_size(disp_id: u32, pts_w: u32, pts_h: u32) -> (u32, u32) {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(disp_id);
+        if !mode.is_null() {
+            let pw = CGDisplayModeGetPixelWidth(mode) as u32;
+            let ph = CGDisplayModeGetPixelHeight(mode) as u32;
+            CFRelease(mode);
+            if pw >= pts_w && ph >= pts_h {
+                return (pw, ph);
+            }
+        }
     }
+    (pts_w.max(1), pts_h.max(1))
+}
 
+/// Computes `(capture_size, stream_size)` for a display of `(phys_w, phys_h)` physical pixels and
+/// `(pts_w, pts_h)` logical points under normalized `region` and stream cap `max_w`.
+///
+/// Avoids ScreenCaptureKit's blurry fractional downscaler (which drops 12pt text contrast to 23%):
+/// - Captures native physical pixels whenever the crop fits within `4096px` (e.g. 4K UHD `3840x2160`
+///   or zoomed crops on a 6K Retina display).
+/// - If `stream_size < capture_size` (e.g. explicit lower `CRANDESK_MAX_WIDTH`), the hardware encoder
+///   downscales via `cranvr_vt::Scaler` (`VTPixelTransferSession` with `kVTDownsamplingMode_Average`),
+///   preserving ~81% text contrast instead of ScreenCaptureKit's 23%.
+/// - For unzoomed 5K/6K Retina displays (`crop_phys > 4096`), uses exact logical UI points
+///   (exact 2:1 integer divisor of physical Retina pixels) unless `capture_6k` is enabled.
+fn compute_capture_and_stream_sizes(
+    phys_w: u32,
+    phys_h: u32,
+    pts_w: u32,
+    pts_h: u32,
+    max_w: u32,
+    capture_6k: bool,
+    region: (f32, f32, f32, f32),
+) -> ((u32, u32), (u32, u32)) {
+    let full_screen =
+        region.0 <= 0.001 && region.1 <= 0.001 && region.2 >= 0.999 && region.3 >= 0.999;
+    let align = |v: f64, min_v: u32| -> u32 {
+        let rounded = (v.round() as u32).max(min_v);
+        if full_screen {
+            (rounded & !1).max(min_v)
+        } else {
+            // Multiple of 16 while panning a zoomed crop keeps VideoToolbox dims constant.
+            (((rounded + 8) & !15).max(min_v)) & !1
+        }
+    };
+
+    let crop_phys_w = (region.2 as f64 * phys_w as f64).max(320.0);
+    let crop_phys_h = (region.3 as f64 * phys_h as f64).max(180.0);
+    let crop_pts_w = (region.2 as f64 * pts_w as f64).max(320.0);
+    let crop_pts_h = (region.3 as f64 * pts_h as f64).max(180.0);
+
+    // Choose crisp capture dimensions (never fractional ScreenCaptureKit downscale).
+    let (cap_w, cap_h) = if crop_phys_w <= 4096.0 && crop_phys_h <= 4096.0 {
+        (align(crop_phys_w, 320), align(crop_phys_h, 180))
+    } else if capture_6k {
+        (align(crop_phys_w, 320), align(crop_phys_h, 180))
+    } else if crop_pts_w <= 4096.0 && crop_pts_h <= 4096.0 {
+        // Exact integer 2:1 logical points on 5K/6K Retina displays (e.g. 6400x3600 -> 3200x1800).
+        (align(crop_pts_w, 320), align(crop_pts_h, 180))
+    } else {
+        let s = (4096.0 / crop_phys_w).min(4096.0 / crop_phys_h).min(1.0);
+        (align(crop_phys_w * s, 320), align(crop_phys_h * s, 180))
+    };
+
+    // Cap encoded stream dimensions to `max_w` on both axes (portrait crops included).
+    let stream_scale = (max_w as f64 / cap_w as f64)
+        .min(max_w as f64 / cap_h as f64)
+        .min(1.0);
+    let (stream_w, stream_h) = if stream_scale >= 0.999 {
+        (cap_w, cap_h)
+    } else {
+        (
+            align(cap_w as f64 * stream_scale, 320),
+            align(cap_h as f64 * stream_scale, 180),
+        )
+    };
+    ((cap_w, cap_h), (stream_w, stream_h))
+}
+
+impl MacCapturer {
     fn make_config(
         disp_pts_w: f64,
         disp_pts_h: f64,
@@ -234,6 +307,7 @@ impl MacCapturer {
         cap_h: u32,
         fps: u32,
         prefer_yuv: bool,
+        ten_bit: bool,
     ) -> Retained<SCStreamConfiguration> {
         let cfg = unsafe { SCStreamConfiguration::new() };
         unsafe {
@@ -253,11 +327,21 @@ impl MacCapturer {
                 cfg.setSourceRect(rect);
             }
             cfg.setPixelFormat(if prefer_yuv {
-                K_CV_PIXEL_FORMAT_420_FULL
+                if ten_bit {
+                    K_CV_PIXEL_FORMAT_420_10BIT_FULL
+                } else {
+                    K_CV_PIXEL_FORMAT_420_FULL
+                }
             } else {
                 K_CV_PIXEL_FORMAT_32BGRA
             });
-            cfg.setQueueDepth(2);
+            // Match VideoToolbox's BT.709 VUI + sRGB primaries so SCStream produces exact
+            // full-range BT.709 YCbCr with zero implicit color-matrix conversion inside VT.
+            cfg.setColorSpaceName(kCGColorSpaceSRGB);
+            if prefer_yuv {
+                cfg.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+            }
+            cfg.setQueueDepth(3);
             cfg.setShowsCursor(false);
             let frame_time = CMTime {
                 value: 1,
@@ -271,9 +355,19 @@ impl MacCapturer {
     }
 
     fn apply_config(&mut self) {
-        let (nw, nh) = Self::region_output_size(self.phys_w, self.phys_h, self.max_w, self.region);
-        self.cap_w = nw;
-        self.cap_h = nh;
+        let ((cw, ch), (sw, sh)) = compute_capture_and_stream_sizes(
+            self.phys_w,
+            self.phys_h,
+            self.disp_pts_w.round() as u32,
+            self.disp_pts_h.round() as u32,
+            self.max_w,
+            self.capture_6k,
+            self.region,
+        );
+        self.cap_w = cw;
+        self.cap_h = ch;
+        self.stream_w = sw;
+        self.stream_h = sh;
         let cfg = Self::make_config(
             self.disp_pts_w,
             self.disp_pts_h,
@@ -282,6 +376,7 @@ impl MacCapturer {
             self.cap_h,
             self.fps,
             self.prefer_yuv,
+            self.ten_bit,
         );
         let handler = RcBlock::new(|_err: *mut NSError| {});
         unsafe {
@@ -293,27 +388,54 @@ impl MacCapturer {
 
     pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
         let (sc_disp, disp_id) = find_display(display_id)?;
-        let width = unsafe { sc_disp.width() } as u32;
-        let height = unsafe { sc_disp.height() } as u32;
+        let sc_w = unsafe { sc_disp.width() } as u32;
+        let sc_h = unsafe { sc_disp.height() } as u32;
         let bounds = unsafe { CGDisplayBounds(disp_id) };
-        let disp_pts_w = bounds.size.x.max(width as f64);
-        let disp_pts_h = bounds.size.y.max(height as f64);
-        let scale_milli = if bounds.size.x > 0.0 {
-            ((width as f64 / bounds.size.x) * 1000.0).round() as u32
+        let disp_pts_w = bounds.size.x.max(sc_w as f64);
+        let disp_pts_h = bounds.size.y.max(sc_h as f64);
+        let (phys_w, phys_h) = display_pixel_size(
+            disp_id,
+            disp_pts_w.round() as u32,
+            disp_pts_h.round() as u32,
+        );
+        let scale_milli = if disp_pts_w > 0.0 {
+            ((phys_w as f64 / disp_pts_w) * 1000.0).round() as u32
         } else {
             1000
         };
-        let phys_w = width.max(1);
-        let phys_h = height.max(1);
 
+        // Default to native 4K UHD (3840) so 4K & 3200x1800 displays stream 1:1 with zero
+        // ScreenCaptureKit downscale blur. Override with CRANDESK_MAX_WIDTH if desired.
         let max_w = std::env::var("CRANDESK_MAX_WIDTH")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v >= 640)
-            .unwrap_or(2560);
+            .unwrap_or(3840);
+        let capture_6k = std::env::var("CRANDESK_CAPTURE_6K").is_ok_and(|v| v == "1");
+        let ten_bit = std::env::var("CRANDESK_HEVC_10BIT").is_ok_and(|v| v == "1");
         let region = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
-        let (cap_w, cap_h) = Self::region_output_size(phys_w, phys_h, max_w, region);
+        let ((cap_w, cap_h), (stream_w, stream_h)) = compute_capture_and_stream_sizes(
+            phys_w,
+            phys_h,
+            disp_pts_w.round() as u32,
+            disp_pts_h.round() as u32,
+            max_w,
+            capture_6k,
+            region,
+        );
         let prefer_yuv = true;
+        log::info!(
+            "MacCapturer display pts={}x{} phys={}x{} -> cap={}x{} stream={}x{} (scale={}x, 10bit={ten_bit})",
+            disp_pts_w.round() as u32,
+            disp_pts_h.round() as u32,
+            phys_w,
+            phys_h,
+            cap_w,
+            cap_h,
+            stream_w,
+            stream_h,
+            scale_milli as f32 / 1000.0
+        );
 
         let empty: Retained<NSArray<objc2_screen_capture_kit::SCWindow>> = NSArray::new();
         let filter = unsafe {
@@ -323,7 +445,9 @@ impl MacCapturer {
                 &empty,
             )
         };
-        let cfg = Self::make_config(disp_pts_w, disp_pts_h, region, cap_w, cap_h, fps, prefer_yuv);
+        let cfg = Self::make_config(
+            disp_pts_w, disp_pts_h, region, cap_w, cap_h, fps, prefer_yuv, ten_bit,
+        );
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let output = Output::new(slot.clone());
@@ -358,9 +482,9 @@ impl MacCapturer {
         Ok(Self {
             display_info: DisplayInfo {
                 index: 0,
-                name: format!("Mac Display {cap_w}x{cap_h}"),
-                width: cap_w,
-                height: cap_h,
+                name: format!("Mac Display {stream_w}x{stream_h}"),
+                width: stream_w,
+                height: stream_h,
                 refresh_hz: fps.clamp(1, 240),
                 scale_milli,
                 primary: true,
@@ -370,8 +494,12 @@ impl MacCapturer {
             phys_w,
             phys_h,
             max_w,
+            capture_6k,
+            ten_bit,
             cap_w,
             cap_h,
+            stream_w,
+            stream_h,
             fps,
             prefer_yuv,
             region,
@@ -421,7 +549,24 @@ impl ScreenCapturer for MacCapturer {
             self.pending_region = None;
             return;
         }
-        if self.last_reconfig.elapsed() >= Duration::from_millis(35) {
+        // Pure panning (same output dimensions) never tears down VideoToolbox -> update at 60Hz (16ms).
+        // Pinch-zooming (dimensions changing) debounces to 85ms so continuous pinches don't
+        // reopen VTCompressionSession 7x/sec.
+        let ((_, _), (sw, sh)) = compute_capture_and_stream_sizes(
+            self.phys_w,
+            self.phys_h,
+            self.disp_pts_w.round() as u32,
+            self.disp_pts_h.round() as u32,
+            self.max_w,
+            self.capture_6k,
+            clamped,
+        );
+        let debounce = if sw == self.stream_w && sh == self.stream_h {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(85)
+        };
+        if self.last_reconfig.elapsed() >= debounce {
             self.region = clamped;
             self.pending_region = None;
             self.apply_config();
@@ -431,12 +576,26 @@ impl ScreenCapturer for MacCapturer {
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
-        if let Some(pending) = self.pending_region
-            && self.last_reconfig.elapsed() >= Duration::from_millis(35)
-        {
-            self.region = pending;
-            self.pending_region = None;
-            self.apply_config();
+        if let Some(pending) = self.pending_region {
+            let ((_, _), (sw, sh)) = compute_capture_and_stream_sizes(
+                self.phys_w,
+                self.phys_h,
+                self.disp_pts_w.round() as u32,
+                self.disp_pts_h.round() as u32,
+                self.max_w,
+                self.capture_6k,
+                pending,
+            );
+            let debounce = if sw == self.stream_w && sh == self.stream_h {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(85)
+            };
+            if self.last_reconfig.elapsed() >= debounce {
+                self.region = pending;
+                self.pending_region = None;
+                self.apply_config();
+            }
         }
         let (lock, cv) = &*self.slot;
         let mut guard = lock.lock();
@@ -464,11 +623,19 @@ impl ScreenCapturer for MacCapturer {
         if w == 0 || h == 0 {
             return Ok(None);
         }
-        // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`.
+        // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`
+        // (and scales via `VTPixelTransferSession` if `target_width/height != width/height`).
         // CPU `pixels` are only materialized lazily when lossless Tile mode is selected.
+        let (tw, th) = if w == self.cap_w && h == self.cap_h {
+            (self.stream_w, self.stream_h)
+        } else {
+            (w, h)
+        };
         Ok(Some(CapturedFrame {
             width: w,
             height: h,
+            target_width: tw,
+            target_height: th,
             stride,
             is_bgra: true,
             pixels: Vec::new(),
@@ -1010,5 +1177,83 @@ impl CursorCapturer for MacCursor {
             },
             None,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_capture_and_stream_sizes;
+
+    #[test]
+    fn native_4k_display_streams_1_to_1_without_scaling() {
+        let (cap, stream) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            3840,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+        );
+        assert_eq!(cap, (3840, 2160));
+        assert_eq!(stream, (3840, 2160));
+    }
+
+    #[test]
+    fn capped_4k_captures_native_and_defers_downscale_to_vt_scaler() {
+        let (cap, stream) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            2560,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+        );
+        // SCStream captures native 3840x2160 (zero blurry SCStream downscale);
+        // VtEncoder downscales cleanly via VTPixelTransferSession to 2560x1440.
+        assert_eq!(cap, (3840, 2160));
+        assert_eq!(stream, (2560, 1440));
+    }
+
+    #[test]
+    fn retina_6k_uses_exact_2_to_1_unzoomed_and_true_retina_pixels_zoomed() {
+        let (cap_full, stream_full) = compute_capture_and_stream_sizes(
+            6400,
+            3600,
+            3200,
+            1800,
+            3840,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+        );
+        assert_eq!(cap_full, (3200, 1800));
+        assert_eq!(stream_full, (3200, 1800));
+
+        // 2x zoom on 6K Retina captures true 3200x1800 physical Retina pixels (4x more detail than points!).
+        let (cap_zoom, stream_zoom) = compute_capture_and_stream_sizes(
+            6400,
+            3600,
+            3200,
+            1800,
+            3840,
+            false,
+            (0.25, 0.25, 0.5, 0.5),
+        );
+        assert_eq!(cap_zoom, (3200, 1808));
+        assert_eq!(stream_zoom, (3200, 1808));
+
+        // Explicit 6K full capture mode captures 6400x3600 and VT-scales to 3840x2160.
+        let (cap_6k, stream_6k) = compute_capture_and_stream_sizes(
+            6400,
+            3600,
+            3200,
+            1800,
+            3840,
+            true,
+            (0.0, 0.0, 1.0, 1.0),
+        );
+        assert_eq!(cap_6k, (6400, 3600));
+        assert_eq!(stream_6k, (3840, 2160));
     }
 }

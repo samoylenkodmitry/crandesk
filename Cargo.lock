@@ -957,7 +957,7 @@ dependencies = [
 [[package]]
 name = "cranpose"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -1030,7 +1030,7 @@ dependencies = [
 [[package]]
 name = "cranpose-animation"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -1039,7 +1039,7 @@ dependencies = [
 [[package]]
 name = "cranpose-app-shell"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arboard",
  "cranpose-core",
@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "cranpose-audio"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "block2 0.6.2",
  "cpal",
@@ -1075,7 +1075,7 @@ dependencies = [
 [[package]]
 name = "cranpose-capabilities"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "fluent-syntax",
 ]
@@ -1083,7 +1083,7 @@ dependencies = [
 [[package]]
 name = "cranpose-core"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "dispatch2",
  "event-listener",
@@ -1104,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "cranpose-foundation"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-core",
  "cranpose-macros",
@@ -1119,7 +1119,7 @@ dependencies = [
 [[package]]
 name = "cranpose-gl-templates"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-naga",
  "cranpose-shader-passes",
@@ -1128,7 +1128,7 @@ dependencies = [
 [[package]]
 name = "cranpose-liquid"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1144,7 +1144,7 @@ dependencies = [
 [[package]]
 name = "cranpose-macros"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1155,7 +1155,7 @@ dependencies = [
 [[package]]
 name = "cranpose-media"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-audio",
  "cranpose-services",
@@ -1168,7 +1168,7 @@ dependencies = [
 [[package]]
 name = "cranpose-naga"
 version = "31.0.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "cranpose-platform-android"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-ui-graphics",
 ]
@@ -1202,7 +1202,7 @@ dependencies = [
 [[package]]
 name = "cranpose-platform-desktop-winit"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-foundation",
  "cranpose-ui-graphics",
@@ -1212,7 +1212,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-common"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -1230,7 +1230,7 @@ dependencies = [
 [[package]]
 name = "cranpose-render-wgpu"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "bytemuck",
  "cranpose-core",
@@ -1254,7 +1254,7 @@ dependencies = [
 [[package]]
 name = "cranpose-runtime-std"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-core",
  "web-time",
@@ -1263,13 +1263,14 @@ dependencies = [
 [[package]]
 name = "cranpose-services"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "aws-lc-rs",
  "cranpose-core",
  "cranpose-macros",
  "cranpose-ui-graphics",
  "directories",
+ "getrandom 0.4.4",
  "js-sys",
  "libc",
  "log",
@@ -1305,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "cranpose-shader-passes"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-naga",
  "log",
@@ -1314,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "cranpose-shader-precompile"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-gl-templates",
  "cranpose-naga",
@@ -1327,7 +1328,7 @@ dependencies = [
 [[package]]
 name = "cranpose-text"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "ab_glyph_rasterizer",
  "compact_str",
@@ -1347,7 +1348,7 @@ dependencies = [
 [[package]]
 name = "cranpose-tiny-skia"
 version = "0.12.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -1360,7 +1361,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-animation",
  "cranpose-core",
@@ -1381,7 +1382,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-graphics"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arrayvec",
  "bytemuck",
@@ -1394,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "cranpose-ui-layout"
 version = "0.33.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-core",
  "cranpose-ui-graphics",
@@ -1402,8 +1403,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-wgpu"
-version = "31.0.3"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.5"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -1431,8 +1432,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-wgpu-core"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -1467,48 +1468,48 @@ dependencies = [
 
 [[package]]
 name = "cranpose-wgpu-core-deps-apple"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
 
 [[package]]
 name = "cranpose-wgpu-core-deps-emscripten"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
 
 [[package]]
 name = "cranpose-wgpu-core-deps-linux-android-bsd"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
 
 [[package]]
 name = "cranpose-wgpu-core-deps-wasm"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
 
 [[package]]
 name = "cranpose-wgpu-core-deps-windows"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-wgpu-hal",
 ]
 
 [[package]]
 name = "cranpose-wgpu-hal"
-version = "31.0.2"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+version = "31.0.4"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -1564,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "cranpose-wgpu-naga-bridge"
 version = "31.0.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=2d89380e08c1bc650ad3d18077f8b56050e9e0d7#2d89380e08c1bc650ad3d18077f8b56050e9e0d7"
+source = "git+https://github.com/samoylenkodmitry/Cranpose?rev=e0854e593e4b45e6d92f30a24af7a42627416a98#e0854e593e4b45e6d92f30a24af7a42627416a98"
 dependencies = [
  "cranpose-naga",
  "wgpu-types",

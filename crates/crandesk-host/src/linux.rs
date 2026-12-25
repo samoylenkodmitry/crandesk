@@ -229,6 +229,10 @@ pub struct X11Capturer {
     root: Window,
     width: u32,
     height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
     image: *mut XImage,
     shm: Box<XShmSegmentInfo>,
     damage: Damage,
@@ -240,6 +244,73 @@ pub struct X11Capturer {
 unsafe impl Send for X11Capturer {}
 
 impl X11Capturer {
+    unsafe fn create_shm_image(
+        dpy: *mut Display,
+        screen: c_int,
+        width: u32,
+        height: u32,
+    ) -> Result<(*mut XImage, Box<XShmSegmentInfo>), String> {
+        let visual = unsafe { XDefaultVisual(dpy, screen) };
+        let depth = unsafe { XDefaultDepth(dpy, screen) } as c_uint;
+        let mut shm = Box::new(XShmSegmentInfo {
+            shmseg: 0,
+            shmid: -1,
+            shmaddr: ptr::null_mut(),
+            read_only: 0,
+        });
+        let image = unsafe {
+            XShmCreateImage(
+                dpy,
+                visual,
+                depth,
+                ZPixmap,
+                ptr::null_mut(),
+                shm.as_mut(),
+                width,
+                height,
+            )
+        };
+        if image.is_null() {
+            return Err("XShmCreateImage failed".into());
+        }
+        let size = unsafe { ((*image).bytes_per_line as usize) * ((*image).height as usize) };
+        shm.shmid = unsafe { shmget(IPC_PRIVATE, size, IPC_CREAT | 0o600) };
+        if shm.shmid < 0 {
+            unsafe { XDestroyImage(image) };
+            return Err("shmget failed".into());
+        }
+        let addr = unsafe { shmat(shm.shmid, ptr::null(), 0) };
+        if addr as c_long == -1 {
+            unsafe {
+                shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
+                XDestroyImage(image);
+            }
+            return Err("shmat failed".into());
+        }
+        shm.shmaddr = addr as *mut c_char;
+        unsafe { (*image).data = shm.shmaddr };
+        if unsafe { XShmAttach(dpy, shm.as_mut()) } == 0 {
+            unsafe {
+                shmdt(shm.shmaddr as *const c_void);
+                shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
+                XDestroyImage(image);
+            }
+            return Err("XShmAttach failed".into());
+        }
+        unsafe { XSync(dpy, 0) };
+        Ok((image, shm))
+    }
+
+    unsafe fn destroy_shm_image(dpy: *mut Display, image: *mut XImage, shm: &mut XShmSegmentInfo) {
+        unsafe {
+            XShmDetach(dpy, shm);
+            XSync(dpy, 0);
+            XDestroyImage(image);
+            shmdt(shm.shmaddr as *const c_void);
+            shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
+        }
+    }
+
     pub fn new(_display_index: u8) -> Result<Self, String> {
         let dpy = open_display()?;
         unsafe {
@@ -249,56 +320,16 @@ impl X11Capturer {
             }
             let screen = XDefaultScreen(dpy);
             let root = XRootWindow(dpy, screen);
-            let width = XDisplayWidth(dpy, screen) as u32;
-            let height = XDisplayHeight(dpy, screen) as u32;
-            let visual = XDefaultVisual(dpy, screen);
-            let depth = XDefaultDepth(dpy, screen) as c_uint;
+            let width = (XDisplayWidth(dpy, screen) as u32) & !1;
+            let height = (XDisplayHeight(dpy, screen) as u32) & !1;
 
-            // Heap-pin XShmSegmentInfo because XShmCreateImage stores a pointer to it in image->obdata.
-            let mut shm = Box::new(XShmSegmentInfo {
-                shmseg: 0,
-                shmid: -1,
-                shmaddr: ptr::null_mut(),
-                read_only: 0,
-            });
-            let image = XShmCreateImage(
-                dpy,
-                visual,
-                depth,
-                ZPixmap,
-                ptr::null_mut(),
-                shm.as_mut(),
-                width,
-                height,
-            );
-            if image.is_null() {
-                XCloseDisplay(dpy);
-                return Err("XShmCreateImage failed".into());
-            }
-            let size = ((*image).bytes_per_line as usize) * ((*image).height as usize);
-            shm.shmid = shmget(IPC_PRIVATE, size, IPC_CREAT | 0o600);
-            if shm.shmid < 0 {
-                XDestroyImage(image);
-                XCloseDisplay(dpy);
-                return Err("shmget failed".into());
-            }
-            let addr = shmat(shm.shmid, ptr::null(), 0);
-            if addr as c_long == -1 {
-                shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
-                XDestroyImage(image);
-                XCloseDisplay(dpy);
-                return Err("shmat failed".into());
-            }
-            shm.shmaddr = addr as *mut c_char;
-            (*image).data = shm.shmaddr;
-            if XShmAttach(dpy, shm.as_mut()) == 0 {
-                shmdt(shm.shmaddr as *const c_void);
-                shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
-                XDestroyImage(image);
-                XCloseDisplay(dpy);
-                return Err("XShmAttach failed".into());
-            }
-            XSync(dpy, 0);
+            let (image, shm) = match Self::create_shm_image(dpy, screen, width, height) {
+                Ok(v) => v,
+                Err(e) => {
+                    XCloseDisplay(dpy);
+                    return Err(e);
+                }
+            };
 
             let mut ev = 0;
             let mut er = 0;
@@ -316,6 +347,10 @@ impl X11Capturer {
                 root,
                 width,
                 height,
+                crop_x: 0,
+                crop_y: 0,
+                crop_w: width,
+                crop_h: height,
                 image,
                 shm,
                 damage,
@@ -337,13 +372,21 @@ impl X11Capturer {
             let mut rects = Vec::new();
             if !ptr.is_null() && nrects > 0 {
                 let slice = std::slice::from_raw_parts(ptr, nrects as usize);
+                let cx0 = self.crop_x;
+                let cy0 = self.crop_y;
+                let cx1 = cx0 + self.crop_w;
+                let cy1 = cy0 + self.crop_h;
                 for r in slice {
-                    let x = r.x.max(0) as u32;
-                    let y = r.y.max(0) as u32;
-                    let w = r.width as u32;
-                    let h = r.height as u32;
-                    if w > 0 && h > 0 && x < self.width && y < self.height {
-                        rects.push((x, y, w.min(self.width - x), h.min(self.height - y)));
+                    let rx0 = r.x.max(0) as u32;
+                    let ry0 = r.y.max(0) as u32;
+                    let rx1 = rx0.saturating_add(r.width as u32).min(self.width);
+                    let ry1 = ry0.saturating_add(r.height as u32).min(self.height);
+                    let ix0 = rx0.max(cx0);
+                    let iy0 = ry0.max(cy0);
+                    let ix1 = rx1.min(cx1);
+                    let iy1 = ry1.min(cy1);
+                    if ix1 > ix0 && iy1 > iy0 {
+                        rects.push((ix0 - cx0, iy0 - cy0, ix1 - ix0, iy1 - iy0));
                     }
                 }
                 XFree(ptr as *mut c_void);
@@ -360,11 +403,7 @@ impl Drop for X11Capturer {
             if self.damage != 0 {
                 XDamageDestroy(self.dpy, self.damage);
             }
-            XShmDetach(self.dpy, self.shm.as_mut());
-            XSync(self.dpy, 0);
-            XDestroyImage(self.image);
-            shmdt(self.shm.shmaddr as *const c_void);
-            shmctl(self.shm.shmid, IPC_RMID, ptr::null_mut());
+            Self::destroy_shm_image(self.dpy, self.image, self.shm.as_mut());
             XCloseDisplay(self.dpy);
         }
     }
@@ -387,6 +426,42 @@ impl ScreenCapturer for X11Capturer {
         Ok(())
     }
 
+    fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let (rx, ry, rw, rh) = crandesk_proto::message::sanitize_region(x, y, w, h);
+        let full = rx <= 0.001 && ry <= 0.001 && rw >= 0.999 && rh >= 0.999;
+        let (nw, nh) = if full {
+            (self.width, self.height)
+        } else {
+            let raw_w = ((rw * self.width as f32).round() as u32).clamp(160, self.width);
+            let raw_h = ((rh * self.height as f32).round() as u32).clamp(120, self.height);
+            // Quantize zoomed crop dims to multiples of 16 so panning doesn't re-init VA-API.
+            let qw = (((raw_w + 8) & !15).clamp(160, self.width)) & !1;
+            let qh = (((raw_h + 8) & !15).clamp(120, self.height)) & !1;
+            (qw, qh)
+        };
+        let nx = ((rx * self.width as f32).round() as u32).min(self.width.saturating_sub(nw));
+        let ny = ((ry * self.height as f32).round() as u32).min(self.height.saturating_sub(nh));
+        if nx == self.crop_x && ny == self.crop_y && nw == self.crop_w && nh == self.crop_h {
+            return;
+        }
+        if nw != self.crop_w || nh != self.crop_h {
+            unsafe {
+                if let Ok((new_img, new_shm)) =
+                    Self::create_shm_image(self.dpy, self.screen, nw, nh)
+                {
+                    Self::destroy_shm_image(self.dpy, self.image, self.shm.as_mut());
+                    self.image = new_img;
+                    self.shm = new_shm;
+                    self.crop_w = nw;
+                    self.crop_h = nh;
+                }
+            }
+        }
+        self.crop_x = nx;
+        self.crop_y = ny;
+        self.first_frame = true;
+    }
+
     fn capture(&mut self, _timeout: Duration) -> Result<Option<CapturedFrame>, String> {
         let damage_rects = if self.first_frame {
             self.first_frame = false;
@@ -403,15 +478,25 @@ impl ScreenCapturer for X11Capturer {
 
         let t_capture_ns = now_ns();
         unsafe {
-            if XShmGetImage(self.dpy, self.root, self.image, 0, 0, !0) == 0 {
+            if XShmGetImage(
+                self.dpy,
+                self.root,
+                self.image,
+                self.crop_x as c_int,
+                self.crop_y as c_int,
+                !0,
+            ) == 0
+            {
                 return Err("XShmGetImage failed".into());
             }
             let stride = (*self.image).bytes_per_line as usize;
-            let len = stride * self.height as usize;
+            let len = stride * self.crop_h as usize;
             let pixels = std::slice::from_raw_parts((*self.image).data as *const u8, len).to_vec();
             Ok(Some(CapturedFrame {
-                width: self.width,
-                height: self.height,
+                width: self.crop_w,
+                height: self.crop_h,
+                target_width: self.crop_w,
+                target_height: self.crop_h,
                 stride,
                 is_bgra: true,
                 pixels,

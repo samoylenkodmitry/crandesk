@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 /// Minimum RTT improvement (microseconds) before switching away from an active healthy path.
-const SWITCH_MARGIN_US: u64 = 400;
+const SWITCH_MARGIN_US: u64 = 1_000;
 /// Consider a candidate stale after this many nanoseconds without an ack.
 const STALE_AFTER_NS: u64 = 5_000_000_000;
 
@@ -156,14 +156,17 @@ impl PathSelector {
     }
 }
 
-/// Scores lower = better: actual SRTT dominates, with tiny tie-break favoring local physical links.
+/// Scores lower = better: prefer direct physical links (Thunderbolt / LAN / Wi-Fi) over
+/// WireGuard/Tailscale overlays so normal Wi-Fi jitter never flaps a LAN session onto Tailscale
+/// (which adds WireGuard overhead and a smaller MTU), while still failing over cleanly if the
+/// local route becomes unreachable or significantly degraded.
 fn score(e: &Entry) -> u64 {
     let bias = match e.kind {
         PathKind::Thunderbolt => 0,
-        PathKind::Lan => 50_000,
-        PathKind::Wifi => 100_000,
-        PathKind::Tailscale => 150_000,
-        PathKind::Other => 200_000,
+        PathKind::Lan => 200_000,
+        PathKind::Wifi => 400_000,
+        PathKind::Tailscale => 5_000_000,
+        PathKind::Other => 6_000_000,
     };
     e.srtt_ns.saturating_add(bias)
 }

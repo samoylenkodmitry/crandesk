@@ -192,6 +192,71 @@ fn path_selector_prefers_lowest_rtt_with_hysteresis() {
 }
 
 #[test]
+fn path_selector_keeps_lan_over_tailscale_under_wifi_jitter_and_fails_over_when_stale() {
+    let mut sel = PathSelector::new();
+    let lan: SocketAddr = "192.168.1.10:9970".parse().unwrap();
+    let ts: SocketAddr = "100.64.0.1:9970".parse().unwrap();
+
+    // Even if Tailscale answers first at 5 ms, a direct LAN reply at 7 ms wins.
+    assert_eq!(
+        sel.record(PathSample {
+            addr: ts,
+            kind: PathKind::Tailscale,
+            rtt_ns: 5_000_000,
+            observed_ns: 1_000_000,
+        })
+        .unwrap()
+        .addr,
+        ts
+    );
+    assert_eq!(
+        sel.record(PathSample {
+            addr: lan,
+            kind: PathKind::Lan,
+            rtt_ns: 7_000_000,
+            observed_ns: 2_000_000,
+        })
+        .unwrap()
+        .addr,
+        lan
+    );
+
+    // Wi-Fi jitter pushes LAN probe up to 10 ms while TS gets a lucky 5 ms probe: stay on LAN.
+    assert!(
+        sel.record(PathSample {
+            addr: lan,
+            kind: PathKind::Lan,
+            rtt_ns: 10_000_000,
+            observed_ns: 3_000_000,
+        })
+        .is_none()
+    );
+    assert!(
+        sel.record(PathSample {
+            addr: ts,
+            kind: PathKind::Tailscale,
+            rtt_ns: 5_000_000,
+            observed_ns: 4_000_000,
+        })
+        .is_none()
+    );
+    assert_eq!(sel.active().unwrap().addr, lan);
+
+    // If LAN goes silent past the 5 s staleness window, immediately fail over to Tailscale.
+    assert_eq!(
+        sel.record(PathSample {
+            addr: ts,
+            kind: PathKind::Tailscale,
+            rtt_ns: 5_000_000,
+            observed_ns: 6_000_000_000,
+        })
+        .unwrap()
+        .addr,
+        ts
+    );
+}
+
+#[test]
 fn adaptive_controller_and_histogram_work() {
     let mut ac = AdaptiveController::new();
     assert_eq!(ac.choose(CodecMode::Auto, 0.05, true, true), StreamChoice::Tiles);

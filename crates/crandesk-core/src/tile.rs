@@ -417,14 +417,14 @@ impl TileDecoder {
         }
     }
 
-    /// Applies `payload` at `(hdr.x, hdr.y)` into an RGBA8 buffer of size `(width, height)`.
-    /// Also returns the exact dirty RGBA8 tile slice `(x, y, w, h, bytes)` for partial GPU upload.
+    /// Applies `payload` at `(hdr.x, hdr.y)` directly into an RGBA8 buffer (swizzling BGRA->RGBA
+    /// in place with zero per-tile heap allocation).
     pub fn decode_into_rgba(
         &mut self,
         hdr: &TileHeader,
         payload: &[u8],
         dst_rgba: &mut FrameBuffer,
-    ) -> Result<Vec<u8>, TileReassemblyError> {
+    ) -> Result<(), TileReassemblyError> {
         let fw = hdr.frame_w as u32;
         let fh = hdr.frame_h as u32;
         if dst_rgba.width != fw || dst_rgba.height != fh || dst_rgba.is_bgra {
@@ -451,30 +451,29 @@ impl TileDecoder {
             payload
         };
 
-        let mut tile_rgba = vec![0u8; expected];
-        if hdr.encoding.is_bgra() {
-            for (src, dst) in raw.chunks_exact(4).zip(tile_rgba.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
-        } else {
-            tile_rgba.copy_from_slice(raw);
-            for dst in tile_rgba.chunks_exact_mut(4) {
-                dst[3] = 255;
-            }
-        }
-
         let dst_stride = dst_rgba.stride();
         let row_bytes = tw * 4;
+        let is_bgra = hdr.encoding.is_bgra();
         for row in 0..th {
             let dy = hdr.y as usize + row;
             let dst_off = dy * dst_stride + hdr.x as usize * 4;
             let src_off = row * row_bytes;
-            dst_rgba.pixels[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&tile_rgba[src_off..src_off + row_bytes]);
+            let src_row = &raw[src_off..src_off + row_bytes];
+            let dst_row = &mut dst_rgba.pixels[dst_off..dst_off + row_bytes];
+            if is_bgra {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+                for d in dst_row.chunks_exact_mut(4) {
+                    d[3] = 255;
+                }
+            }
         }
-        Ok(tile_rgba)
+        Ok(())
     }
 }

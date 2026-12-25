@@ -2,10 +2,14 @@
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::CapturedFrame;
-use crate::VideoEncoder;
+#[cfg(target_os = "macos")]
+use crate::{EncodedVideoMeta, EncodedVideoUnit};
+use crate::{VideoEncoder, VideoOutputSink};
 use crandesk_proto::message::WireVideoCodec;
 
 /// Attempts to create a hardware low-latency encoder for `codec`.
+/// When `sink` is provided, macOS `VtEncoder` delivers finished frames directly from VideoToolbox's
+/// hardware completion thread (pipelined async encode with zero main-thread blocking wait).
 /// Returns `None` if no hardware encoder is available on this machine (tiles mode still works).
 pub fn open_video_encoder(
     codec: WireVideoCodec,
@@ -13,10 +17,11 @@ pub fn open_video_encoder(
     height: u32,
     fps: u32,
     bitrate_bps: u64,
+    sink: Option<VideoOutputSink>,
 ) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
-        return match macos_vt::VtEncoder::open(codec, width, height, fps, bitrate_bps) {
+        return match macos_vt::VtEncoder::open(codec, width, height, fps, bitrate_bps, sink) {
             Ok(e) => {
                 log::info!("VideoToolbox {codec:?} encoder opened ({width}x{height}@{fps})");
                 Some(Box::new(e) as Box<dyn VideoEncoder>)
@@ -29,6 +34,7 @@ pub fn open_video_encoder(
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = sink;
         return match linux_ffmpeg::FfmpegHwEncoder::open(codec, width, height, fps, bitrate_bps) {
             Ok(e) => Some(Box::new(e) as Box<dyn VideoEncoder>),
             Err(err) => {
@@ -39,7 +45,7 @@ pub fn open_video_encoder(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (codec, width, height, fps, bitrate_bps);
+        let _ = (codec, width, height, fps, bitrate_bps, sink);
         None
     }
 }
@@ -47,12 +53,26 @@ pub fn open_video_encoder(
 #[cfg(target_os = "macos")]
 mod macos_vt {
     use super::*;
-    use cranvr_vt::{BitDepth, ChromaLocation, EncodedFrame, Encoder, EncoderConfig, PixelBuffer};
+    use crandesk_proto::now_ns;
+    use cranvr_vt::{
+        BitDepth, ChromaLocation, EncodedFrame, Encoder, EncoderConfig, PixelBuffer, Scaler,
+    };
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
+    use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
     const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
+    /// Proven desktop text crispness floor (~39 dB text quality, matching cranvr desktop.rs).
+    const DEFAULT_MAX_QP: u8 = 18;
+    const RATE_WINDOW: Duration = Duration::from_secs(1);
+    /// Drop max_qp cap when 1-second non-IDR output exceeds 2.5x target bitrate (e.g. full-screen video).
+    const CAP_OFF_HALVES: u64 = 5;
+    /// Re-enable max_qp cap once 1-second output settles below bitrate / 8.
+    const CAP_BACK_DIV: u64 = 8;
+    const SWAP_GAP: Duration = Duration::from_secs(1);
 
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
@@ -70,14 +90,104 @@ mod macos_vt {
         ) -> i32;
     }
 
+    struct CallbackShared {
+        meta_queue: Mutex<VecDeque<(u64, EncodedVideoMeta)>>,
+        rate_window: Mutex<VecDeque<(Instant, u64)>>,
+        sink: Option<VideoOutputSink>,
+        sync_tx: Option<mpsc::Sender<EncodedFrame>>,
+    }
+
     pub struct VtEncoder {
         codec: WireVideoCodec,
         width: u32,
         height: u32,
+        fps: u32,
+        bitrate_bps: u64,
+        max_qp_value: Option<u8>,
+        ten_bit: bool,
+        capped: bool,
+        cap_changed: Option<Instant>,
         enc: Encoder,
-        rx: Receiver<EncodedFrame>,
+        scaler: Option<Scaler>,
+        shared: Arc<CallbackShared>,
+        sync_rx: Option<Receiver<EncodedFrame>>,
         staging: Vec<u8>,
         started: Instant,
+        last_pres: Option<Duration>,
+        next_submit_id: u64,
+    }
+
+    fn build_session(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u64,
+        max_qp: Option<u8>,
+        ten_bit: bool,
+        shared: Arc<CallbackShared>,
+    ) -> Result<Encoder, String> {
+        let cfg = EncoderConfig {
+            width: width.max(16),
+            height: height.max(16),
+            fps: fps.clamp(1, 240) as f32,
+            bitrate_bps: bitrate_bps.clamp(500_000, 120_000_000),
+            full_range: true,
+            strict_rate: false,
+            // Pure on-demand IDR: zero periodic 2 s bitrate/latency spikes.
+            // Receivers request an IDR immediately on packet loss or session start.
+            key_every: None,
+            max_qp,
+            real_time: true,
+            chroma_location: ChromaLocation::Left,
+            bit_depth: if ten_bit {
+                BitDepth::Ten
+            } else {
+                BitDepth::Eight
+            },
+        };
+        Encoder::with_output(&cfg, move |encoded| {
+            let now = Instant::now();
+            if !encoded.is_idr {
+                let mut rw = shared.rate_window.lock();
+                rw.push_back((now, encoded.data.len() as u64));
+                while rw
+                    .front()
+                    .is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW)
+                {
+                    rw.pop_front();
+                }
+            }
+            if let Some(ref sink) = shared.sink {
+                let meta = {
+                    let mut q = shared.meta_queue.lock();
+                    if let Some(pos) = q.iter().position(|(id, _)| *id == encoded.timestamp_ns) {
+                        q.remove(pos).map(|(_, m)| m)
+                    } else {
+                        q.pop_front().map(|(_, m)| m)
+                    }
+                };
+                if let Some(meta) = meta {
+                    let t_encode_ns = now_ns();
+                    // Zero-copy move of P-frame NALs; prepend VPS/SPS/PPS only on IDR frames.
+                    let au = if let Some(mut cfg_nals) = encoded.config_nals {
+                        cfg_nals.reserve(encoded.data.len());
+                        cfg_nals.extend_from_slice(&encoded.data);
+                        cfg_nals
+                    } else {
+                        encoded.data
+                    };
+                    sink(EncodedVideoUnit {
+                        au,
+                        is_key: encoded.is_idr,
+                        t_encode_ns,
+                        meta,
+                    });
+                }
+            } else if let Some(ref tx) = shared.sync_tx {
+                let _ = tx.send(encoded);
+            }
+        })
+        .map_err(|e| format!("VideoToolbox encoder init: {e}"))
     }
 
     impl VtEncoder {
@@ -87,36 +197,182 @@ mod macos_vt {
             height: u32,
             fps: u32,
             bitrate_bps: u64,
+            sink: Option<VideoOutputSink>,
         ) -> Result<Self, String> {
             // `cranvr-vt` encodes HEVC Main/Main10 with VideoToolbox low-latency tuning.
             if codec != WireVideoCodec::Hevc {
                 return Err("macOS cranvr-vt encoder is HEVC-only".into());
             }
-            let (tx, rx) = mpsc::channel();
-            let cfg = EncoderConfig {
-                width: width.max(16),
-                height: height.max(16),
-                fps: fps.clamp(1, 240) as f32,
-                bitrate_bps: bitrate_bps.clamp(500_000, 120_000_000),
-                full_range: true,
-                strict_rate: false,
-                key_every: Some(Duration::from_secs(2)),
-                max_qp: Some(22),
-                real_time: true,
-                chroma_location: ChromaLocation::Left,
-                bit_depth: BitDepth::Eight,
+            let max_qp_value = match std::env::var("CRANDESK_MAX_QP")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+            {
+                Some(0) => None,
+                Some(v) => Some(v.clamp(10, 42)),
+                None => Some(DEFAULT_MAX_QP),
             };
-            let enc = Encoder::new(&cfg, tx)
-                .map_err(|e| format!("VideoToolbox encoder init: {e}"))?;
+            let ten_bit = std::env::var("CRANDESK_HEVC_10BIT").is_ok_and(|v| v == "1");
+            let (sync_tx, sync_rx) = if sink.is_none() {
+                let (tx, rx) = mpsc::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let shared = Arc::new(CallbackShared {
+                meta_queue: Mutex::new(VecDeque::with_capacity(8)),
+                rate_window: Mutex::new(VecDeque::with_capacity(128)),
+                sink,
+                sync_tx,
+            });
+            let capped = max_qp_value.is_some();
+            let enc = build_session(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                max_qp_value,
+                ten_bit,
+                shared.clone(),
+            )?;
             Ok(Self {
                 codec,
                 width,
                 height,
+                fps,
+                bitrate_bps,
+                max_qp_value,
+                ten_bit,
+                capped,
+                cap_changed: None,
                 enc,
-                rx,
+                scaler: None,
+                shared,
+                sync_rx,
                 staging: Vec::new(),
                 started: Instant::now(),
+                last_pres: None,
+                next_submit_id: 1,
             })
+        }
+
+        fn maybe_adapt_qp_cap(&mut self) -> bool {
+            let Some(qp_val) = self.max_qp_value else {
+                return false;
+            };
+            let now = Instant::now();
+            if self
+                .cap_changed
+                .is_some_and(|at| now.duration_since(at) < SWAP_GAP)
+            {
+                return false;
+            }
+            let last_second: u64 = {
+                let mut rw = self.shared.rate_window.lock();
+                while rw
+                    .front()
+                    .is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW)
+                {
+                    rw.pop_front();
+                }
+                rw.iter().map(|(_, b)| *b).sum()
+            };
+            let budget = self.bitrate_bps / 8;
+            let want_cap = if self.capped {
+                last_second <= budget.saturating_mul(CAP_OFF_HALVES) / 2
+            } else {
+                last_second < budget / CAP_BACK_DIV
+            };
+            if want_cap == self.capped {
+                return false;
+            }
+            let next_qp = want_cap.then_some(qp_val);
+            match build_session(
+                self.width,
+                self.height,
+                self.fps,
+                self.bitrate_bps,
+                next_qp,
+                self.ten_bit,
+                self.shared.clone(),
+            ) {
+                Ok(new_enc) => {
+                    log::info!(
+                        "VideoToolbox adaptive QP cap -> {} (1s bytes={:.1} MB)",
+                        if want_cap { "ON" } else { "OFF" },
+                        last_second as f64 / (1024.0 * 1024.0)
+                    );
+                    self.enc = new_enc;
+                    self.capped = want_cap;
+                    self.cap_changed = Some(now);
+                    self.shared.meta_queue.lock().clear();
+                    true
+                }
+                Err(e) => {
+                    log::warn!("VideoToolbox adaptive QP swap failed: {e}");
+                    false
+                }
+            }
+        }
+
+        fn next_presentation(&mut self) -> Duration {
+            let elapsed = self.started.elapsed();
+            let pres = self
+                .last_pres
+                .map_or(elapsed, |last| elapsed.max(last + Duration::from_micros(1)));
+            self.last_pres = Some(pres);
+            pres
+        }
+
+        fn prepare_pixel_buffer(
+            &mut self,
+            frame: &CapturedFrame,
+        ) -> Result<PixelBuffer, String> {
+            if let Some(ref pb) = frame.native_pb {
+                if pb.width() as u32 == self.width && pb.height() as u32 == self.height {
+                    return Ok(pb.clone());
+                }
+                // Downscale using VTPixelTransferSession (kVTDownsamplingMode_Average): keeps
+                // ~81% 12pt text contrast vs ScreenCaptureKit's blurry 23%.
+                if self.scaler.is_none() {
+                    self.scaler = Some(Scaler::new()?);
+                }
+                let dst = self
+                    .enc
+                    .pixel_buffer()
+                    .ok_or_else(|| "VideoToolbox encoder has no pixel buffer pool".to_string())?;
+                self.scaler.as_ref().unwrap().scale(pb, &dst)?;
+                return Ok(dst);
+            }
+            if frame.width != self.width || frame.height != self.height {
+                return Err("frame size changed".into());
+            }
+            let row_bytes = frame.width as usize * 4;
+            let needed = row_bytes * frame.height as usize;
+            self.staging.resize(needed, 0);
+            for y in 0..frame.height as usize {
+                let s = y * frame.stride;
+                let d = y * row_bytes;
+                self.staging[d..d + row_bytes].copy_from_slice(&frame.pixels[s..s + row_bytes]);
+            }
+            let mut pb_raw: *mut c_void = std::ptr::null_mut();
+            let status = unsafe {
+                CVPixelBufferCreateWithBytes(
+                    std::ptr::null(),
+                    frame.width as usize,
+                    frame.height as usize,
+                    K_CV_PIXEL_FORMAT_32BGRA,
+                    self.staging.as_mut_ptr() as *mut c_void,
+                    row_bytes,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut pb_raw,
+                )
+            };
+            if status != 0 || pb_raw.is_null() {
+                return Err(format!("CVPixelBufferCreateWithBytes failed: {status}"));
+            }
+            Ok(unsafe { PixelBuffer::adopt_raw(pb_raw as _) })
         }
     }
 
@@ -125,64 +381,82 @@ mod macos_vt {
             self.codec
         }
 
+        fn in_flight(&self) -> usize {
+            self.enc.in_flight()
+        }
+
+        fn submit_async(
+            &mut self,
+            frame: &CapturedFrame,
+            force_keyframe: bool,
+            meta: EncodedVideoMeta,
+            _sink: &VideoOutputSink,
+        ) -> Result<bool, String> {
+            let (tw, th) = frame.stream_size();
+            if tw != self.width || th != self.height {
+                return Err("frame size changed".into());
+            }
+            // Allow up to 2 frames overlapping in VideoToolbox for lower per-frame encode time
+            // without ever letting an encoder queue build up.
+            if !force_keyframe && self.enc.in_flight() >= 2 {
+                return Ok(false);
+            }
+            let swapped = self.maybe_adapt_qp_cap();
+            let key = force_keyframe || swapped;
+            let pb = self.prepare_pixel_buffer(frame)?;
+            let pres = self.next_presentation();
+            let submit_id = self.next_submit_id;
+            self.next_submit_id = self.next_submit_id.wrapping_add(1).max(1);
+            {
+                let mut q = self.shared.meta_queue.lock();
+                if q.len() >= 16 {
+                    q.pop_front();
+                }
+                q.push_back((submit_id, meta));
+            }
+            if let Err(e) = self.enc.encode(&pb, pres, submit_id, key) {
+                let mut q = self.shared.meta_queue.lock();
+                if let Some(pos) = q.iter().position(|(id, _)| *id == submit_id) {
+                    q.remove(pos);
+                }
+                return Err(format!("VT encode: {e}"));
+            }
+            Ok(true)
+        }
+
         fn encode(
             &mut self,
             frame: &CapturedFrame,
             force_keyframe: bool,
         ) -> Result<Option<(Vec<u8>, bool)>, String> {
-            if frame.width != self.width || frame.height != self.height {
+            let (tw, th) = frame.stream_size();
+            if tw != self.width || th != self.height {
                 return Err("frame size changed".into());
             }
-            let pres = self.started.elapsed();
-            if let Some(ref pb) = frame.native_pb {
-                // Zero-copy IOSurface -> VideoToolbox hardware encode (skips ~30 MB/frame CPU memcpy).
-                self.enc
-                    .encode(pb, pres, frame.t_capture_ns, force_keyframe)
-                    .map_err(|e| format!("VT encode: {e}"))?;
-            } else {
-                let row_bytes = frame.width as usize * 4;
-                let needed = row_bytes * frame.height as usize;
-                self.staging.resize(needed, 0);
-                for y in 0..frame.height as usize {
-                    let s = y * frame.stride;
-                    let d = y * row_bytes;
-                    self.staging[d..d + row_bytes].copy_from_slice(&frame.pixels[s..s + row_bytes]);
-                }
-                let mut pb_raw: *mut c_void = std::ptr::null_mut();
-                let status = unsafe {
-                    CVPixelBufferCreateWithBytes(
-                        std::ptr::null(),
-                        frame.width as usize,
-                        frame.height as usize,
-                        K_CV_PIXEL_FORMAT_32BGRA,
-                        self.staging.as_mut_ptr() as *mut c_void,
-                        row_bytes,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        &mut pb_raw,
-                    )
-                };
-                if status != 0 || pb_raw.is_null() {
-                    return Err(format!("CVPixelBufferCreateWithBytes failed: {status}"));
-                }
-                let pb = unsafe { PixelBuffer::adopt_raw(pb_raw as _) };
-                self.enc
-                    .encode(&pb, pres, frame.t_capture_ns, force_keyframe)
-                    .map_err(|e| format!("VT encode: {e}"))?;
-            }
+            let swapped = self.maybe_adapt_qp_cap();
+            let key = force_keyframe || swapped;
+            let pb = self.prepare_pixel_buffer(frame)?;
+            let pres = self.next_presentation();
+            let submit_id = self.next_submit_id;
+            self.next_submit_id = self.next_submit_id.wrapping_add(1).max(1);
+            self.enc
+                .encode(&pb, pres, submit_id, key)
+                .map_err(|e| format!("VT encode: {e}"))?;
 
-            let encoded = match self.rx.recv_timeout(Duration::from_millis(25)) {
+            let Some(ref rx) = self.sync_rx else {
+                return Ok(None);
+            };
+            let encoded = match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(e) => e,
                 Err(_) => return Ok(None),
             };
-            let mut annex_b = Vec::with_capacity(
-                encoded.config_nals.as_ref().map_or(0, Vec::len) + encoded.data.len(),
-            );
-            if let Some(cfg) = encoded.config_nals {
-                annex_b.extend_from_slice(&cfg);
-            }
-            annex_b.extend_from_slice(&encoded.data);
+            let annex_b = if let Some(mut cfg) = encoded.config_nals {
+                cfg.reserve(encoded.data.len());
+                cfg.extend_from_slice(&encoded.data);
+                cfg
+            } else {
+                encoded.data
+            };
             Ok(Some((annex_b, encoded.is_idr)))
         }
     }
@@ -191,19 +465,27 @@ mod macos_vt {
 #[cfg(target_os = "linux")]
 mod linux_ffmpeg {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::path::Path;
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
     use std::time::Duration;
 
-    /// Zero-latency hardware encoder subprocess auto-selecting NVENC (NVIDIA) or VA-API (Intel/AMD).
+    /// Zero-latency hardware encoder subprocess auto-selecting NVENC (NVIDIA) or VA-API (Intel/AMD),
+    /// using GPU color conversion (`scale_vaapi`) + AUD-delimited Access Unit framing.
     pub struct FfmpegHwEncoder {
+        backend: &'static str,
         codec: WireVideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u64,
         child: Child,
         stdin: ChildStdin,
         rx: Receiver<Vec<u8>>,
         pending: Vec<u8>,
+        frames_sent: u64,
     }
 
     impl FfmpegHwEncoder {
@@ -214,28 +496,51 @@ mod linux_ffmpeg {
             fps: u32,
             bitrate_bps: u64,
         ) -> Result<Self, String> {
-            let candidates: &[&str] = match codec {
-                WireVideoCodec::H264 => &["nvenc", "vaapi"],
-                WireVideoCodec::Hevc => &["nvenc", "vaapi"],
-            };
-            let mut last_err = String::from("no hardware encoder available");
+            let mut candidates: Vec<&'static str> = Vec::with_capacity(3);
+            // Only attempt NVENC when an NVIDIA GPU device node is actually present; otherwise
+            // ffmpeg stays alive until frame 1 and then dies with Broken pipe on Intel/AMD hosts.
+            if Path::new("/dev/nvidia0").exists() {
+                candidates.push("nvenc");
+            }
+            if Path::new("/dev/dri/renderD128").exists() {
+                candidates.push("vaapi_lp");
+                candidates.push("vaapi");
+            }
+            let mut last_err = String::from("no hardware encoder device found");
             for backend in candidates {
-                match spawn_ffmpeg(*backend, codec, width, height, fps, bitrate_bps) {
+                match spawn_ffmpeg(backend, codec, width, height, fps, bitrate_bps) {
                     Ok(enc) => {
-                        log::info!("hardware encoder started: {backend} ({codec:?} {width}x{height}@{fps})");
+                        log::info!(
+                            "hardware encoder started: {backend} ({codec:?} {width}x{height}@{fps})"
+                        );
                         return Ok(enc);
                     }
                     Err(e) => {
+                        log::warn!("Linux HW encoder candidate {backend} failed: {e}");
                         last_err = format!("{backend}: {e}");
                     }
                 }
             }
             Err(last_err)
         }
+
+        fn reopen_for_keyframe(&mut self) -> Result<(), String> {
+            let fresh = spawn_ffmpeg(
+                self.backend,
+                self.codec,
+                self.width,
+                self.height,
+                self.fps,
+                self.bitrate_bps,
+            )?;
+            // Replacing `*self` cleanly invokes `Drop` on the old child process.
+            *self = fresh;
+            Ok(())
+        }
     }
 
     fn spawn_ffmpeg(
-        backend: &str,
+        backend: &'static str,
         codec: WireVideoCodec,
         width: u32,
         height: u32,
@@ -250,8 +555,12 @@ mod linux_ffmpeg {
             "-hide_banner",
             "-loglevel",
             "error",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-fflags",
-            "nobuffer",
+            "+nobuffer+genpts",
             "-flags",
             "low_delay",
             "-f",
@@ -260,40 +569,66 @@ mod linux_ffmpeg {
             "bgr0",
             "-s",
             &size,
-            "-r",
+            "-framerate",
             &fps_s,
             "-i",
             "pipe:0",
+            "-fps_mode",
+            "passthrough",
         ]);
+        // NOTE: Do NOT pass `-aud 1` to Intel VA-API HEVC: iHD/FFmpeg writes a corrupted
+        // `00 00 03 00 01 46` emulation-prevention byte sequence before P-frame AUDs!
         match (backend, codec) {
             ("nvenc", WireVideoCodec::H264) => {
                 cmd.args([
                     "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
-                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "120",
-                    "-rc", "cbr", "-b:v", &br_s, "-f", "h264", "pipe:1",
+                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
+                    "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
                 ]);
             }
             ("nvenc", WireVideoCodec::Hevc) => {
                 cmd.args([
                     "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
-                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "120",
-                    "-rc", "cbr", "-b:v", &br_s, "-f", "hevc", "pipe:1",
+                    "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
+                    "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
+                ]);
+            }
+            ("vaapi_lp", WireVideoCodec::H264) => {
+                cmd.args([
+                    "-vaapi_device", "/dev/dri/renderD128",
+                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-c:v", "h264_vaapi", "-low_power", "1", "-compression_level", "7",
+                    "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
+                ]);
+            }
+            ("vaapi_lp", WireVideoCodec::Hevc) => {
+                cmd.args([
+                    "-vaapi_device", "/dev/dri/renderD128",
+                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-c:v", "hevc_vaapi", "-low_power", "1", "-compression_level", "7",
+                    "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
                 ]);
             }
             ("vaapi", WireVideoCodec::H264) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=nv12,hwupload",
-                    "-c:v", "h264_vaapi", "-bf", "0", "-g", "120",
-                    "-low_power", "1", "-b:v", &br_s, "-f", "h264", "pipe:1",
+                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-c:v", "h264_vaapi", "-compression_level", "7",
+                    "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1",
                 ]);
             }
             ("vaapi", WireVideoCodec::Hevc) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=nv12,hwupload",
-                    "-c:v", "hevc_vaapi", "-bf", "0", "-g", "120",
-                    "-low_power", "1", "-b:v", &br_s, "-f", "hevc", "pipe:1",
+                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-c:v", "hevc_vaapi", "-compression_level", "7",
+                    "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
+                    "-flush_packets", "1", "-avioflags", "direct", "-f", "hevc", "pipe:1",
                 ]);
             }
             _ => return Err("unsupported backend".into()),
@@ -306,6 +641,17 @@ mod linux_ffmpeg {
             .map_err(|e| format!("spawn ffmpeg: {e}"))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        if let Some(stderr) = child.stderr.take() {
+            let _ = thread::Builder::new()
+                .name("crandesk-ffmpeg-err".into())
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        if !line.trim().is_empty() {
+                            log::warn!("ffmpeg({backend}): {line}");
+                        }
+                    }
+                });
+        }
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         thread::Builder::new()
             .name("crandesk-ffmpeg-rx".into())
@@ -322,18 +668,23 @@ mod linux_ffmpeg {
             })
             .map_err(|e| format!("spawn reader: {e}"))?;
 
-        // Wait briefly to detect immediate init failure (e.g. no NVIDIA GPU on Intel host).
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(50));
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("ffmpeg exited early: {status}"));
         }
 
         Ok(FfmpegHwEncoder {
+            backend,
             codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
             child,
             stdin,
             rx,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(128 * 1024),
+            frames_sent: 0,
         })
     }
 
@@ -344,16 +695,8 @@ mod linux_ffmpeg {
         }
     }
 
-    impl VideoEncoder for FfmpegHwEncoder {
-        fn codec(&self) -> WireVideoCodec {
-            self.codec
-        }
-
-        fn encode(
-            &mut self,
-            frame: &CapturedFrame,
-            _force_keyframe: bool,
-        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+    impl FfmpegHwEncoder {
+        fn write_frame(&mut self, frame: &CapturedFrame) -> Result<(), String> {
             let row_bytes = frame.width as usize * 4;
             if frame.stride == row_bytes {
                 self.stdin
@@ -367,21 +710,56 @@ mod linux_ffmpeg {
                         .map_err(|e| format!("ffmpeg write: {e}"))?;
                 }
             }
-            let _ = self.stdin.flush();
+            self.stdin.flush().map_err(|e| format!("ffmpeg flush: {e}"))
+        }
+    }
 
-            self.pending.clear();
-            match self.rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(chunk) => self.pending.extend_from_slice(&chunk),
-                Err(_) => return Ok(None),
+    impl VideoEncoder for FfmpegHwEncoder {
+        fn codec(&self) -> WireVideoCodec {
+            self.codec
+        }
+
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force_keyframe: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            if frame.width != self.width || frame.height != self.height {
+                return Err("frame size changed".into());
             }
-            while let Ok(more) = self.rx.try_recv() {
-                self.pending.extend_from_slice(&more);
+            if force_keyframe && self.frames_sent > 0 {
+                self.reopen_for_keyframe()?;
+            }
+            self.write_frame(frame)?;
+
+            // FFmpeg's rawvideo + VA-API filtergraph holds 1 frame on cold start before emitting
+            // the first IDR; prime it with a duplicate frame on frame 0 so static desktops deliver
+            // the initial IDR immediately instead of stalling until desktop motion occurs.
+            let first_chunk = match self.rx.recv_timeout(Duration::from_millis(35)) {
+                Ok(chunk) => Some(chunk),
+                Err(_) if self.frames_sent == 0 => {
+                    self.write_frame(frame)?;
+                    self.rx.recv_timeout(Duration::from_millis(80)).ok()
+                }
+                Err(_) => None,
+            };
+            let Some(chunk) = first_chunk else {
+                return Ok(None);
+            };
+            self.pending.extend_from_slice(&chunk);
+            loop {
+                match self.rx.recv_timeout(Duration::from_micros(1200)) {
+                    Ok(more) => self.pending.extend_from_slice(&more),
+                    Err(_) => break,
+                }
             }
             if self.pending.is_empty() {
                 return Ok(None);
             }
-            let keyframe = contains_key_nal(&self.pending, self.codec);
-            Ok(Some((self.pending.clone(), keyframe)))
+            let au = std::mem::take(&mut self.pending);
+            self.frames_sent += 1;
+            let keyframe = contains_key_nal(&au, self.codec);
+            Ok(Some((au, keyframe)))
         }
     }
 
