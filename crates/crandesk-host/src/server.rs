@@ -555,34 +555,66 @@ fn serve_session(
                         key_ctrl.store(true, Ordering::Release);
                     }
                     Ok(ControlMsg::RequestClipboard) => {
+                        let t0 = Instant::now();
                         match crate::clipboard::read_clipboard() {
                             Some(crate::clipboard::ClipboardPayload::ImagePng(png)) => {
+                                log::info!(
+                                    "clipboard read PNG ({} bytes) in {:.2} ms",
+                                    png.len(),
+                                    t0.elapsed().as_secs_f32() * 1000.0
+                                );
                                 let _ = ctrl_tx_rx.lock().send(&ControlMsg::ClipboardImage {
                                     seq: now_ns(),
                                     png,
                                 });
                             }
                             Some(crate::clipboard::ClipboardPayload::Text(text)) => {
+                                log::info!(
+                                    "clipboard read text ({} bytes) in {:.2} ms",
+                                    text.len(),
+                                    t0.elapsed().as_secs_f32() * 1000.0
+                                );
                                 let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
                                     seq: now_ns(),
                                     text,
                                 });
                             }
-                            None => {}
+                            None => {
+                                log::info!(
+                                    "clipboard read empty in {:.2} ms",
+                                    t0.elapsed().as_secs_f32() * 1000.0
+                                );
+                            }
                         }
                     }
                     Ok(ControlMsg::Clipboard { text, .. }) => {
                         if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            crate::clipboard::write_clipboard_text(&text);
-                            thread::sleep(Duration::from_millis(25));
-                            paste_ctrl.store(true, Ordering::Release);
+                            let t0 = Instant::now();
+                            let ok = crate::clipboard::write_clipboard_text(&text);
+                            log::info!(
+                                "clipboard write text ({} bytes, ok={ok}) in {:.2} ms",
+                                text.len(),
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
+                            if ok {
+                                thread::sleep(Duration::from_millis(10));
+                                paste_ctrl.store(true, Ordering::Release);
+                            }
                         }
                     }
                     Ok(ControlMsg::ClipboardImage { png, .. }) => {
                         if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            crate::clipboard::write_clipboard_png(&png);
-                            thread::sleep(Duration::from_millis(35));
-                            paste_ctrl.store(true, Ordering::Release);
+                            let t0 = Instant::now();
+                            let ok = crate::clipboard::write_clipboard_png(&png);
+                            log::info!(
+                                "clipboard write PNG ({} bytes, ok={ok}) in {:.2} ms",
+                                png.len(),
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
+                            if ok {
+                                thread::sleep(Duration::from_millis(10));
+                                paste_ctrl.store(true, Ordering::Release);
+                            }
                         }
                     }
                     Ok(ControlMsg::ReliableInput { seq, .. }) => {

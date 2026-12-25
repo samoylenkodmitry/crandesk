@@ -420,6 +420,7 @@ impl DeskUiHost for AppController {
             .name("crandesk-paste".into())
             .spawn(move || {
                 // Read clipboard completely off the UI thread so large images never freeze the app.
+                let t0 = std::time::Instant::now();
                 let payload = if let Some(png) = crate::ios_clip::read_png() {
                     Some(crandesk_host::clipboard::ClipboardPayload::ImagePng(png))
                 } else {
@@ -427,6 +428,7 @@ impl DeskUiHost for AppController {
                         (!text.is_empty()).then_some(crandesk_host::clipboard::ClipboardPayload::Text(text))
                     })
                 };
+                let read_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 let Some(payload) = payload else {
                     shared.lock().status_line = "Clipboard is empty.".into();
                     return;
@@ -442,12 +444,22 @@ impl DeskUiHost for AppController {
                                 return;
                             }
                             let kb = png.len().div_ceil(1024);
+                            let len = png.len();
                             s.send_clipboard_image(png);
+                            log::info!(
+                                "paste sent PNG ({len} bytes, read {read_ms:.2} ms, total {:.2} ms)",
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
                             shared.lock().status_line = format!("Pasted {kb} KB image to host.");
                         }
                         crandesk_host::clipboard::ClipboardPayload::Text(t) => {
                             let chars = t.chars().count();
+                            let bytes = t.len();
                             s.send_clipboard_paste(t);
+                            log::info!(
+                                "paste sent text ({bytes} bytes, read {read_ms:.2} ms, total {:.2} ms)",
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
                             shared.lock().status_line = format!("Pasted {chars} chars to host.");
                         }
                     }
