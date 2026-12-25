@@ -179,6 +179,8 @@ impl ScreenCapturer for SyntheticCapturer {
             stride,
             is_bgra: true,
             pixels: self.pixels.clone(),
+            #[cfg(target_os = "macos")]
+            native_pb: None,
             damage_rects,
             cursor_baked: false,
             t_capture_ns: now_ns(),

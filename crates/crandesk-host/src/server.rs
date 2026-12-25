@@ -485,27 +485,45 @@ fn serve_session(
             continue;
         }
 
-        let Some(frame) = capturer.capture(Duration::from_millis(4))? else {
+        let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
             continue;
         };
         let force = force_key.swap(false, Ordering::AcqRel);
         let ack_seq = last_input_seq.load(Ordering::Acquire);
 
         let want_video = cfg.allow_video && pref_codec != CodecMode::Tiles;
-        let (tiles, dirty_frac) = tile_enc.encode(
-            frame.width,
-            frame.height,
-            frame.stride,
-            frame.is_bgra,
-            &frame.pixels,
-            force,
-            frame.damage_rects.as_deref(),
-        );
+        let zero_copy_hevc = want_video
+            && frame.has_native_pb()
+            && matches!(pref_codec, CodecMode::Hevc | CodecMode::Auto);
 
-        let choice = if want_video {
-            adaptive.choose(pref_codec, dirty_frac, true, true)
+        let (choice, tiles) = if zero_copy_hevc {
+            (StreamChoice::VideoHevc, Vec::new())
+        } else if want_video && matches!(pref_codec, CodecMode::H264 | CodecMode::Hevc) {
+            (
+                if pref_codec == CodecMode::Hevc {
+                    StreamChoice::VideoHevc
+                } else {
+                    StreamChoice::VideoH264
+                },
+                Vec::new(),
+            )
         } else {
-            StreamChoice::Tiles
+            frame.ensure_pixels();
+            let (tiles, dirty_frac) = tile_enc.encode(
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.is_bgra,
+                &frame.pixels,
+                force,
+                frame.damage_rects.as_deref(),
+            );
+            let choice = if want_video {
+                adaptive.choose(pref_codec, dirty_frac, true, true)
+            } else {
+                StreamChoice::Tiles
+            };
+            (choice, tiles)
         };
 
         let mut sent_video = false;

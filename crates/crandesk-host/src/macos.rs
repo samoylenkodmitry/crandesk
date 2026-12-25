@@ -47,9 +47,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
-    fn CVPixelBufferLockBaseAddress(buf: *mut c_void, flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(buf: *mut c_void, flags: u64) -> i32;
-    fn CVPixelBufferGetBaseAddress(buf: *mut c_void) -> *mut u8;
     fn CVPixelBufferGetBytesPerRow(buf: *mut c_void) -> usize;
     fn CVPixelBufferGetWidth(buf: *mut c_void) -> usize;
     fn CVPixelBufferGetHeight(buf: *mut c_void) -> usize;
@@ -81,6 +78,7 @@ unsafe extern "C" {
         virtual_key: u16,
         key_down: bool,
     ) -> *mut c_void;
+    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, chars: *const u16);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CFRelease(cf: *const c_void);
@@ -312,42 +310,51 @@ impl ScreenCapturer for MacCapturer {
 
         let t_capture_ns = now_ns();
         let raw = pb.raw() as *mut c_void;
-        unsafe {
-            // kCVPixelBufferLock_ReadOnly = 1
-            if CVPixelBufferLockBaseAddress(raw, 1) != 0 {
-                return Ok(None);
-            }
-            let base = CVPixelBufferGetBaseAddress(raw);
-            let stride = CVPixelBufferGetBytesPerRow(raw);
-            let w = CVPixelBufferGetWidth(raw) as u32;
-            let h = CVPixelBufferGetHeight(raw) as u32;
-            let len = stride * h as usize;
-            let pixels = if !base.is_null() && len > 0 {
-                std::slice::from_raw_parts(base, len).to_vec()
-            } else {
-                CVPixelBufferUnlockBaseAddress(raw, 1);
-                return Ok(None);
-            };
-            CVPixelBufferUnlockBaseAddress(raw, 1);
-            Ok(Some(CapturedFrame {
-                width: w,
-                height: h,
-                stride,
-                is_bgra: true,
-                pixels,
-                damage_rects: None,
-                cursor_baked: false,
-                t_capture_ns,
-            }))
+        let (stride, w, h) = unsafe {
+            (
+                CVPixelBufferGetBytesPerRow(raw),
+                CVPixelBufferGetWidth(raw) as u32,
+                CVPixelBufferGetHeight(raw) as u32,
+            )
+        };
+        if w == 0 || h == 0 || stride == 0 {
+            return Ok(None);
         }
+        // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`.
+        // CPU `pixels` are only materialized lazily when lossless Tile mode is selected.
+        Ok(Some(CapturedFrame {
+            width: w,
+            height: h,
+            stride,
+            is_bgra: true,
+            pixels: Vec::new(),
+            native_pb: Some(pb),
+            damage_rects: None,
+            cursor_baked: false,
+            t_capture_ns,
+        }))
     }
 }
 
-pub struct MacInput;
+pub struct MacInput {
+    pressed_mask: u8,
+}
 
 impl MacInput {
     pub fn new() -> Self {
-        Self
+        Self { pressed_mask: 0 }
+    }
+
+    fn move_event_kind(&self) -> (u32, u32) {
+        if self.pressed_mask & 1 != 0 {
+            (6, 0) // kCGEventLeftMouseDragged
+        } else if self.pressed_mask & 2 != 0 {
+            (7, 1) // kCGEventRightMouseDragged
+        } else if self.pressed_mask & 4 != 0 {
+            (27, 2) // kCGEventOtherMouseDragged
+        } else {
+            (5, 0) // kCGEventMouseMoved
+        }
     }
 }
 
@@ -369,19 +376,21 @@ impl InputInjector for MacInput {
         unsafe {
             match action {
                 InputAction::PointerMoveAbs { x, y } => {
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), 5, to_pt(*x, *y), 0);
+                    let (kind, btn) = self.move_event_kind();
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, to_pt(*x, *y), btn);
                     if !ev.is_null() {
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }
                 }
                 InputAction::PointerMoveRel { dx, dy } => {
+                    let (kind, btn) = self.move_event_kind();
                     let cur = current_cursor_pt();
                     let pt = CGPoint {
                         x: (cur.x + *dx as f64).clamp(bounds.origin.x, bounds.origin.x + w),
                         y: (cur.y + *dy as f64).clamp(bounds.origin.y, bounds.origin.y + h),
                     };
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), 5, pt, 0);
+                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, pt, btn);
                     if !ev.is_null() {
                         CGEventPost(0, ev);
                         CFRelease(ev);
@@ -393,6 +402,16 @@ impl InputInjector for MacInput {
                     x,
                     y,
                 } => {
+                    let bit = match button {
+                        MouseButton::Left => 1u8,
+                        MouseButton::Right => 2u8,
+                        _ => 4u8,
+                    };
+                    if *pressed {
+                        self.pressed_mask |= bit;
+                    } else {
+                        self.pressed_mask &= !bit;
+                    }
                     let (kind, btn) = match (button, pressed) {
                         (MouseButton::Left, true) => (1, 0),
                         (MouseButton::Left, false) => (2, 0),
@@ -451,7 +470,23 @@ impl InputInjector for MacInput {
                         }
                     }
                 }
-                InputAction::Text { .. } => {}
+                InputAction::Text { text } => {
+                    let utf16: Vec<u16> = text.encode_utf16().collect();
+                    if !utf16.is_empty() {
+                        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+                        if !down.is_null() {
+                            CGEventKeyboardSetUnicodeString(down, utf16.len(), utf16.as_ptr());
+                            CGEventPost(0, down);
+                            CFRelease(down);
+                        }
+                        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                        if !up.is_null() {
+                            CGEventKeyboardSetUnicodeString(up, utf16.len(), utf16.as_ptr());
+                            CGEventPost(0, up);
+                            CFRelease(up);
+                        }
+                    }
+                }
             }
         }
     }
@@ -524,10 +559,14 @@ fn key_to_macos_vk(key: Key) -> Option<u16> {
         Key::Backspace => 51,
         Key::Escape => 53,
         Key::MetaLeft => 55,
+        Key::MetaRight => 54,
         Key::ShiftLeft => 56,
+        Key::ShiftRight => 60,
         Key::CapsLock => 57,
         Key::AltLeft => 58,
+        Key::AltRight => 61,
         Key::ControlLeft => 59,
+        Key::ControlRight => 62,
         Key::Delete => 117,
         Key::Home => 115,
         Key::End => 119,

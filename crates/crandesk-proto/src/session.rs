@@ -179,16 +179,60 @@ fn write_plain_packet(stream: &mut TcpStream, kind: u8, body: &[u8]) -> io::Resu
     Ok(())
 }
 
-/// Configures low-latency socket options (TCP_NODELAY + large UDP buffers).
+/// Configures low-latency socket options (TCP_NODELAY + DSCP EF).
 pub fn tune_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let tos: libc::c_int = 0x10; // IPTOS_LOWDELAY
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &tos as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&tos) as libc::socklen_t,
+            );
+        }
+    }
 }
 
-/// Tunes a UDP socket for low-latency bursts without dropping keyframes.
+/// Tunes a UDP socket for low-latency bursts without dropping keyframes or stalling in Wi-Fi power-save.
 pub fn tune_udp(sock: &UdpSocket) {
     let sock_ref = socket2::SockRef::from(sock);
     let _ = sock_ref.set_send_buffer_size(SOCKET_BUFFER);
     let _ = sock_ref.set_recv_buffer_size(SOCKET_BUFFER);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let tos: libc::c_int = 0xb8; // DSCP EF (Expedited Forwarding) -> WMM AC_VO/AC_VI priority
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &tos as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&tos) as libc::socklen_t,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            const NET_SERVICE_TYPE_VO: libc::c_int = 4; // Interactive Voice low-latency WMM queue
+            let svc = NET_SERVICE_TYPE_VO;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    SO_NET_SERVICE_TYPE,
+                    &svc as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&svc) as libc::socklen_t,
+                );
+            }
+        }
+    }
 }
 
 /// Runs the client side of the X25519 + Ed25519 mutual handshake over `stream`.

@@ -282,7 +282,7 @@ impl DeskUiHost for AppController {
         let sh = self.shared.lock();
         let using_hw_video = sh.video_frames.is_some()
             && matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
-            && sh.last_video_nal.is_some();
+            && sh.has_video_frame;
         DeskUiState {
             self_name: self.self_name.clone(),
             host_running: self.host.lock().is_some(),
@@ -329,7 +329,7 @@ impl DeskUiHost for AppController {
 
     fn video_frames(&self) -> Option<cranpose::DecodedFrames> {
         let sh = self.shared.lock();
-        if sh.last_video_nal.is_none()
+        if !sh.has_video_frame
             || !matches!(sh.active_codec, CodecMode::H264 | CodecMode::Hevc | CodecMode::Auto)
         {
             return None;

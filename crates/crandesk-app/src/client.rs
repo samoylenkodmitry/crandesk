@@ -52,7 +52,7 @@ pub struct ViewerShared {
     pub frame_gen: u64,
     pub cursor_norm: (f32, f32),
     pub cursor_visible: bool,
-    pub last_video_nal: Option<(crandesk_proto::message::WireVideoCodec, bool, Vec<u8>)>,
+    pub has_video_frame: bool,
     pub video_frames: Option<cranpose_services::DecodedFrames>,
 }
 
@@ -71,7 +71,7 @@ impl Default for ViewerShared {
             frame_gen: 0,
             cursor_norm: (0.5, 0.5),
             cursor_visible: false,
-            last_video_nal: None,
+            has_video_frame: false,
             video_frames: None,
         }
     }
@@ -443,7 +443,7 @@ impl ViewerSession {
                                             if let Some(q) = maybe_new_queue {
                                                 sh.video_frames = Some(q);
                                             }
-                                            sh.last_video_nal = Some((hdr.codec, is_key, au));
+                                            sh.has_video_frame = true;
                                             sh.frame_gen += 1;
                                             let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
                                             let dec_ns = t_dec1.saturating_sub(t_dec0);
@@ -458,14 +458,36 @@ impl ViewerSession {
                                             let mut bc = bc_rx.lock();
                                             bc.2 += 1;
                                             let secs = bc.0.elapsed().as_secs_f32();
-                                            if secs >= 0.25 {
-                                                let fps = bc.2 as f32 / secs;
-                                                let mbps = (bc.1 as f32 * 8.0) / (secs * 1_000_000.0);
+                                            if secs >= 0.25 || sh.stats.samples == 1 {
+                                                let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
+                                                let mbps = if secs > 0.001 {
+                                                    (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
+                                                } else {
+                                                    0.0
+                                                };
                                                 sh.stats = h.snapshot(fps, mbps);
-                                                *bc = (Instant::now(), 0, 0);
+                                                if secs >= 0.25 {
+                                                    *bc = (Instant::now(), 0, 0);
+                                                }
                                             }
                                             let min_keep = hdr.frame_seq.saturating_sub(6);
+                                            let before = video_asm.len();
                                             video_asm.retain(|&s, _| s >= min_keep);
+                                            if video_asm.len() < before
+                                                && last_fb.elapsed() > Duration::from_millis(120)
+                                            {
+                                                let fb = Feedback {
+                                                    last_complete_frame: hdr.frame_seq,
+                                                    request_keyframe: true,
+                                                    lost_packets: (before - video_asm.len()) as u16,
+                                                };
+                                                let mut raw = [0u8; FEEDBACK_LEN];
+                                                fb.encode(&mut raw);
+                                                if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                                    let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                                                }
+                                                last_fb = Instant::now();
+                                            }
                                         }
                                     }
                                 }

@@ -20,11 +20,40 @@ pub struct CapturedFrame {
     pub stride: usize,
     pub is_bgra: bool,
     pub pixels: Vec<u8>,
+    /// Native zero-copy GPU pixel buffer on macOS (`IOSurface` from ScreenCaptureKit).
+    #[cfg(target_os = "macos")]
+    pub native_pb: Option<cranvr_vt::PixelBuffer>,
     /// Optional OS-reported dirty rectangles `(x, y, w, h)` (e.g. XDamage).
     pub damage_rects: Option<Vec<(u32, u32, u32, u32)>>,
     /// True when the OS cursor is already composited into `pixels`.
     pub cursor_baked: bool,
     pub t_capture_ns: u64,
+}
+
+impl CapturedFrame {
+    /// Returns true when this frame carries a zero-copy native GPU buffer for hardware encoding.
+    pub fn has_native_pb(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.native_pb.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Materializes CPU `pixels` from the native GPU buffer on demand (only needed for Tile mode).
+    pub fn ensure_pixels(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.pixels.is_empty()
+            && let Some(ref pb) = self.native_pb
+            && let Some(copied) = pb.with_pixels(|data, stride| (stride, data.to_vec()))
+        {
+            self.stride = copied.0;
+            self.pixels = copied.1;
+        }
+    }
 }
 
 /// Newly discovered cursor bitmap referenced by `CursorPos::cursor_id`.

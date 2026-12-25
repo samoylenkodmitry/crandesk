@@ -50,7 +50,7 @@ mod macos_vt {
     use cranvr_vt::{BitDepth, ChromaLocation, EncodedFrame, Encoder, EncoderConfig, PixelBuffer};
     use std::ffi::c_void;
     use std::sync::mpsc::{self, Receiver};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 
@@ -77,7 +77,7 @@ mod macos_vt {
         enc: Encoder,
         rx: Receiver<EncodedFrame>,
         staging: Vec<u8>,
-        frame_idx: u64,
+        started: Instant,
     }
 
     impl VtEncoder {
@@ -100,8 +100,8 @@ mod macos_vt {
                 bitrate_bps: bitrate_bps.clamp(500_000, 120_000_000),
                 full_range: true,
                 strict_rate: false,
-                key_every: Some(Duration::from_secs(4)),
-                max_qp: Some(28),
+                key_every: Some(Duration::from_secs(2)),
+                max_qp: Some(24),
                 real_time: true,
                 chroma_location: ChromaLocation::Left,
                 bit_depth: BitDepth::Eight,
@@ -115,7 +115,7 @@ mod macos_vt {
                 enc,
                 rx,
                 staging: Vec::new(),
-                frame_idx: 0,
+                started: Instant::now(),
             })
         }
     }
@@ -133,40 +133,46 @@ mod macos_vt {
             if frame.width != self.width || frame.height != self.height {
                 return Err("frame size changed".into());
             }
-            let row_bytes = frame.width as usize * 4;
-            let needed = row_bytes * frame.height as usize;
-            self.staging.resize(needed, 0);
-            for y in 0..frame.height as usize {
-                let s = y * frame.stride;
-                let d = y * row_bytes;
-                self.staging[d..d + row_bytes].copy_from_slice(&frame.pixels[s..s + row_bytes]);
+            let pres = self.started.elapsed();
+            if let Some(ref pb) = frame.native_pb {
+                // Zero-copy IOSurface -> VideoToolbox hardware encode (skips ~30 MB/frame CPU memcpy).
+                self.enc
+                    .encode(pb, pres, frame.t_capture_ns, force_keyframe)
+                    .map_err(|e| format!("VT encode: {e}"))?;
+            } else {
+                let row_bytes = frame.width as usize * 4;
+                let needed = row_bytes * frame.height as usize;
+                self.staging.resize(needed, 0);
+                for y in 0..frame.height as usize {
+                    let s = y * frame.stride;
+                    let d = y * row_bytes;
+                    self.staging[d..d + row_bytes].copy_from_slice(&frame.pixels[s..s + row_bytes]);
+                }
+                let mut pb_raw: *mut c_void = std::ptr::null_mut();
+                let status = unsafe {
+                    CVPixelBufferCreateWithBytes(
+                        std::ptr::null(),
+                        frame.width as usize,
+                        frame.height as usize,
+                        K_CV_PIXEL_FORMAT_32BGRA,
+                        self.staging.as_mut_ptr() as *mut c_void,
+                        row_bytes,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        &mut pb_raw,
+                    )
+                };
+                if status != 0 || pb_raw.is_null() {
+                    return Err(format!("CVPixelBufferCreateWithBytes failed: {status}"));
+                }
+                let pb = unsafe { PixelBuffer::adopt_raw(pb_raw as _) };
+                self.enc
+                    .encode(&pb, pres, frame.t_capture_ns, force_keyframe)
+                    .map_err(|e| format!("VT encode: {e}"))?;
             }
-            let mut pb_raw: *mut c_void = std::ptr::null_mut();
-            let status = unsafe {
-                CVPixelBufferCreateWithBytes(
-                    std::ptr::null(),
-                    frame.width as usize,
-                    frame.height as usize,
-                    K_CV_PIXEL_FORMAT_32BGRA,
-                    self.staging.as_mut_ptr() as *mut c_void,
-                    row_bytes,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &mut pb_raw,
-                )
-            };
-            if status != 0 || pb_raw.is_null() {
-                return Err(format!("CVPixelBufferCreateWithBytes failed: {status}"));
-            }
-            let pb = unsafe { PixelBuffer::adopt_raw(pb_raw as _) };
-            self.frame_idx += 1;
-            let pres = Duration::from_nanos(self.frame_idx * 1_000_000_000 / 120);
-            self.enc
-                .encode(&pb, pres, frame.t_capture_ns, force_keyframe)
-                .map_err(|e| format!("VT encode: {e}"))?;
 
-            let encoded = match self.rx.recv_timeout(Duration::from_millis(20)) {
+            let encoded = match self.rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(e) => e,
                 Err(_) => return Ok(None),
             };
@@ -189,7 +195,7 @@ mod linux_ffmpeg {
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Zero-latency hardware encoder subprocess auto-selecting NVENC (NVIDIA) or VA-API (Intel/AMD).
     pub struct FfmpegHwEncoder {
