@@ -61,6 +61,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventCreateMouseEvent(
@@ -83,6 +84,7 @@ unsafe extern "C" {
         key_down: bool,
     ) -> *mut c_void;
     fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, chars: *const u16);
+    fn CGEventSetType(event: *mut c_void, kind: u32);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
@@ -474,18 +476,98 @@ impl ScreenCapturer for MacCapturer {
     }
 }
 
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+
+fn cg_flags(mask: u8) -> u64 {
+    let mut flags = 0u64;
+    if mask & mods::SHIFT != 0 {
+        flags |= 1 << 17;
+    }
+    if mask & mods::CTRL != 0 {
+        flags |= 1 << 18;
+    }
+    if mask & mods::ALT != 0 {
+        flags |= 1 << 19;
+    }
+    if mask & mods::META != 0 {
+        flags |= 1 << 20;
+    }
+    flags
+}
+
+fn modifier_bit(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::ShiftLeft | Key::ShiftRight => mods::SHIFT,
+        Key::ControlLeft | Key::ControlRight => mods::CTRL,
+        Key::AltLeft | Key::AltRight => mods::ALT,
+        Key::MetaLeft | Key::MetaRight => mods::META,
+        _ => return None,
+    })
+}
+
+/// Clears any latched global modifier state in macOS WindowServer so Command/Option/Shift/Ctrl
+/// cannot remain stuck across restarts or disconnects.
+pub fn reset_stuck_modifiers() {
+    unsafe {
+        for vk in [54u16, 55, 56, 58, 59, 60, 61, 62] {
+            let up = CGEventCreateKeyboardEvent(std::ptr::null(), vk, false);
+            if !up.is_null() {
+                CGEventSetFlags(up, 0);
+                CGEventPost(0, up);
+                CFRelease(up);
+            }
+            let fc = CGEventCreateKeyboardEvent(std::ptr::null(), vk, false);
+            if !fc.is_null() {
+                CGEventSetType(fc, K_CG_EVENT_FLAGS_CHANGED);
+                CGEventSetFlags(fc, 0);
+                CGEventPost(0, fc);
+                CFRelease(fc);
+            }
+        }
+    }
+}
+
 pub struct MacInput {
+    source: *mut c_void,
     pressed_mask: u8,
+    held_mods: u8,
     click_state: i64,
     last_click: Option<(MouseButton, CGPoint, Instant)>,
 }
 
+// SAFETY: `source` is an opaque CoreFoundation `CGEventSourceRef` created once and owned
+// exclusively by this `MacInput` instance (moved onto the single host UDP/input thread).
+unsafe impl Send for MacInput {}
+
 impl MacInput {
     pub fn new() -> Self {
-        Self {
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+        let mut inp = Self {
+            source,
             pressed_mask: 0,
+            held_mods: 0,
             click_state: 1,
             last_click: None,
+        };
+        inp.reset_all_modifiers();
+        inp
+    }
+
+    fn reset_all_modifiers(&mut self) {
+        self.held_mods = 0;
+        reset_stuck_modifiers();
+    }
+
+    fn post_modifier_flags_changed(&self, vk: u16, pressed: bool) {
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(self.source, vk, pressed);
+            if !ev.is_null() {
+                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                CGEventSetFlags(ev, cg_flags(self.held_mods));
+                CGEventPost(0, ev);
+                CFRelease(ev);
+            }
         }
     }
 
@@ -520,6 +602,34 @@ impl MacInput {
     }
 }
 
+impl Drop for MacInput {
+    fn drop(&mut self) {
+        self.reset_all_modifiers();
+        if self.pressed_mask != 0 {
+            let pt = current_cursor_pt();
+            unsafe {
+                for (bit, kind, btn) in [(1u8, 2u32, 0u32), (2, 4, 1), (4, 26, 2)] {
+                    if self.pressed_mask & bit != 0 {
+                        let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
+                        if !ev.is_null() {
+                            CGEventSetFlags(ev, 0);
+                            CGEventPost(0, ev);
+                            CFRelease(ev);
+                        }
+                    }
+                }
+            }
+            self.pressed_mask = 0;
+        }
+        if !self.source.is_null() {
+            unsafe {
+                CFRelease(self.source);
+            }
+            self.source = std::ptr::null_mut();
+        }
+    }
+}
+
 impl Default for MacInput {
     fn default() -> Self {
         Self::new()
@@ -535,12 +645,14 @@ impl InputInjector for MacInput {
             x: bounds.origin.x + nx.clamp(0.0, 1.0) as f64 * w,
             y: bounds.origin.y + ny.clamp(0.0, 1.0) as f64 * h,
         };
+        let active_flags = cg_flags(self.held_mods);
         unsafe {
             match action {
                 InputAction::PointerMoveAbs { x, y } => {
                     let (kind, btn) = self.move_event_kind();
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, to_pt(*x, *y), btn);
+                    let ev = CGEventCreateMouseEvent(self.source, kind, to_pt(*x, *y), btn);
                     if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
@@ -564,8 +676,9 @@ impl InputInjector for MacInput {
                         x: (cur.x + *dx as f64).clamp(bounds.origin.x, bounds.origin.x + w),
                         y: (cur.y + *dy as f64).clamp(bounds.origin.y, bounds.origin.y + h),
                     };
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, pt, btn);
+                    let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
@@ -616,8 +729,9 @@ impl InputInjector for MacInput {
                         (MouseButton::Forward, true) => (25, 4),
                         (MouseButton::Forward, false) => (26, 4),
                     };
-                    let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, pt, btn);
+                    let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
                         CGEventPost(0, ev);
@@ -627,7 +741,7 @@ impl InputInjector for MacInput {
                 InputAction::Scroll { dx, dy } => {
                     // kCGScrollEventUnitPixel = 0
                     let ev = CGEventCreateScrollWheelEvent2(
-                        std::ptr::null(),
+                        self.source,
                         0,
                         2,
                         *dy as i32,
@@ -635,6 +749,7 @@ impl InputInjector for MacInput {
                         0,
                     );
                     if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
                         CGEventPost(0, ev);
                         CFRelease(ev);
                     }
@@ -645,38 +760,51 @@ impl InputInjector for MacInput {
                     modifiers,
                 } => {
                     if let Some(vk) = key_to_macos_vk(*key) {
-                        let ev = CGEventCreateKeyboardEvent(std::ptr::null(), vk, *pressed);
-                        if !ev.is_null() {
-                            let mut flags = 0u64;
-                            if modifiers & mods::SHIFT != 0 {
-                                flags |= 1 << 17;
+                        if let Some(bit) = modifier_bit(*key) {
+                            if *pressed {
+                                self.held_mods |= bit;
+                            } else {
+                                self.held_mods &= !bit;
                             }
-                            if modifiers & mods::CTRL != 0 {
-                                flags |= 1 << 18;
+                            self.post_modifier_flags_changed(vk, *pressed);
+                        } else {
+                            // Reconcile any stale held modifier not present in client's authoritative bitmask.
+                            let stale = self.held_mods & !*modifiers;
+                            if stale != 0 {
+                                self.held_mods &= *modifiers;
+                                for (mbit, mvk) in [
+                                    (mods::SHIFT, 56u16),
+                                    (mods::CTRL, 59),
+                                    (mods::ALT, 58),
+                                    (mods::META, 55),
+                                ] {
+                                    if stale & mbit != 0 {
+                                        self.post_modifier_flags_changed(mvk, false);
+                                    }
+                                }
                             }
-                            if modifiers & mods::ALT != 0 {
-                                flags |= 1 << 19;
+                            let ev = CGEventCreateKeyboardEvent(self.source, vk, *pressed);
+                            if !ev.is_null() {
+                                CGEventSetFlags(ev, cg_flags(*modifiers));
+                                CGEventPost(0, ev);
+                                CFRelease(ev);
                             }
-                            if modifiers & mods::META != 0 {
-                                flags |= 1 << 20;
-                            }
-                            CGEventSetFlags(ev, flags);
-                            CGEventPost(0, ev);
-                            CFRelease(ev);
                         }
                     }
                 }
                 InputAction::Text { text } => {
                     let utf16: Vec<u16> = text.encode_utf16().collect();
                     if !utf16.is_empty() {
-                        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+                        let down = CGEventCreateKeyboardEvent(self.source, 0, true);
                         if !down.is_null() {
+                            CGEventSetFlags(down, 0);
                             CGEventKeyboardSetUnicodeString(down, utf16.len(), utf16.as_ptr());
                             CGEventPost(0, down);
                             CFRelease(down);
                         }
-                        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                        let up = CGEventCreateKeyboardEvent(self.source, 0, false);
                         if !up.is_null() {
+                            CGEventSetFlags(up, 0);
                             CGEventKeyboardSetUnicodeString(up, utf16.len(), utf16.as_ptr());
                             CGEventPost(0, up);
                             CFRelease(up);

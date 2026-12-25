@@ -200,6 +200,54 @@ struct GestureState {
     dragging_left: bool,
 }
 
+fn ui_mods_to_desk(m: cranpose_ui::Modifiers) -> u8 {
+    let mut out = 0u8;
+    if m.shift {
+        out |= mods::SHIFT;
+    }
+    if m.ctrl {
+        out |= mods::CTRL;
+    }
+    if m.alt {
+        out |= mods::ALT;
+    }
+    if m.meta {
+        out |= mods::META;
+    }
+    out
+}
+
+fn desk_mod_bit(k: DeskKey) -> Option<u8> {
+    Some(match k {
+        DeskKey::ShiftLeft | DeskKey::ShiftRight => mods::SHIFT,
+        DeskKey::ControlLeft | DeskKey::ControlRight => mods::CTRL,
+        DeskKey::AltLeft | DeskKey::AltRight => mods::ALT,
+        DeskKey::MetaLeft | DeskKey::MetaRight => mods::META,
+        _ => return None,
+    })
+}
+
+fn release_stale_mods(host: &DeskHostHandle, sent_mods: &std::cell::Cell<u8>, actual: u8) {
+    let stale = sent_mods.get() & !actual;
+    if stale != 0 {
+        sent_mods.set(actual);
+        for (bit, key) in [
+            (mods::SHIFT, DeskKey::ShiftLeft),
+            (mods::CTRL, DeskKey::ControlLeft),
+            (mods::ALT, DeskKey::AltLeft),
+            (mods::META, DeskKey::MetaLeft),
+        ] {
+            if stale & bit != 0 {
+                host.0.on_input(InputAction::Key {
+                    key,
+                    pressed: false,
+                    modifiers: actual,
+                });
+            }
+        }
+    }
+}
+
 fn map_mouse_button(btn: PointerButton) -> MouseButton {
     match btn {
         PointerButton::Primary => MouseButton::Left,
@@ -880,6 +928,7 @@ fn ViewerScreen(
     };
     let view_size = remember(|| std::cell::Cell::new((1280.0f32, 720.0f32)));
     let region_cell = remember(|| std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32)));
+    let sent_mods = remember(|| std::cell::Cell::new(0u8));
     region_cell.with(|c| c.set(initial_reg));
     let tool = rememberMutableStateOf(|| ViewerTool::Pointer);
     let drag_rect = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
@@ -966,6 +1015,8 @@ fn ViewerScreen(
             let hud_visible = hud_visible.clone();
             let view_size = view_size.clone();
             let region_cell = region_cell.clone();
+            let sent_mods_key = sent_mods.with(Clone::clone);
+            let sent_mods_ptr = sent_mods.with(Clone::clone);
             let tool = tool.clone();
             let drag_rect = drag_rect.clone();
             let gestures = gestures.clone();
@@ -981,14 +1032,30 @@ fn ViewerScreen(
                     .focusable()
                     .on_preview_key_event({
                         let h = host.clone();
+                        let sm = sent_mods_key.clone();
                         move |event| {
                             let pressed = matches!(event.type_(), KeyEventType::KeyDown);
                             if let Some((key, modifiers)) = map_key(event) {
-                                h.0.on_input(InputAction::Key {
-                                    key,
-                                    pressed,
-                                    modifiers,
-                                });
+                                if let Some(bit) = desk_mod_bit(key) {
+                                    let next = if pressed {
+                                        sm.get() | bit
+                                    } else {
+                                        sm.get() & !bit
+                                    };
+                                    sm.set(next);
+                                    h.0.on_input(InputAction::Key {
+                                        key,
+                                        pressed,
+                                        modifiers: next,
+                                    });
+                                } else {
+                                    release_stale_mods(&h, &sm, modifiers);
+                                    h.0.on_input(InputAction::Key {
+                                        key,
+                                        pressed,
+                                        modifiers,
+                                    });
+                                }
                                 return true;
                             }
                             if pressed && event.has_text() {
@@ -1008,6 +1075,7 @@ fn ViewerScreen(
                         let drag_st = drag_rect.clone();
                         let gs = gestures.with(Clone::clone);
                         let vf_ptr = vf_ptr.clone();
+                        let sm_ptr = sent_mods_ptr.clone();
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -1016,11 +1084,19 @@ fn ViewerScreen(
                             let drag_st = drag_st.clone();
                             let gs = gs.clone();
                             let vf_ptr = vf_ptr.clone();
+                            let sm_ptr = sm_ptr.clone();
                             async move {
                                 scope
                                     .await_pointer_event_scope(|ev_scope| async move {
                                         loop {
                                             let event = ev_scope.await_pointer_event().await;
+                                            if let Some(actual) = event.modifiers {
+                                                release_stale_mods(
+                                                    &h,
+                                                    &sm_ptr,
+                                                    ui_mods_to_desk(actual),
+                                                );
+                                            }
                                             let sz = ev_scope.size();
                                             let (vw, vh) = if sz.width > 1.0 && sz.height > 1.0 {
                                                 vs.set((sz.width, sz.height));

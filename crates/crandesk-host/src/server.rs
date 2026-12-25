@@ -81,6 +81,10 @@ impl Drop for ActiveFlagGuard {
 
 /// Starts the CranDesk host listener, discovery responder, and per-session streaming workers.
 pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
+    #[cfg(target_os = "macos")]
+    if !cfg.synthetic {
+        crate::macos::reset_stuck_modifiers();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let fp = fingerprint(&cfg.identity.public_key());
     let host_caps = caps::HOST
@@ -438,6 +442,9 @@ fn serve_session(
     let display_state = Arc::new(Mutex::new(active_display.clone()));
     let region_state = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
     let pending_paste = Arc::new(AtomicBool::new(false));
+    let reliable_inputs = Arc::new(Mutex::new(
+        std::collections::VecDeque::<(u32, crandesk_proto::message::InputAction)>::new(),
+    ));
 
     let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
     let udp_tx = Arc::new(sess.udp_tx);
@@ -456,6 +463,7 @@ fn serve_session(
     let last_check_udp = last_trust_check.clone();
     let trust_udp = trust_for_input.clone();
     let paste_udp = pending_paste.clone();
+    let reliable_udp = reliable_inputs.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
@@ -463,7 +471,41 @@ fn serve_session(
         .spawn(move || {
             let mut buf = [0u8; 2048];
             let mut pbuf = PacketBuf::new();
+            let mut seen_order = std::collections::VecDeque::<u32>::with_capacity(256);
+            let mut seen_set = std::collections::HashSet::<u32>::with_capacity(256);
+            let mut mark_if_new = |seq: u32| -> bool {
+                if !seen_set.insert(seq) {
+                    return false;
+                }
+                seen_order.push_back(seq);
+                if seen_order.len() > 256
+                    && let Some(old) = seen_order.pop_front()
+                {
+                    seen_set.remove(&old);
+                }
+                true
+            };
             while !done_udp.load(Ordering::Acquire) && !stop_udp.load(Ordering::Acquire) {
+                // Replay any discrete Key/Button event that dropped over UDP and arrived on TCP.
+                if ctrl_allow_udp.load(Ordering::Acquire) {
+                    let drained: Vec<_> = {
+                        let mut q = reliable_udp.lock();
+                        if q.is_empty() {
+                            Vec::new()
+                        } else {
+                            q.drain(..).collect()
+                        }
+                    };
+                    if !drained.is_empty() {
+                        let disp = disp_udp.lock().clone();
+                        for (seq, action) in drained {
+                            if mark_if_new(seq) {
+                                last_seq_udp.fetch_max(seq, Ordering::AcqRel);
+                                injector.inject(&action, &disp);
+                            }
+                        }
+                    }
+                }
                 if paste_udp.swap(false, Ordering::AcqRel)
                     && ctrl_allow_udp.load(Ordering::Acquire)
                 {
@@ -485,7 +527,7 @@ fn serve_session(
                         &crandesk_proto::message::InputAction::Key {
                             key: crandesk_proto::message::Key::Char(b'v'),
                             pressed: false,
-                            modifiers: mod_flag,
+                            modifiers: 0,
                         },
                         &disp,
                     );
@@ -551,9 +593,11 @@ fn serve_session(
                                     continue;
                                 }
                                 if let Some((seq, _t_in, action)) = decode_input_datagram(plain) {
-                                    last_seq_udp.store(seq, Ordering::Release);
-                                    let disp = disp_udp.lock().clone();
-                                    injector.inject(&action, &disp);
+                                    if mark_if_new(seq) {
+                                        last_seq_udp.fetch_max(seq, Ordering::AcqRel);
+                                        let disp = disp_udp.lock().clone();
+                                        injector.inject(&action, &disp);
+                                    }
                                 }
                             }
                             KIND_FEEDBACK => {
@@ -590,6 +634,7 @@ fn serve_session(
     let ctrl_allow_ctrl = control_allowed.clone();
     let region_ctrl = region_state.clone();
     let paste_ctrl = pending_paste.clone();
+    let reliable_ctrl = reliable_inputs.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
@@ -724,9 +769,13 @@ fn serve_session(
                             }
                         }
                     }
-                    Ok(ControlMsg::ReliableInput { seq, .. }) => {
+                    Ok(ControlMsg::ReliableInput { seq, action, .. }) => {
                         if ctrl_allow_ctrl.load(Ordering::Acquire) {
                             last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
+                            let mut q = reliable_ctrl.lock();
+                            if q.len() < 128 {
+                                q.push_back((seq, action));
+                            }
                         }
                     }
                     Ok(ControlMsg::Bye) => break,

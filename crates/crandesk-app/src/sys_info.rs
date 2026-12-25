@@ -73,7 +73,7 @@ pub fn local_hostname() -> String {
             }
         }
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "ios")))]
     {
         let mut buf = [0u8; 256];
         // SAFETY: POSIX gethostname writes a NUL-terminated string up to buf.len().
