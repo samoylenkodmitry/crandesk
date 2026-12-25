@@ -329,6 +329,18 @@ pub enum ControlMsg {
     },
     /// Host reports its preferred VPS rendezvous URL (empty when disabled).
     Bye,
+    /// Client selects a normalized region-of-interest `[0.0, 1.0]` in display space.
+    /// The host crops capture and encoding to this rectangle so only visible pixels traverse the wire.
+    SetRegion { x: f32, y: f32, w: f32, h: f32 },
+}
+
+/// Clamps a normalized region-of-interest rectangle `(x, y, w, h)` to valid bounds.
+pub fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let w = if w.is_finite() { w.clamp(0.10, 1.0) } else { 1.0 };
+    let h = if h.is_finite() { h.clamp(0.10, 1.0) } else { 1.0 };
+    let x = if x.is_finite() { x.clamp(0.0, 1.0 - w) } else { 0.0 };
+    let y = if y.is_finite() { y.clamp(0.0, 1.0 - h) } else { 0.0 };
+    (x, y, w, h)
 }
 
 /// Optional rendezvous server config (disabled by default: direct LAN/Tailscale only).

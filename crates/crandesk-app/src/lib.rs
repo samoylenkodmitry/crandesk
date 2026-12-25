@@ -324,6 +324,7 @@ impl DeskUiHost for AppController {
             active_addr: sh.active_addr.clone(),
             active_codec: sh.active_codec,
             frame_size: sh.frame_size,
+            region: sh.region,
             stats: sh.stats,
             status_line: sh.status_line.clone(),
             show_hud: true,
@@ -395,6 +396,12 @@ impl DeskUiHost for AppController {
     fn on_request_keyframe(&self) {
         if let Some(ref s) = *self.session.lock() {
             s.request_keyframe();
+        }
+    }
+
+    fn on_set_region(&self, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(ref s) = *self.session.lock() {
+            s.set_region(x, y, w, h);
         }
     }
 

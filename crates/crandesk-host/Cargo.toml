@@ -16,6 +16,7 @@ parking_lot.workspace = true
 cranvr-vt.workspace = true
 objc2 = "0.6"
 objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-core-graphics = "0.3"

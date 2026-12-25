@@ -22,7 +22,7 @@ use objc2_screen_capture_kit::{
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
@@ -180,10 +180,18 @@ fn find_display(id: Option<u32>) -> Result<(Retained<SCDisplay>, u32), String> {
 
 pub struct MacCapturer {
     display_info: DisplayInfo,
+    disp_pts_w: f64,
+    disp_pts_h: f64,
+    phys_w: u32,
+    phys_h: u32,
+    max_w: u32,
     cap_w: u32,
     cap_h: u32,
     fps: u32,
     prefer_yuv: bool,
+    region: (f32, f32, f32, f32),
+    pending_region: Option<(f32, f32, f32, f32)>,
+    last_reconfig: Instant,
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
@@ -193,11 +201,47 @@ pub struct MacCapturer {
 unsafe impl Send for MacCapturer {}
 
 impl MacCapturer {
-    fn make_config(cap_w: u32, cap_h: u32, fps: u32, prefer_yuv: bool) -> Retained<SCStreamConfiguration> {
+    fn region_output_size(
+        phys_w: u32,
+        phys_h: u32,
+        max_w: u32,
+        region: (f32, f32, f32, f32),
+    ) -> (u32, u32) {
+        let rw = (region.2 as f64 * phys_w as f64).max(320.0);
+        let rh = (region.3 as f64 * phys_h as f64).max(180.0);
+        let scale = (max_w as f64 / rw).min(1.0);
+        // Quantize to multiples of 16 so panning keeps encoder dimensions constant (no IDR stall).
+        let w = (((rw * scale).round() as u32).max(320) + 8) & !15;
+        let h = (((rh * scale).round() as u32).max(180) + 8) & !15;
+        (w.max(320), h.max(180))
+    }
+
+    fn make_config(
+        disp_pts_w: f64,
+        disp_pts_h: f64,
+        region: (f32, f32, f32, f32),
+        cap_w: u32,
+        cap_h: u32,
+        fps: u32,
+        prefer_yuv: bool,
+    ) -> Retained<SCStreamConfiguration> {
         let cfg = unsafe { SCStreamConfiguration::new() };
         unsafe {
             cfg.setWidth(cap_w as usize);
             cfg.setHeight(cap_h as usize);
+            if region.2 < 0.999 || region.3 < 0.999 || region.0 > 0.001 || region.1 > 0.001 {
+                let rect = objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(
+                        region.0 as f64 * disp_pts_w,
+                        region.1 as f64 * disp_pts_h,
+                    ),
+                    objc2_core_foundation::CGSize::new(
+                        region.2 as f64 * disp_pts_w,
+                        region.3 as f64 * disp_pts_h,
+                    ),
+                );
+                cfg.setSourceRect(rect);
+            }
             cfg.setPixelFormat(if prefer_yuv {
                 K_CV_PIXEL_FORMAT_420_FULL
             } else {
@@ -216,25 +260,49 @@ impl MacCapturer {
         cfg
     }
 
+    fn apply_config(&mut self) {
+        let (nw, nh) = Self::region_output_size(self.phys_w, self.phys_h, self.max_w, self.region);
+        self.cap_w = nw;
+        self.cap_h = nh;
+        let cfg = Self::make_config(
+            self.disp_pts_w,
+            self.disp_pts_h,
+            self.region,
+            self.cap_w,
+            self.cap_h,
+            self.fps,
+            self.prefer_yuv,
+        );
+        let handler = RcBlock::new(|_err: *mut NSError| {});
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&cfg, Some(&handler));
+        }
+        self.last_reconfig = Instant::now();
+    }
+
     pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
         let (sc_disp, disp_id) = find_display(display_id)?;
         let width = unsafe { sc_disp.width() } as u32;
         let height = unsafe { sc_disp.height() } as u32;
         let bounds = unsafe { CGDisplayBounds(disp_id) };
+        let disp_pts_w = bounds.size.x.max(width as f64);
+        let disp_pts_h = bounds.size.y.max(height as f64);
         let scale_milli = if bounds.size.x > 0.0 {
             ((width as f64 / bounds.size.x) * 1000.0).round() as u32
         } else {
             1000
         };
+        let phys_w = width.max(1);
+        let phys_h = height.max(1);
 
         let max_w = std::env::var("CRANDESK_MAX_WIDTH")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v >= 640)
             .unwrap_or(2560);
-        // Even dimensions are required for 4:2:0 (`420f`) VideoToolbox zero-copy capture.
-        let cap_w = width.min(max_w) & !1;
-        let cap_h = (((height as u64 * cap_w as u64) / width.max(1) as u64) as u32) & !1;
+        let region = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
+        let (cap_w, cap_h) = Self::region_output_size(phys_w, phys_h, max_w, region);
         let prefer_yuv = true;
 
         let empty: Retained<NSArray<objc2_screen_capture_kit::SCWindow>> = NSArray::new();
@@ -245,7 +313,7 @@ impl MacCapturer {
                 &empty,
             )
         };
-        let cfg = Self::make_config(cap_w, cap_h, fps, prefer_yuv);
+        let cfg = Self::make_config(disp_pts_w, disp_pts_h, region, cap_w, cap_h, fps, prefer_yuv);
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let output = Output::new(slot.clone());
@@ -287,10 +355,18 @@ impl MacCapturer {
                 scale_milli,
                 primary: true,
             },
+            disp_pts_w,
+            disp_pts_h,
+            phys_w,
+            phys_h,
+            max_w,
             cap_w,
             cap_h,
             fps,
             prefer_yuv,
+            region,
+            pending_region: None,
+            last_reconfig: Instant::now() - Duration::from_secs(1),
             stream,
             _output: output,
             slot,
@@ -322,15 +398,36 @@ impl ScreenCapturer for MacCapturer {
             return;
         }
         self.prefer_yuv = yuv;
-        let cfg = Self::make_config(self.cap_w, self.cap_h, self.fps, yuv);
-        let handler = RcBlock::new(|_err: *mut NSError| {});
-        unsafe {
-            self.stream
-                .updateConfiguration_completionHandler(&cfg, Some(&handler));
+        self.apply_config();
+    }
+
+    fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let clamped = crandesk_proto::message::sanitize_region(x, y, w, h);
+        if (clamped.0 - self.region.0).abs() < 0.001
+            && (clamped.1 - self.region.1).abs() < 0.001
+            && (clamped.2 - self.region.2).abs() < 0.001
+            && (clamped.3 - self.region.3).abs() < 0.001
+        {
+            self.pending_region = None;
+            return;
+        }
+        if self.last_reconfig.elapsed() >= Duration::from_millis(35) {
+            self.region = clamped;
+            self.pending_region = None;
+            self.apply_config();
+        } else {
+            self.pending_region = Some(clamped);
         }
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
+        if let Some(pending) = self.pending_region
+            && self.last_reconfig.elapsed() >= Duration::from_millis(35)
+        {
+            self.region = pending;
+            self.pending_region = None;
+            self.apply_config();
+        }
         let (lock, cv) = &*self.slot;
         let mut guard = lock.lock();
         if guard.seq == self.last_seq {

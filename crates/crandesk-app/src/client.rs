@@ -45,6 +45,8 @@ pub struct ViewerShared {
     pub active_addr: String,
     pub active_codec: CodecMode,
     pub frame_size: (u32, u32),
+    pub display_size: (u32, u32),
+    pub region: (f32, f32, f32, f32),
     pub stats: LatencySnapshot,
     pub status_line: String,
     pub latest_frame: FrameBuffer,
@@ -64,6 +66,8 @@ impl Default for ViewerShared {
             active_addr: String::new(),
             active_codec: CodecMode::Auto,
             frame_size: (1920, 1080),
+            display_size: (1920, 1080),
+            region: (0.0, 0.0, 1.0, 1.0),
             stats: LatencySnapshot::default(),
             status_line: String::new(),
             latest_frame: FrameBuffer::new(1, 1, false),
@@ -210,6 +214,8 @@ impl ViewerSession {
             sh.active_addr = tcp_addr.to_string();
             sh.active_codec = preferred_codec;
             sh.frame_size = disp_size;
+            sh.display_size = disp_size;
+            sh.region = (0.0, 0.0, 1.0, 1.0);
             sh.status_line.clear();
         }
 
@@ -439,12 +445,19 @@ impl ViewerSession {
                                 KIND_CURSOR => {
                                     if let Some(c) = CursorPos::decode(plain) {
                                         let mut sh = shared_rx.lock();
-                                        let (fw, fh) = sh.frame_size;
+                                        let (dw, dh) = sh.display_size;
+                                        let (rx, ry, rw, rh) = sh.region;
+                                        let fx = c.x as f32 / dw.max(1) as f32;
+                                        let fy = c.y as f32 / dh.max(1) as f32;
                                         sh.cursor_norm = (
-                                            c.x as f32 / fw.max(1) as f32,
-                                            c.y as f32 / fh.max(1) as f32,
+                                            (fx - rx) / rw.max(0.001),
+                                            (fy - ry) / rh.max(0.001),
                                         );
-                                        sh.cursor_visible = c.visible;
+                                        sh.cursor_visible = c.visible
+                                            && fx >= rx
+                                            && fx <= rx + rw
+                                            && fy >= ry
+                                            && fy <= ry + rh;
                                     }
                                 }
                                 KIND_TILE => {
@@ -636,9 +649,9 @@ impl ViewerSession {
             times.insert(seq, t_in);
         }
         if let InputAction::PointerMoveAbs { x, y } = action {
-            // Give the host a brief moment to print final stats cleanly and ensure we measure after initial probes.
-        let mut sh = self.shared.lock();
-            sh.cursor_norm = (x, y);
+            let mut sh = self.shared.lock();
+            let (rx, ry, rw, rh) = sh.region;
+            sh.cursor_norm = ((x - rx) / rw.max(0.001), (y - ry) / rh.max(0.001));
             sh.cursor_visible = true;
         }
         let mut raw = Vec::with_capacity(64);
@@ -672,6 +685,26 @@ impl ViewerSession {
 
     pub fn request_keyframe(&self) {
         let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestKeyFrame);
+    }
+
+    pub fn set_region(&self, x: f32, y: f32, w: f32, h: f32) {
+        let (x, y, w, h) = crandesk_proto::message::sanitize_region(x, y, w, h);
+        {
+            let mut sh = self.shared.lock();
+            let prev = sh.region;
+            if (prev.0 - x).abs() < 0.001
+                && (prev.1 - y).abs() < 0.001
+                && (prev.2 - w).abs() < 0.001
+                && (prev.3 - h).abs() < 0.001
+            {
+                return;
+            }
+            sh.region = (x, y, w, h);
+        }
+        let _ = self
+            .ctrl_tx
+            .lock()
+            .send(&ControlMsg::SetRegion { x, y, w, h });
     }
 
     pub fn disconnect(&self) {

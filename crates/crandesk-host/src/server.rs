@@ -359,6 +359,7 @@ fn serve_session(
         bitrate_bps.clamp(500_000, 120_000_000),
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
+    let region_state = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
 
     let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
     let udp_tx = Arc::new(sess.udp_tx);
@@ -482,6 +483,7 @@ fn serve_session(
     let last_seq_ctrl = last_input_seq.clone();
     let trust_ctrl = trust_for_input.clone();
     let ctrl_allow_ctrl = control_allowed.clone();
+    let region_ctrl = region_state.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
@@ -516,6 +518,11 @@ fn serve_session(
                         key_ctrl.store(true, Ordering::Release);
                     }
                     Ok(ControlMsg::RequestKeyFrame) => {
+                        key_ctrl.store(true, Ordering::Release);
+                    }
+                    Ok(ControlMsg::SetRegion { x, y, w, h }) => {
+                        *region_ctrl.lock() =
+                            Some(crandesk_proto::message::sanitize_region(x, y, w, h));
                         key_ctrl.store(true, Ordering::Release);
                     }
                     Ok(ControlMsg::ReliableInput { seq, .. }) => {
@@ -580,6 +587,9 @@ fn serve_session(
         let (codec_mode, fps, br) = *pref_state.lock();
         if codec_mode != pref_codec {
             capturer.set_prefer_yuv(cfg.allow_video && codec_mode != CodecMode::Tiles);
+        }
+        if let Some((rx, ry, rw, rh)) = region_state.lock().take() {
+            capturer.set_region(rx, ry, rw, rh);
         }
         pref_codec = codec_mode;
         max_fps = fps;

@@ -9,7 +9,8 @@ use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
     Alignment, BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale,
     HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent, KeyEventType, LinearArrangement,
-    Modifier, PointerButton, PointerEventKind, RowSpec, Size, TextFieldState, VerticalAlignment,
+    Modifier, PointerButton, PointerEventKind, PointerId, PointerSource, RowSpec, Size,
+    TextFieldState, VerticalAlignment,
 };
 use crandesk_core::LatencySnapshot;
 use crandesk_proto::message::{CodecMode, InputAction, Key as DeskKey, MouseButton, PathKind, mods};
@@ -59,6 +60,7 @@ pub struct DeskUiState {
     pub active_addr: String,
     pub active_codec: CodecMode,
     pub frame_size: (u32, u32),
+    pub region: (f32, f32, f32, f32),
     pub stats: LatencySnapshot,
     pub status_line: String,
     pub show_hud: bool,
@@ -81,6 +83,7 @@ pub trait DeskUiHost {
     fn on_toggle_host(&self);
     fn on_set_codec(&self, codec: CodecMode);
     fn on_request_keyframe(&self);
+    fn on_set_region(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
     fn on_input(&self, action: InputAction);
     fn on_approve_peer(&self, _id: String, _allow_control: bool) {}
     fn on_deny_peer(&self, _id: String) {}
@@ -125,6 +128,53 @@ fn fit_rect(vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
 fn map_pointer(px: f32, py: f32, vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32) {
     let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
     (((px - ox) / rw).clamp(0.0, 1.0), ((py - oy) / rh).clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerTool {
+    Pointer,
+    ZoomArea,
+    Pan,
+}
+
+fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    crandesk_proto::message::sanitize_region(x, y, w, h)
+}
+
+/// Zooms `region` around normalized viewport anchor `(ax, ay)` by multiplicative `factor > 1.0` to zoom in.
+fn zoom_region_around(
+    reg: (f32, f32, f32, f32),
+    ax: f32,
+    ay: f32,
+    factor: f32,
+) -> (f32, f32, f32, f32) {
+    let (rx, ry, rw, rh) = reg;
+    let factor = factor.clamp(0.25, 4.0);
+    let anchor_x = rx + ax.clamp(0.0, 1.0) * rw;
+    let anchor_y = ry + ay.clamp(0.0, 1.0) * rh;
+    let nw = (rw / factor).clamp(0.10, 1.0);
+    let nh = (rh / factor).clamp(0.10, 1.0);
+    let nx = anchor_x - ax.clamp(0.0, 1.0) * nw;
+    let ny = anchor_y - ay.clamp(0.0, 1.0) * nh;
+    sanitize_region(nx, ny, nw, nh)
+}
+
+/// Pans `region` so content follows a drag delta `(dvx, dvy)` in normalized viewport units.
+fn pan_region(reg: (f32, f32, f32, f32), dvx: f32, dvy: f32) -> (f32, f32, f32, f32) {
+    let (rx, ry, rw, rh) = reg;
+    sanitize_region(rx - dvx * rw, ry - dvy * rh, rw, rh)
+}
+
+#[derive(Default)]
+struct GestureState {
+    /// Active touch contacts: `id -> (down_pos, current_pos, down_instant, moved)`.
+    touches: std::collections::HashMap<PointerId, (Point, Point, std::time::Instant, bool)>,
+    pinch_prev_dist: Option<f32>,
+    pinch_prev_mid: Option<Point>,
+    /// Mouse drag anchor for `ZoomArea` box-select or `Pan` / middle-drag pan.
+    drag_start: Option<Point>,
+    drag_last: Option<Point>,
+    middle_panning: bool,
 }
 
 fn map_mouse_button(btn: PointerButton) -> MouseButton {
@@ -790,7 +840,19 @@ fn ViewerScreen(
     let cyan = Color::rgba(0.28, 0.78, 0.96, 1.0);
     let warn = Color::rgba(0.96, 0.70, 0.20, 1.0);
     let (fw, fh) = (state.frame_size.0.max(1) as f32, state.frame_size.1.max(1) as f32);
+    let initial_reg = if state.region.2 > 0.01 && state.region.3 > 0.01 {
+        state.region
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    };
     let view_size = remember(|| std::cell::Cell::new((1280.0f32, 720.0f32)));
+    let region_cell = remember(|| std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32)));
+    region_cell.with(|c| c.set(initial_reg));
+    let tool = rememberMutableStateOf(|| ViewerTool::Pointer);
+    let drag_rect = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
+    let gestures = remember(|| std::rc::Rc::new(std::cell::RefCell::new(GestureState::default())));
+    let active_tool = tool.get();
+    let zoom_factor = 1.0 / initial_reg.2.max(initial_reg.3).max(0.10);
     let show_hud = hud_visible.get();
     let top_pad = 10.0 + state.safe_top_dp;
 
@@ -807,6 +869,10 @@ fn ViewerScreen(
             let host = host.clone();
             let hud_visible = hud_visible.clone();
             let view_size = view_size.clone();
+            let region_cell = region_cell.clone();
+            let tool = tool.clone();
+            let drag_rect = drag_rect.clone();
+            let gestures = gestures.clone();
             Box(
                 Modifier::empty()
                     .fill_max_size()
@@ -834,9 +900,17 @@ fn ViewerScreen(
                     .pointer_input((fw as u32, fh as u32), {
                         let h = host.clone();
                         let vs = view_size.with(Clone::clone);
+                        let rc = region_cell.with(Clone::clone);
+                        let tool_st = tool.clone();
+                        let drag_st = drag_rect.clone();
+                        let gs = gestures.with(Clone::clone);
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
+                            let rc = rc.clone();
+                            let tool_st = tool_st.clone();
+                            let drag_st = drag_st.clone();
+                            let gs = gs.clone();
                             async move {
                                 scope
                                     .await_pointer_event_scope(|ev_scope| async move {
@@ -849,7 +923,8 @@ fn ViewerScreen(
                                             } else {
                                                 vs.get()
                                             };
-                                            let (nx, ny) = map_pointer(
+                                            let (_, _, rw_px, rh_px) = fit_rect(vw, vh, fw, fh);
+                                            let (vx, vy) = map_pointer(
                                                 event.position.x,
                                                 event.position.y,
                                                 vw,
@@ -857,41 +932,337 @@ fn ViewerScreen(
                                                 fw,
                                                 fh,
                                             );
+                                            let reg = rc.get();
+                                            let (dx, dy) = (reg.0 + vx * reg.2, reg.1 + vy * reg.3);
+                                            let cur_tool = tool_st.get();
+
+                                            // Trackpad pinch / Ctrl+wheel smooth zoom anchored under cursor.
+                                            if event.kind == PointerEventKind::Zoom {
+                                                let next = zoom_region_around(reg, vx, vy, event.zoom_delta);
+                                                rc.set(next);
+                                                h.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                continue;
+                                            }
+
+                                            // Mobile multi-touch gestures: 2-finger pinch+pan, tap=left click, long-press=right click.
+                                            if event.source == PointerSource::Touch {
+                                                let mut g = gs.borrow_mut();
+                                                match event.kind {
+                                                    PointerEventKind::Down => {
+                                                        let now = std::time::Instant::now();
+                                                        g.touches.insert(
+                                                            event.id,
+                                                            (event.position, event.position, now, false),
+                                                        );
+                                                        if g.touches.len() == 2 {
+                                                            let pts: Vec<Point> =
+                                                                g.touches.values().map(|v| v.1).collect();
+                                                            let ddx = pts[0].x - pts[1].x;
+                                                            let ddy = pts[0].y - pts[1].y;
+                                                            g.pinch_prev_dist =
+                                                                Some((ddx * ddx + ddy * ddy).sqrt().max(1.0));
+                                                            g.pinch_prev_mid = Some(Point {
+                                                                x: (pts[0].x + pts[1].x) * 0.5,
+                                                                y: (pts[0].y + pts[1].y) * 0.5,
+                                                            });
+                                                            drag_st.set(None);
+                                                        } else if g.touches.len() == 1
+                                                            && cur_tool == ViewerTool::ZoomArea
+                                                        {
+                                                            g.drag_start = Some(event.position);
+                                                            drag_st.set(Some((vx, vy, vx, vy)));
+                                                        }
+                                                    }
+                                                    PointerEventKind::Move => {
+                                                        let update = g.touches.get_mut(&event.id).map(|entry| {
+                                                            let prev_pos = entry.1;
+                                                            entry.1 = event.position;
+                                                            let mdx = event.position.x - entry.0.x;
+                                                            let mdy = event.position.y - entry.0.y;
+                                                            if mdx * mdx + mdy * mdy > 144.0 {
+                                                                entry.3 = true;
+                                                            }
+                                                            (prev_pos, entry.3)
+                                                        });
+                                                        if let Some((prev_pos, moved)) = update {
+                                                            if g.touches.len() >= 2 {
+                                                                let pts: Vec<Point> =
+                                                                    g.touches.values().map(|v| v.1).collect();
+                                                                let ddx = pts[0].x - pts[1].x;
+                                                                let ddy = pts[0].y - pts[1].y;
+                                                                let dist = (ddx * ddx + ddy * ddy).sqrt().max(1.0);
+                                                                let mid = Point {
+                                                                    x: (pts[0].x + pts[1].x) * 0.5,
+                                                                    y: (pts[0].y + pts[1].y) * 0.5,
+                                                                };
+                                                                let mut next = reg;
+                                                                if let Some(pm) = g.pinch_prev_mid {
+                                                                    let dvx = (mid.x - pm.x) / rw_px.max(1.0);
+                                                                    let dvy = (mid.y - pm.y) / rh_px.max(1.0);
+                                                                    next = pan_region(next, dvx, dvy);
+                                                                }
+                                                                if let Some(pd) = g.pinch_prev_dist {
+                                                                    let factor = dist / pd;
+                                                                    let (amx, amy) = map_pointer(
+                                                                        mid.x, mid.y, vw, vh, fw, fh,
+                                                                    );
+                                                                    if (factor - 1.0).abs() > 0.008 {
+                                                                        next = zoom_region_around(
+                                                                            next, amx, amy, factor,
+                                                                        );
+                                                                        g.pinch_prev_dist = Some(dist);
+                                                                    }
+                                                                }
+                                                                g.pinch_prev_mid = Some(mid);
+                                                                rc.set(next);
+                                                                h.0.on_set_region(
+                                                                    next.0, next.1, next.2, next.3,
+                                                                );
+                                                            } else if cur_tool == ViewerTool::ZoomArea {
+                                                                if let Some(start) = g.drag_start {
+                                                                    let (sx, sy) = map_pointer(
+                                                                        start.x, start.y, vw, vh, fw, fh,
+                                                                    );
+                                                                    drag_st.set(Some((
+                                                                        sx.min(vx),
+                                                                        sy.min(vy),
+                                                                        sx.max(vx),
+                                                                        sy.max(vy),
+                                                                    )));
+                                                                }
+                                                            } else if cur_tool == ViewerTool::Pan {
+                                                                let dvx = (event.position.x - prev_pos.x)
+                                                                    / rw_px.max(1.0);
+                                                                let dvy = (event.position.y - prev_pos.y)
+                                                                    / rh_px.max(1.0);
+                                                                let next = pan_region(reg, dvx, dvy);
+                                                                rc.set(next);
+                                                                h.0.on_set_region(
+                                                                    next.0, next.1, next.2, next.3,
+                                                                );
+                                                            } else if moved {
+                                                                // Single-finger drag in Pointer mode moves/drags remotely when unzoomed, or pans when zoomed.
+                                                                if reg.2 < 0.99 || reg.3 < 0.99 {
+                                                                    let dvx = (event.position.x - prev_pos.x)
+                                                                        / rw_px.max(1.0);
+                                                                    let dvy = (event.position.y - prev_pos.y)
+                                                                        / rh_px.max(1.0);
+                                                                    let next = pan_region(reg, dvx, dvy);
+                                                                    rc.set(next);
+                                                                    h.0.on_set_region(
+                                                                        next.0, next.1, next.2, next.3,
+                                                                    );
+                                                                } else {
+                                                                    h.0.on_input(InputAction::PointerMoveAbs {
+                                                                        x: dx,
+                                                                        y: dy,
+                                                                    });
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    PointerEventKind::Up | PointerEventKind::Cancel => {
+                                                        let lifted = g.touches.remove(&event.id);
+                                                        if g.touches.len() < 2 {
+                                                            g.pinch_prev_dist = None;
+                                                            g.pinch_prev_mid = None;
+                                                        }
+                                                        if event.kind == PointerEventKind::Up
+                                                            && g.touches.is_empty()
+                                                        {
+                                                            if cur_tool == ViewerTool::ZoomArea {
+                                                                if let Some(start) = g.drag_start.take() {
+                                                                    let (sx, sy) = map_pointer(
+                                                                        start.x, start.y, vw, vh, fw, fh,
+                                                                    );
+                                                                    let (x0, y0, x1, y1) = (
+                                                                        sx.min(vx),
+                                                                        sy.min(vy),
+                                                                        sx.max(vx),
+                                                                        sy.max(vy),
+                                                                    );
+                                                                    drag_st.set(None);
+                                                                    if x1 - x0 >= 0.04 && y1 - y0 >= 0.04 {
+                                                                        let next = sanitize_region(
+                                                                            reg.0 + x0 * reg.2,
+                                                                            reg.1 + y0 * reg.3,
+                                                                            (x1 - x0) * reg.2,
+                                                                            (y1 - y0) * reg.3,
+                                                                        );
+                                                                        rc.set(next);
+                                                                        h.0.on_set_region(
+                                                                            next.0, next.1, next.2, next.3,
+                                                                        );
+                                                                        tool_st.set(ViewerTool::Pointer);
+                                                                    }
+                                                                }
+                                                            } else if let Some((_, _, t_down, moved)) =
+                                                                lifted
+                                                                && !moved
+                                                            {
+                                                                let held = t_down.elapsed();
+                                                                let button = if held
+                                                                    >= std::time::Duration::from_millis(450)
+                                                                {
+                                                                    MouseButton::Right
+                                                                } else {
+                                                                    MouseButton::Left
+                                                                };
+                                                                h.0.on_input(InputAction::PointerButton {
+                                                                    button,
+                                                                    pressed: true,
+                                                                    x: dx,
+                                                                    y: dy,
+                                                                });
+                                                                h.0.on_input(InputAction::PointerButton {
+                                                                    button,
+                                                                    pressed: false,
+                                                                    x: dx,
+                                                                    y: dy,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                continue;
+                                            }
+
+                                            // Desktop mouse handling + ZoomArea box-select + Pan / middle-drag pan.
                                             match event.kind {
                                                 PointerEventKind::Move => {
-                                                    h.0.on_input(InputAction::PointerMoveAbs { x: nx, y: ny });
+                                                    let mut g = gs.borrow_mut();
+                                                    if g.middle_panning {
+                                                        if let Some(prev) = g.drag_last {
+                                                            let dvx = (event.position.x - prev.x)
+                                                                / rw_px.max(1.0);
+                                                            let dvy = (event.position.y - prev.y)
+                                                                / rh_px.max(1.0);
+                                                            let next = pan_region(reg, dvx, dvy);
+                                                            rc.set(next);
+                                                            h.0.on_set_region(
+                                                                next.0, next.1, next.2, next.3,
+                                                            );
+                                                        }
+                                                        g.drag_last = Some(event.position);
+                                                    } else if cur_tool == ViewerTool::ZoomArea {
+                                                        if let Some(start) = g.drag_start {
+                                                            let (sx, sy) = map_pointer(
+                                                                start.x, start.y, vw, vh, fw, fh,
+                                                            );
+                                                            drag_st.set(Some((
+                                                                sx.min(vx),
+                                                                sy.min(vy),
+                                                                sx.max(vx),
+                                                                sy.max(vy),
+                                                            )));
+                                                        }
+                                                    } else if cur_tool == ViewerTool::Pan {
+                                                        if let Some(prev) = g.drag_last {
+                                                            let dvx = (event.position.x - prev.x)
+                                                                / rw_px.max(1.0);
+                                                            let dvy = (event.position.y - prev.y)
+                                                                / rh_px.max(1.0);
+                                                            let next = pan_region(reg, dvx, dvy);
+                                                            rc.set(next);
+                                                            h.0.on_set_region(
+                                                                next.0, next.1, next.2, next.3,
+                                                            );
+                                                            g.drag_last = Some(event.position);
+                                                        }
+                                                    } else {
+                                                        h.0.on_input(InputAction::PointerMoveAbs {
+                                                            x: dx,
+                                                            y: dy,
+                                                        });
+                                                    }
                                                 }
                                                 PointerEventKind::Down => {
-                                                    h.0.on_input(InputAction::PointerButton {
-                                                        button: MouseButton::Left,
-                                                        pressed: true,
-                                                        x: nx,
-                                                        y: ny,
-                                                    });
+                                                    let mut g = gs.borrow_mut();
+                                                    if cur_tool == ViewerTool::ZoomArea {
+                                                        g.drag_start = Some(event.position);
+                                                        drag_st.set(Some((vx, vy, vx, vy)));
+                                                    } else if cur_tool == ViewerTool::Pan {
+                                                        g.drag_last = Some(event.position);
+                                                    } else {
+                                                        h.0.on_input(InputAction::PointerButton {
+                                                            button: MouseButton::Left,
+                                                            pressed: true,
+                                                            x: dx,
+                                                            y: dy,
+                                                        });
+                                                    }
                                                 }
                                                 PointerEventKind::Up => {
-                                                    h.0.on_input(InputAction::PointerButton {
-                                                        button: MouseButton::Left,
-                                                        pressed: false,
-                                                        x: nx,
-                                                        y: ny,
-                                                    });
+                                                    let mut g = gs.borrow_mut();
+                                                    if cur_tool == ViewerTool::ZoomArea {
+                                                        if let Some(start) = g.drag_start.take() {
+                                                            let (sx, sy) = map_pointer(
+                                                                start.x, start.y, vw, vh, fw, fh,
+                                                            );
+                                                            let (x0, y0, x1, y1) = (
+                                                                sx.min(vx),
+                                                                sy.min(vy),
+                                                                sx.max(vx),
+                                                                sy.max(vy),
+                                                            );
+                                                            drag_st.set(None);
+                                                            if x1 - x0 >= 0.04 && y1 - y0 >= 0.04 {
+                                                                let next = sanitize_region(
+                                                                    reg.0 + x0 * reg.2,
+                                                                    reg.1 + y0 * reg.3,
+                                                                    (x1 - x0) * reg.2,
+                                                                    (y1 - y0) * reg.3,
+                                                                );
+                                                                rc.set(next);
+                                                                h.0.on_set_region(
+                                                                    next.0, next.1, next.2, next.3,
+                                                                );
+                                                                tool_st.set(ViewerTool::Pointer);
+                                                            }
+                                                        }
+                                                    } else if cur_tool == ViewerTool::Pan {
+                                                        g.drag_last = None;
+                                                    } else {
+                                                        h.0.on_input(InputAction::PointerButton {
+                                                            button: MouseButton::Left,
+                                                            pressed: false,
+                                                            x: dx,
+                                                            y: dy,
+                                                        });
+                                                    }
                                                 }
                                                 PointerEventKind::ButtonDown(btn) => {
-                                                    h.0.on_input(InputAction::PointerButton {
-                                                        button: map_mouse_button(btn),
-                                                        pressed: true,
-                                                        x: nx,
-                                                        y: ny,
-                                                    });
+                                                    if btn == PointerButton::Middle
+                                                        && (reg.2 < 0.99 || reg.3 < 0.99)
+                                                    {
+                                                        let mut g = gs.borrow_mut();
+                                                        g.middle_panning = true;
+                                                        g.drag_last = Some(event.position);
+                                                    } else {
+                                                        h.0.on_input(InputAction::PointerButton {
+                                                            button: map_mouse_button(btn),
+                                                            pressed: true,
+                                                            x: dx,
+                                                            y: dy,
+                                                        });
+                                                    }
                                                 }
                                                 PointerEventKind::ButtonUp(btn) => {
-                                                    h.0.on_input(InputAction::PointerButton {
-                                                        button: map_mouse_button(btn),
-                                                        pressed: false,
-                                                        x: nx,
-                                                        y: ny,
-                                                    });
+                                                    if btn == PointerButton::Middle
+                                                        && gs.borrow().middle_panning
+                                                    {
+                                                        let mut g = gs.borrow_mut();
+                                                        g.middle_panning = false;
+                                                        g.drag_last = None;
+                                                    } else {
+                                                        h.0.on_input(InputAction::PointerButton {
+                                                            button: map_mouse_button(btn),
+                                                            pressed: false,
+                                                            x: dx,
+                                                            y: dy,
+                                                        });
+                                                    }
                                                 }
                                                 PointerEventKind::Scroll => {
                                                     h.0.on_input(InputAction::Scroll {
@@ -937,6 +1308,25 @@ fn ViewerScreen(
                                     text_style(14.0, Color::WHITE, false),
                                 );
                             },
+                        );
+                    }
+
+                    // Drag-to-zoom selection rectangle overlay.
+                    if let Some((x0, y0, x1, y1)) = drag_rect.get() {
+                        let (vw, vh) = view_size.with(|c| c.get());
+                        let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
+                        let rx = ox + x0 * rw;
+                        let ry = oy + y0 * rh;
+                        let rwidth = ((x1 - x0) * rw).max(2.0);
+                        let rheight = ((y1 - y0) * rh).max(2.0);
+                        Box(
+                            Modifier::empty()
+                                .offset(rx, ry)
+                                .size(Size::new(rwidth, rheight))
+                                .background(Color::rgba(0.24, 0.62, 1.0, 0.24))
+                                .rounded_corners(4.0),
+                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                            || {},
                         );
                     }
 
@@ -1004,6 +1394,9 @@ fn ViewerScreen(
                         let name = state.connected_name.clone().unwrap_or_default();
                         let codec = state.active_codec;
                         let hv = hud_visible.clone();
+                        let rc_outer = region_cell.with(Clone::clone);
+                        let tool_outer = tool.clone();
+                        let cur_outer = cursor.clone();
                         move || {
                             Column(
                                 Modifier::empty()
@@ -1017,6 +1410,9 @@ fn ViewerScreen(
                                     let h = h.clone();
                                     let name = name.clone();
                                     let hv = hv.clone();
+                                    let rc_mid = rc_outer.clone();
+                                    let tool_mid = tool_outer.clone();
+                                    let cur_mid = cur_outer.clone();
                                     move || {
                                         Row(
                                             Modifier::empty(),
@@ -1054,7 +1450,165 @@ fn ViewerScreen(
                                             {
                                                 let h = h.clone();
                                                 let hv = hv.clone();
+                                                let rc_hud = rc_mid.clone();
+                                                let tool_hud = tool_mid.clone();
+                                                let cur_cur = cur_mid.clone();
                                                 move || {
+                                                    // Zoom & gesture controls (true host-side ROI crop + mobile helpers)
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hz = h.clone();
+                                                                let rc = rc_hud.clone();
+                                                                move |_pt| {
+                                                                    let next = zoom_region_around(rc.get(), 0.5, 0.5, 0.6667);
+                                                                    rc.set(next);
+                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text("-", Modifier::empty(), text_style(10.0, Color::WHITE, true));
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(if zoom_factor > 1.02 {
+                                                                Color::rgba(0.18, 0.44, 0.66, 0.95)
+                                                            } else {
+                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
+                                                            })
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hz = h.clone();
+                                                                let rc = rc_hud.clone();
+                                                                let ts = tool_hud.clone();
+                                                                move |_pt| {
+                                                                    rc.set((0.0, 0.0, 1.0, 1.0));
+                                                                    hz.0.on_set_region(0.0, 0.0, 1.0, 1.0);
+                                                                    ts.set(ViewerTool::Pointer);
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        move || {
+                                                            Text(
+                                                                format!("{zoom_factor:.1}x"),
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, zoom_factor > 1.02),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hz = h.clone();
+                                                                let rc = rc_hud.clone();
+                                                                move |_pt| {
+                                                                    let next = zoom_region_around(rc.get(), 0.5, 0.5, 1.5);
+                                                                    rc.set(next);
+                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text("+", Modifier::empty(), text_style(10.0, Color::WHITE, true));
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(if active_tool == ViewerTool::ZoomArea {
+                                                                accent
+                                                            } else {
+                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
+                                                            })
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let ts = tool_hud.clone();
+                                                                move |_pt| {
+                                                                    ts.set(if active_tool == ViewerTool::ZoomArea {
+                                                                        ViewerTool::Pointer
+                                                                    } else {
+                                                                        ViewerTool::ZoomArea
+                                                                    });
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        move || {
+                                                            Text(
+                                                                "Area",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, active_tool == ViewerTool::ZoomArea),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(if active_tool == ViewerTool::Pan {
+                                                                accent
+                                                            } else {
+                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
+                                                            })
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let ts = tool_hud.clone();
+                                                                move |_pt| {
+                                                                    ts.set(if active_tool == ViewerTool::Pan {
+                                                                        ViewerTool::Pointer
+                                                                    } else {
+                                                                        ViewerTool::Pan
+                                                                    });
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        move || {
+                                                            Text(
+                                                                "Pan",
+                                                                Modifier::empty(),
+                                                                text_style(10.0, Color::WHITE, active_tool == ViewerTool::Pan),
+                                                            );
+                                                        },
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
+                                                            .rounded_corners(4.0)
+                                                            .padding_symmetric(6.0, 3.0)
+                                                            .clickable({
+                                                                let hr = h.clone();
+                                                                let rc = rc_hud.clone();
+                                                                let cc = cur_cur.clone();
+                                                                move |_pt| {
+                                                                    let reg = rc.get();
+                                                                    let (cx, cy) = cc.as_ref().map_or((0.5, 0.5), |c| (c.0, c.1));
+                                                                    let (rx, ry) = (reg.0 + cx.clamp(0.0, 1.0) * reg.2, reg.1 + cy.clamp(0.0, 1.0) * reg.3);
+                                                                    hr.0.on_input(InputAction::PointerButton {
+                                                                        button: MouseButton::Right,
+                                                                        pressed: true,
+                                                                        x: rx,
+                                                                        y: ry,
+                                                                    });
+                                                                    hr.0.on_input(InputAction::PointerButton {
+                                                                        button: MouseButton::Right,
+                                                                        pressed: false,
+                                                                        x: rx,
+                                                                        y: ry,
+                                                                    });
+                                                                }
+                                                            }),
+                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                                        || {
+                                                            Text("R-Clk", Modifier::empty(), text_style(10.0, Color::WHITE, false));
+                                                        },
+                                                    );
                                                     for mode in [
                                                         CodecMode::Auto,
                                                         CodecMode::Tiles,

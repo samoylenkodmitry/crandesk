@@ -110,6 +110,8 @@ pub trait ScreenCapturer: Send {
     fn displays(&self) -> Vec<DisplayInfo>;
     fn select_display(&mut self, index: u8) -> Result<(), String>;
     fn set_prefer_yuv(&mut self, _yuv: bool) {}
+    /// Crops capture & encoding to a normalized region `[0.0, 1.0]` in full-display space.
+    fn set_region(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 
