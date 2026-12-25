@@ -64,17 +64,17 @@ mod macos {
 
     pub fn read() -> Option<ClipboardPayload> {
         // Inspect NSPasteboard type priority so copying text after an image returns text,
-        // and copying any macOS image (PNG or TIFF screenshot) returns PNG bytes.
-        let out = Command::new("osascript")
-            .args([
-                "-l",
-                "JavaScript",
-                "-e",
-                r#"
-ObjC.import("AppKit");
-const pb = $.NSPasteboard.generalPasteboard;
-const types = ObjC.unwrap(pb.types);
-if (!types) { ""; } else {
+        // and copying any macOS image (PNG or TIFF screenshot) writes raw PNG bytes directly
+        // to a temp file (avoids slow multi-MB base64 encoding over stdout).
+        let tmp =
+            std::env::temp_dir().join(format!("crandesk-read-{}.png", crandesk_proto::now_ns()));
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        let script = r#"
+function run(argv) {
+  ObjC.import("AppKit");
+  const pb = $.NSPasteboard.generalPasteboard;
+  const types = ObjC.unwrap(pb.types);
+  if (!types) return "";
   const list = types.map(t => ObjC.unwrap(t));
   let pick = "";
   for (const t of list) {
@@ -93,29 +93,39 @@ if (!types) { ""; } else {
         }
       }
     }
-    if (png && !png.isNil() && png.length > 0) {
-      "PNG:" + ObjC.unwrap(png.base64EncodedStringWithOptions(0));
-    } else { ""; }
+    if (png && !png.isNil() && png.length > 0 && png.writeToFileAtomically(argv[0], true)) {
+      return "PNGFILE";
+    }
+    return "";
   } else if (pick === "public.utf8-plain-text") {
     const s = pb.stringForType($.NSPasteboardTypeString);
-    (s && !s.isNil()) ? ("TXT:" + ObjC.unwrap(s)) : "";
-  } else { ""; }
+    return (s && !s.isNil()) ? ("TXT:" + ObjC.unwrap(s)) : "";
+  }
+  return "";
 }
-"#,
-            ])
+"#;
+        let out = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script, "--", &tmp_s])
             .output()
             .ok()?;
         if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp);
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout);
         let s = s.trim_end_matches(&['\r', '\n'][..]);
-        if let Some(b64) = s.strip_prefix("PNG:") {
-            let bytes = decode_b64(b64)?;
-            if !bytes.is_empty() {
-                return Some(ClipboardPayload::ImagePng(bytes));
+        if s == "PNGFILE" {
+            let bytes = std::fs::read(&tmp).ok();
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(b) = bytes
+                && !b.is_empty()
+            {
+                return Some(ClipboardPayload::ImagePng(b));
             }
-        } else if let Some(txt) = s.strip_prefix("TXT:") {
+            return None;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(txt) = s.strip_prefix("TXT:") {
             return Some(ClipboardPayload::Text(txt.to_owned()));
         }
         None
@@ -150,31 +160,6 @@ function run(argv) {
             .args(["-l", "JavaScript", "-e", script, "--", &path_s])
             .status();
         let _ = std::fs::remove_file(&tmp);
-    }
-
-    fn decode_b64(input: &str) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(input.len() * 3 / 4);
-        let mut buf = 0u32;
-        let mut bits = 0u32;
-        for b in input.bytes() {
-            let val = match b {
-                b'A'..=b'Z' => (b - b'A') as u32,
-                b'a'..=b'z' => (b - b'a' + 26) as u32,
-                b'0'..=b'9' => (b - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' => break,
-                b' ' | b'\n' | b'\r' | b'\t' => continue,
-                _ => return None,
-            };
-            buf = (buf << 6) | val;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-            }
-        }
-        Some(out)
     }
 }
 

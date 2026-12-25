@@ -1587,7 +1587,6 @@ fn ViewerScreen(
                                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                                             {
                                                 let h = h.clone();
-                                                let hv = hv.clone();
                                                 let rc_hud = rc_mid.clone();
                                                 let tool_hud = tool_mid.clone();
                                                 let cur_cur = cur_mid.clone();

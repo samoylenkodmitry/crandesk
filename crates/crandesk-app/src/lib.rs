@@ -413,24 +413,47 @@ impl DeskUiHost for AppController {
     }
 
     fn on_paste_clipboard(&self, text: String) {
-        if let Some(ref s) = *self.session.lock() {
-            if let Some(png) = crate::ios_clip::read_png() {
-                s.send_clipboard_image(png);
-                return;
-            }
-            match crandesk_host::clipboard::read_clipboard() {
-                Some(crandesk_host::clipboard::ClipboardPayload::ImagePng(png)) => {
-                    s.send_clipboard_image(png);
+        let session = self.session.clone();
+        let shared = self.shared.clone();
+        shared.lock().status_line = "Sending clipboard...".into();
+        std::thread::Builder::new()
+            .name("crandesk-paste".into())
+            .spawn(move || {
+                // Read clipboard completely off the UI thread so large images never freeze the app.
+                let payload = if let Some(png) = crate::ios_clip::read_png() {
+                    Some(crandesk_host::clipboard::ClipboardPayload::ImagePng(png))
+                } else {
+                    crandesk_host::clipboard::read_clipboard().or_else(|| {
+                        (!text.is_empty()).then_some(crandesk_host::clipboard::ClipboardPayload::Text(text))
+                    })
+                };
+                let Some(payload) = payload else {
+                    shared.lock().status_line = "Clipboard is empty.".into();
+                    return;
+                };
+                if let Some(ref s) = *session.lock() {
+                    match payload {
+                        crandesk_host::clipboard::ClipboardPayload::ImagePng(png) => {
+                            if png.len() > 14 * 1024 * 1024 {
+                                shared.lock().status_line = format!(
+                                    "Clipboard image too large ({:.1} MB > 14 MB limit).",
+                                    png.len() as f32 / (1024.0 * 1024.0)
+                                );
+                                return;
+                            }
+                            let kb = png.len().div_ceil(1024);
+                            s.send_clipboard_image(png);
+                            shared.lock().status_line = format!("Pasted {kb} KB image to host.");
+                        }
+                        crandesk_host::clipboard::ClipboardPayload::Text(t) => {
+                            let chars = t.chars().count();
+                            s.send_clipboard_paste(t);
+                            shared.lock().status_line = format!("Pasted {chars} chars to host.");
+                        }
+                    }
                 }
-                Some(crandesk_host::clipboard::ClipboardPayload::Text(t)) if !t.is_empty() => {
-                    s.send_clipboard_paste(t);
-                }
-                _ if !text.is_empty() => {
-                    s.send_clipboard_paste(text);
-                }
-                _ => {}
-            }
-        }
+            })
+            .ok();
     }
 
     fn take_received_clipboard(&self) -> Option<String> {

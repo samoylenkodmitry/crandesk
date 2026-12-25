@@ -619,13 +619,19 @@ impl ViewerSession {
                         }
                         Ok(ControlMsg::ClipboardImage { png, .. }) => {
                             let kb = png.len().div_ceil(1024);
-                            if cfg!(target_os = "ios") {
-                                crate::ios_clip::write_png(&png);
-                            } else {
-                                crandesk_host::clipboard::write_clipboard_png(&png);
-                            }
-                            shared_ctrl.lock().status_line =
-                                format!("Copied {kb} KB image from host clipboard.");
+                            let sh_w = shared_ctrl.clone();
+                            std::thread::Builder::new()
+                                .name("crandesk-clip-write".into())
+                                .spawn(move || {
+                                    if cfg!(target_os = "ios") {
+                                        crate::ios_clip::write_png(&png);
+                                    } else {
+                                        crandesk_host::clipboard::write_clipboard_png(&png);
+                                    }
+                                    sh_w.lock().status_line =
+                                        format!("Copied {kb} KB image from host clipboard.");
+                                })
+                                .ok();
                         }
                         Ok(ControlMsg::Bye) => break,
                         Ok(_) => {}
