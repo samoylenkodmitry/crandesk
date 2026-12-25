@@ -1,6 +1,8 @@
 //! Hardware low-latency H.264/HEVC encoder wrappers (`cranvr-vt` on macOS, VA-API/NVENC on Linux).
 
-use crate::{CapturedFrame, VideoEncoder};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::CapturedFrame;
+use crate::VideoEncoder;
 use crandesk_proto::message::WireVideoCodec;
 
 /// Attempts to create a hardware low-latency encoder for `codec`.
@@ -14,15 +16,26 @@ pub fn open_video_encoder(
 ) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
-        return macos_vt::VtEncoder::open(codec, width, height, fps, bitrate_bps)
-            .ok()
-            .map(|e| Box::new(e) as Box<dyn VideoEncoder>);
+        return match macos_vt::VtEncoder::open(codec, width, height, fps, bitrate_bps) {
+            Ok(e) => {
+                log::info!("VideoToolbox {codec:?} encoder opened ({width}x{height}@{fps})");
+                Some(Box::new(e) as Box<dyn VideoEncoder>)
+            }
+            Err(err) => {
+                log::warn!("VideoToolbox {codec:?} encoder unavailable: {err}");
+                None
+            }
+        };
     }
     #[cfg(target_os = "linux")]
     {
-        return linux_ffmpeg::FfmpegHwEncoder::open(codec, width, height, fps, bitrate_bps)
-            .ok()
-            .map(|e| Box::new(e) as Box<dyn VideoEncoder>);
+        return match linux_ffmpeg::FfmpegHwEncoder::open(codec, width, height, fps, bitrate_bps) {
+            Ok(e) => Some(Box::new(e) as Box<dyn VideoEncoder>),
+            Err(err) => {
+                log::warn!("Linux HW {codec:?} encoder unavailable: {err}");
+                None
+            }
+        };
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -309,7 +322,7 @@ mod linux_ffmpeg {
             return Err(format!("ffmpeg exited early: {status}"));
         }
 
-        Ok(Self {
+        Ok(FfmpegHwEncoder {
             codec,
             child,
             stdin,

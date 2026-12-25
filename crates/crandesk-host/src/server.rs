@@ -520,53 +520,60 @@ fn serve_session(
                     video_enc::open_video_encoder(wc, frame.width, frame.height, max_fps, bitrate_bps);
                 video_dims = (frame.width, frame.height, wc);
             }
-            if let Some(ref mut venc) = video_encoder
-                && let Ok(Some((au, is_key))) = venc.encode(&frame, force)
-            {
-                let t_enc = now_ns();
-                frame_seq = frame_seq.wrapping_add(1);
-                let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
-                let frag_count = au.len().div_ceil(max_chunk).max(1);
-                let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
-                for idx in 0..frag_count {
-                    let off = idx * max_chunk;
-                    let end = (off + max_chunk).min(au.len());
-                    let mut flags = 0;
-                    if is_key {
-                        flags |= video_flags::KEYFRAME;
+            if let Some(ref mut venc) = video_encoder {
+                match venc.encode(&frame, force) {
+                    Ok(Some((au, is_key))) => {
+                        let t_enc = now_ns();
+                        frame_seq = frame_seq.wrapping_add(1);
+                        let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
+                        let frag_count = au.len().div_ceil(max_chunk).max(1);
+                        let mut pkt = Vec::with_capacity(MAX_UDP_PAYLOAD);
+                        for idx in 0..frag_count {
+                            let off = idx * max_chunk;
+                            let end = (off + max_chunk).min(au.len());
+                            let mut flags = 0;
+                            if is_key {
+                                flags |= video_flags::KEYFRAME;
+                            }
+                            if frame.cursor_baked {
+                                flags |= video_flags::CURSOR_BAKED;
+                            }
+                            let hdr = VideoHeader {
+                                flags,
+                                codec: wc,
+                                frame_seq,
+                                width: frame.width as u16,
+                                height: frame.height as u16,
+                                total_len: au.len() as u32,
+                                frag_offset: off as u32,
+                                ack_input_seq: ack_seq,
+                                t_capture_ns: frame.t_capture_ns,
+                                t_encode_ns: t_enc,
+                                frag_index: idx as u16,
+                                frag_count: frag_count as u16,
+                            };
+                            pkt.resize(VIDEO_HEADER_LEN, 0);
+                            let hslice: &mut [u8; VIDEO_HEADER_LEN] =
+                                (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
+                            hdr.encode(hslice);
+                            pkt.extend_from_slice(&au[off..end]);
+                            if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
+                                let _ = udp.send_to(pbuf.datagram(), udp_dst);
+                            }
+                        }
+                        sent_video = true;
+                        last_send = Instant::now();
                     }
-                    if frame.cursor_baked {
-                        flags |= video_flags::CURSOR_BAKED;
-                    }
-                    let hdr = VideoHeader {
-                        flags,
-                        codec: wc,
-                        frame_seq,
-                        width: frame.width as u16,
-                        height: frame.height as u16,
-                        total_len: au.len() as u32,
-                        frag_offset: off as u32,
-                        ack_input_seq: ack_seq,
-                        t_capture_ns: frame.t_capture_ns,
-                        t_encode_ns: t_enc,
-                        frag_index: idx as u16,
-                        frag_count: frag_count as u16,
-                    };
-                    pkt.resize(VIDEO_HEADER_LEN, 0);
-                    let hslice: &mut [u8; VIDEO_HEADER_LEN] =
-                        (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
-                    hdr.encode(hslice);
-                    pkt.extend_from_slice(&au[off..end]);
-                    if udp_tx.seal(&pkt, &mut pbuf).is_ok() {
-                        let _ = udp.send_to(pbuf.datagram(), udp_dst);
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("video encode failed: {e}");
+                        video_encoder = None;
                     }
                 }
-                sent_video = true;
-                last_send = Instant::now();
             }
         }
 
-        if !sent_video && !tiles.is_empty() {
+        if !sent_video && !tiles.is_empty() && matches!(choice, StreamChoice::Tiles) {
             let t_enc = now_ns();
             frame_seq = frame_seq.wrapping_add(1);
             let pkts = packetize_tiles(

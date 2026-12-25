@@ -7,7 +7,7 @@ fn main() {
     use std::rc::Rc;
 
     let ctrl = DeskHostHandle(Rc::new(AppController::new(None, false)));
-    if let Err(err) = cranpose::IosAppLauncher::new()
+    if let Err(err) = cranpose::AppLauncher::new()
         .with_title("CranDesk")
         .try_run(move || {
             CranDeskRoot(ctrl.clone());

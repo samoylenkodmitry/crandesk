@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Install Linux X11 dev libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev
+      - name: Run protocol and core tests
+        run: cargo test -p crandesk-proto -p crandesk-core
+      - name: Check workspace
+        run: cargo check -p crandesk-proto -p crandesk-core -p crandesk-ui -p crandesk-host

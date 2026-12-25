@@ -1,6 +1,7 @@
 //! CranDesk multiplatform Cranpose app (`desktop`, `android`, `ios`).
 
 pub mod client;
+pub mod video_dec;
 
 use crate::client::ViewerSession;
 use cranpose::prelude::*;
@@ -258,4 +259,18 @@ impl DeskUiHost for AppController {
 #[composable]
 pub fn CranDeskRoot(host: DeskHostHandle) {
     CranDeskApp(host);
+}
+
+#[cfg(all(feature = "android", target_os = "android"))]
+#[composable]
+fn AndroidEntry() {
+    let ctrl = cranpose_core::remember(|| DeskHostHandle(std::rc::Rc::new(AppController::new(None, false))))
+        .with(Clone::clone);
+    CranDeskRoot(ctrl);
+}
+
+#[cfg(all(feature = "android", target_os = "android"))]
+cranpose::android_main! {
+    launcher: cranpose::AppLauncher::new().with_title("CranDesk"),
+    content: AndroidEntry,
 }

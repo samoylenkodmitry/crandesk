@@ -230,7 +230,7 @@ pub struct X11Capturer {
     width: u32,
     height: u32,
     image: *mut XImage,
-    shm: XShmSegmentInfo,
+    shm: Box<XShmSegmentInfo>,
     damage: Damage,
     has_damage: bool,
     first_frame: bool,
@@ -254,19 +254,20 @@ impl X11Capturer {
             let visual = XDefaultVisual(dpy, screen);
             let depth = XDefaultDepth(dpy, screen) as c_uint;
 
-            let mut shm = XShmSegmentInfo {
+            // Heap-pin XShmSegmentInfo because XShmCreateImage stores a pointer to it in image->obdata.
+            let mut shm = Box::new(XShmSegmentInfo {
                 shmseg: 0,
                 shmid: -1,
                 shmaddr: ptr::null_mut(),
                 read_only: 0,
-            };
+            });
             let image = XShmCreateImage(
                 dpy,
                 visual,
                 depth,
                 ZPixmap,
                 ptr::null_mut(),
-                &mut shm,
+                shm.as_mut(),
                 width,
                 height,
             );
@@ -290,7 +291,7 @@ impl X11Capturer {
             }
             shm.shmaddr = addr as *mut c_char;
             (*image).data = shm.shmaddr;
-            if XShmAttach(dpy, &mut shm) == 0 {
+            if XShmAttach(dpy, shm.as_mut()) == 0 {
                 shmdt(shm.shmaddr as *const c_void);
                 shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
                 XDestroyImage(image);
@@ -298,8 +299,6 @@ impl X11Capturer {
                 return Err("XShmAttach failed".into());
             }
             XSync(dpy, 0);
-            // Mark segment for auto-cleanup once detached/exited.
-            shmctl(shm.shmid, IPC_RMID, ptr::null_mut());
 
             let mut ev = 0;
             let mut er = 0;
@@ -361,9 +360,11 @@ impl Drop for X11Capturer {
             if self.damage != 0 {
                 XDamageDestroy(self.dpy, self.damage);
             }
-            XShmDetach(self.dpy, &mut self.shm);
+            XShmDetach(self.dpy, self.shm.as_mut());
+            XSync(self.dpy, 0);
             XDestroyImage(self.image);
             shmdt(self.shm.shmaddr as *const c_void);
+            shmctl(self.shm.shmid, IPC_RMID, ptr::null_mut());
             XCloseDisplay(self.dpy);
         }
     }

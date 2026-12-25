@@ -53,6 +53,7 @@ pub struct ViewerShared {
     pub cursor_norm: (f32, f32),
     pub cursor_visible: bool,
     pub last_video_nal: Option<(crandesk_proto::message::WireVideoCodec, bool, Vec<u8>)>,
+    pub video_frames: Option<cranpose_services::DecodedFrames>,
 }
 
 impl Default for ViewerShared {
@@ -71,6 +72,7 @@ impl Default for ViewerShared {
             cursor_norm: (0.5, 0.5),
             cursor_visible: false,
             last_video_nal: None,
+            video_frames: None,
         }
     }
 }
@@ -276,6 +278,7 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut asm = TilePacketAssembler::new();
                 let mut dec = TileDecoder::new();
+                let mut vdec = crate::video_dec::LowLatencyDecoder::new();
                 let mut video_asm: HashMap<u32, (VideoHeader, Vec<Option<Vec<u8>>>, usize)> =
                     HashMap::new();
                 let mut latest_rtt_ns = 0u64;
@@ -376,7 +379,7 @@ impl ViewerSession {
                                                     let mut bc = bc_rx.lock();
                                                     bc.2 += 1;
                                                     let secs = bc.0.elapsed().as_secs_f32();
-                                                    if secs >= 0.25 || sh.stats.samples == 0 || bc.2 == 1 {
+                                                    if secs >= 0.25 || sh.stats.samples == 0 {
                                                         let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
                                                         let mbps = if secs > 0.001 {
                                                             (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
@@ -430,24 +433,40 @@ impl ViewerSession {
                                             for p in parts.into_iter().flatten() {
                                                 au.extend_from_slice(&p);
                                             }
+                                            let is_key = hdr.flags & crandesk_proto::wire::video_flags::KEYFRAME != 0;
+                                            let t_dec0 = now_ns();
+                                            let maybe_new_queue = match vdec.submit(
+                                                hdr.codec,
+                                                hdr.width as u32,
+                                                hdr.height as u32,
+                                                is_key,
+                                                &au,
+                                                hdr.frame_seq as u64,
+                                            ) {
+                                                Ok(q) => q,
+                                                Err(e) => {
+                                                    log::warn!("hardware video decode error: {e}");
+                                                    None
+                                                }
+                                            };
+                                            let t_dec1 = now_ns();
                                             let mut sh = shared_rx.lock();
                                             sh.frame_size = (hdr.width as u32, hdr.height as u32);
-                                            sh.last_video_nal = Some((
-                                                hdr.codec,
-                                                hdr.flags & crandesk_proto::wire::video_flags::KEYFRAME != 0,
-                                                au,
-                                            ));
+                                            if let Some(q) = maybe_new_queue {
+                                                sh.video_frames = Some(q);
+                                            }
+                                            sh.last_video_nal = Some((hdr.codec, is_key, au));
                                             sh.frame_gen += 1;
                                             let enc_ns = hdr.t_encode_ns.saturating_sub(hdr.t_capture_ns);
+                                            let dec_ns = t_dec1.saturating_sub(t_dec0);
                                             let one_way = latest_rtt_ns / 2;
-                                            let t_now = now_ns();
                                             let e2e_ns = in_times_rx
                                                 .lock()
                                                 .remove(&hdr.ack_input_seq)
-                                                .map(|t_in| t_now.saturating_sub(t_in))
-                                                .unwrap_or(one_way + enc_ns);
+                                                .map(|t_in| t_dec1.saturating_sub(t_in))
+                                                .unwrap_or(one_way + enc_ns + dec_ns);
                                             let mut h = hist_rx.lock();
-                                            h.push(latest_rtt_ns, enc_ns, one_way, 0, e2e_ns);
+                                            h.push(latest_rtt_ns, enc_ns, one_way, dec_ns, e2e_ns);
                                             let mut bc = bc_rx.lock();
                                             bc.2 += 1;
                                             let secs = bc.0.elapsed().as_secs_f32();

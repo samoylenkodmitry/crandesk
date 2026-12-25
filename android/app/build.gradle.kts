@@ -8,6 +8,8 @@ cranpose {
     cargoPackage.set("crandesk-app")
     label.set("CranDesk")
     features.set(listOf("android"))
+    debugAbis.set(listOf("arm64-v8a"))
+    releaseAbis.set(listOf("arm64-v8a"))
 }
 
 android {

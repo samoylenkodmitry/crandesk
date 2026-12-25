@@ -9,7 +9,7 @@ license.workspace = true
 default = ["desktop"]
 desktop = ["cranpose/desktop", "cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
 android = ["cranpose/android", "cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
-ios = ["cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
+ios = ["cranpose/ios", "cranpose/renderer-wgpu", "cranpose/embedded-default-font", "cranpose/video"]
 
 [lib]
 name = "crandesk_app"
