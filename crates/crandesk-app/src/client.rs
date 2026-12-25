@@ -170,8 +170,9 @@ impl ViewerSession {
             other => return Err(format!("unexpected welcome: {other:?}")),
         };
         if requires_approval {
-            shared.lock().status_line =
-                format!("Waiting for approval on {host_name} (check its CranDesk app)...");
+            shared.lock().status_line = format!(
+                "Waiting for approval on {host_name} — open CranDesk on {host_name} and tap Allow"
+            );
             let _ = sess.ctrl_rx.set_read_timeout(Some(Duration::from_secs(65)));
         }
         match sess.ctrl_rx.recv().map_err(|e| format!("read ready: {e}"))? {
@@ -608,7 +609,9 @@ impl ViewerSession {
                     match ctrl_rx.recv() {
                         Ok(ControlMsg::Displays(d)) => {
                             if let Some(first) = d.first() {
-                                shared_ctrl.lock().frame_size = (first.width, first.height);
+                                let mut sh = shared_ctrl.lock();
+                                sh.frame_size = (first.width, first.height);
+                                sh.display_size = (first.width, first.height);
                             }
                         }
                         Ok(ControlMsg::Clipboard { text, .. }) => {
@@ -670,6 +673,14 @@ impl ViewerSession {
                             ) => {}
                         Err(_) => break,
                     }
+                }
+                if !stop_ctrl.swap(true, Ordering::AcqRel) {
+                    let mut sh = shared_ctrl.lock();
+                    sh.connected_name = None;
+                    sh.active_path = None;
+                    sh.active_addr.clear();
+                    sh.has_video_frame = false;
+                    sh.status_line = "Disconnected from host.".into();
                 }
             })
             .map_err(|e| format!("spawn ctrl rx: {e}"))?;

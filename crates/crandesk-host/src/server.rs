@@ -66,6 +66,19 @@ impl Drop for RunningHost {
     }
 }
 
+struct HostSessionSlots {
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    stream_gate: Mutex<()>,
+}
+
+struct ActiveFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Starts the CranDesk host listener, discovery responder, and per-session streaming workers.
 pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -128,6 +141,10 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     let stop_accept = stop.clone();
     let cfg_clone = cfg.clone();
     let port = cfg.port;
+    let slots = Arc::new(HostSessionSlots {
+        active_cancel: Mutex::new(None),
+        stream_gate: Mutex::new(()),
+    });
     thread::Builder::new()
         .name("crandesk-host-accept".into())
         .spawn(move || {
@@ -141,19 +158,31 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                     Ok((stream, addr)) => {
                         let _ = stream.set_nonblocking(false);
                         log::info!("incoming viewer from {addr}");
-                        session_active.store(true, Ordering::Release);
-                        if let Err(e) = serve_session(
-                            stream,
-                            addr,
-                            &cfg_clone,
-                            &udp_shared,
-                            host_caps,
-                            fp,
-                            &stop_accept,
-                        ) {
-                            log::warn!("session from {addr} ended: {e}");
-                        }
-                        session_active.store(false, Ordering::Release);
+                        // Handle handshake, approval, and session handoff on a dedicated thread
+                        // so waiting for first-time approval (or a stale mobile socket) NEVER
+                        // blocks new connections or UDP discovery.
+                        let cfg_conn = cfg_clone.clone();
+                        let udp_conn = udp_shared.clone();
+                        let stop_conn = stop_accept.clone();
+                        let active_conn = session_active.clone();
+                        let slots_conn = slots.clone();
+                        let _ = thread::Builder::new()
+                            .name("crandesk-host-conn".into())
+                            .spawn(move || {
+                                if let Err(e) = serve_session(
+                                    stream,
+                                    addr,
+                                    &cfg_conn,
+                                    &udp_conn,
+                                    host_caps,
+                                    fp,
+                                    &stop_conn,
+                                    &active_conn,
+                                    &slots_conn,
+                                ) {
+                                    log::warn!("session from {addr} ended: {e}");
+                                }
+                            });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -163,6 +192,9 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                         break;
                     }
                 }
+            }
+            if let Some(old) = slots.active_cancel.lock().take() {
+                old.store(true, Ordering::Release);
             }
         })
         .map_err(|e| format!("spawn host accept: {e}"))?;
@@ -205,6 +237,8 @@ fn serve_session(
     host_caps: u32,
     fp: [u8; 8],
     stop: &Arc<AtomicBool>,
+    session_active: &Arc<AtomicBool>,
+    slots: &Arc<HostSessionSlots>,
 ) -> Result<(), String> {
     let mut sess = host_handshake(stream, &cfg.identity, Duration::from_secs(5))
         .map_err(|e| format!("handshake: {e}"))?;
@@ -222,15 +256,18 @@ fn serve_session(
             other => return Err(format!("expected ClientHello, got {other:?}")),
         };
 
-    let (mut capturer, mut injector, mut cursor) = open_native_backend(
-        cfg.synthetic,
-        cfg.synthetic_width,
-        cfg.synthetic_height,
-        max_fps.max(cfg.max_fps).clamp(1, 240),
-    )?;
-    capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
-    let displays = capturer.displays();
-    let active_display = displays.first().cloned().ok_or("no displays available")?;
+    // Placeholder display metadata for HostWelcome so untrusted peers never start
+    // GPU screen capture or block active sessions while awaiting user approval.
+    // Real display dimensions are sent via `ControlMsg::Displays` once capture starts.
+    let initial_display = crandesk_proto::message::DisplayInfo {
+        index: 0,
+        name: cfg.name.clone(),
+        width: if cfg.synthetic { cfg.synthetic_width } else { 1920 },
+        height: if cfg.synthetic { cfg.synthetic_height } else { 1080 },
+        refresh_hz: max_fps.max(cfg.max_fps).clamp(1, 240),
+        scale_milli: 1000,
+        primary: true,
+    };
 
     let peer_key = sess.info.peer_key;
     let already_trusted = {
@@ -246,8 +283,8 @@ fn serve_session(
         .send(&ControlMsg::HostWelcome {
             host_name: cfg.name.clone(),
             caps: host_caps,
-            displays: displays.clone(),
-            active_display: active_display.index,
+            displays: vec![initial_display],
+            active_display: 0,
             candidates: local_candidates(cfg.port),
             active_codec: pref_codec,
             requires_approval,
@@ -289,6 +326,7 @@ fn serve_session(
                 created_unix_s,
             };
             let _ = write_pending_approval(&store_dir, &rec);
+            let _ = sess.ctrl_rx.set_read_timeout(Some(Duration::from_millis(120)));
             let deadline = Instant::now() + Duration::from_secs(60);
             let decision = loop {
                 if stop.load(Ordering::Acquire) {
@@ -300,7 +338,20 @@ fn serve_session(
                 if Instant::now() >= deadline {
                     break None;
                 }
-                thread::sleep(Duration::from_millis(150));
+                // Abort approval wait immediately if the client disconnects or cancels.
+                match sess.ctrl_rx.recv() {
+                    Ok(ControlMsg::Bye) => break None,
+                    Ok(_) => {}
+                    Err(crandesk_proto::session::SessionError::Proto(
+                        cranvr_proto::Error::Timeout,
+                    )) => {}
+                    Err(crandesk_proto::session::SessionError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break None,
+                }
             };
             clear_pending_approval(&store_dir, &req_id);
             match decision {
@@ -334,18 +385,44 @@ fn serve_session(
         initial_control_allowed = cfg.trust_store.lock().is_control_allowed(&peer_key);
     }
 
+    // Peer is authenticated and approved: preempt any previous/stale streaming session
+    // cleanly so switching between Mac and iPhone (or reconnecting after sleep) is instant.
+    let session_done = Arc::new(AtomicBool::new(false));
+    {
+        let prev = slots.active_cancel.lock().replace(session_done.clone());
+        if let Some(old) = prev {
+            old.store(true, Ordering::Release);
+        }
+    }
+    let _stream_guard = slots.stream_gate.lock();
+    if session_done.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    session_active.store(true, Ordering::Release);
+    let _active_guard = ActiveFlagGuard(session_active.clone());
+
+    let (mut capturer, mut injector, mut cursor) = open_native_backend(
+        cfg.synthetic,
+        cfg.synthetic_width,
+        cfg.synthetic_height,
+        max_fps.max(cfg.max_fps).clamp(1, 240),
+    )?;
+    capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
+    let displays = capturer.displays();
+    let active_display = displays.first().cloned().ok_or("no displays available")?;
+
     sess.ctrl_tx
         .send(&ControlMsg::SessionReady {
             approval_required: requires_approval,
         })
         .map_err(|e| format!("send ready: {e}"))?;
+    let _ = sess.ctrl_tx.send(&ControlMsg::Displays(displays));
 
     let control_allowed = Arc::new(AtomicBool::new(initial_control_allowed));
     let last_trust_check = Arc::new(Mutex::new(Instant::now()));
     let trust_for_input = cfg.trust_store.clone();
     let auto_trust_flag = cfg.auto_trust;
 
-    let session_done = Arc::new(AtomicBool::new(false));
     let force_key = Arc::new(AtomicBool::new(true));
     let last_input_seq = Arc::new(AtomicU32::new(0));
     let peer_udp = Arc::new(Mutex::new(None::<SocketAddr>));
@@ -516,7 +593,7 @@ fn serve_session(
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
-            let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(50)));
             let mut last_poll = Instant::now();
             while !done_ctrl.load(Ordering::Acquire) && !stop_ctrl.load(Ordering::Acquire) {
                 if !auto_trust_flag && last_poll.elapsed() >= Duration::from_millis(250) {
@@ -857,6 +934,7 @@ fn serve_session(
     }
 
     session_done.store(true, Ordering::Release);
+    let _ = ctrl_tx.lock().send(&ControlMsg::Bye);
     let _ = udp_thread.join();
     let _ = ctrl_thread.join();
     Ok(())

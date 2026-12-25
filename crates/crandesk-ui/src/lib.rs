@@ -515,10 +515,17 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
             }
 
             if !state.status_line.is_empty() {
+                let highlight = state.status_line.contains("Waiting for approval")
+                    || state.status_line.contains("failed")
+                    || state.status_line.contains("Cannot connect");
                 Text(
                     state.status_line.clone(),
                     Modifier::empty(),
-                    text_style(12.0, muted, false),
+                    text_style(
+                        if highlight { 13.0 } else { 12.0 },
+                        if highlight { amber } else { muted },
+                        highlight,
+                    ),
                 );
             }
 

@@ -11,6 +11,43 @@ pub struct TailscalePeer {
 
 /// Returns this machine's human-readable hostname without hardcoding any machine names.
 pub fn local_hostname() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::msg_send;
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use std::ffi::{CStr, c_char};
+        let ios_name = autoreleasepool(|_| unsafe {
+            let cls = AnyClass::get(c"UIDevice")?;
+            let dev: *mut AnyObject = msg_send![cls, currentDevice];
+            if dev.is_null() {
+                return None;
+            }
+            for sel_name in ["name", "model"] {
+                let s: *mut AnyObject = if sel_name == "name" {
+                    msg_send![dev, name]
+                } else {
+                    msg_send![dev, model]
+                };
+                if !s.is_null() {
+                    let utf8: *const c_char = msg_send![s, UTF8String];
+                    if !utf8.is_null()
+                        && let Ok(txt) = CStr::from_ptr(utf8).to_str()
+                    {
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("localhost") {
+                            return Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            None
+        });
+        if let Some(name) = ios_name {
+            return name;
+        }
+        return "iPhone".into();
+    }
     #[cfg(target_os = "android")]
     {
         unsafe extern "C" {

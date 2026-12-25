@@ -210,6 +210,9 @@ impl AppController {
     }
 
     pub fn connect(&self, endpoint: String) {
+        if let Some(prev) = self.session.lock().take() {
+            prev.disconnect();
+        }
         let id = self.identity.clone();
         let self_fp = fingerprint(&self.identity.public_key());
         let name = self.self_name.clone();

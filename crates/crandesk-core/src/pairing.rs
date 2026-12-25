@@ -52,8 +52,17 @@ struct PeersFile {
     peers: BTreeMap<String, TrustedPeer>,
 }
 
-/// Default configuration directory (`~/.config/crandesk`).
+/// Default configuration directory (`~/.config/crandesk`, or `Library/Application Support/crandesk` on iOS).
 pub fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "ios")]
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("crandesk");
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
@@ -211,10 +220,29 @@ fn now_unix_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Writes a pending first-time approval request visible to the local CranDesk GUI.
+/// Writes a pending first-time approval request visible to the local CranDesk GUI,
+/// replacing any stale pending request from the same peer so retries never stack duplicates.
 pub fn write_pending_approval(dir: &Path, rec: &PendingApprovalRecord) -> std::io::Result<()> {
     let adir = approvals_dir(dir);
     fs::create_dir_all(&adir)?;
+    if let Ok(entries) = fs::read_dir(&adir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".pending.json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(old) = serde_json::from_str::<PendingApprovalRecord>(&raw)
+                && old.pubkey_hex == rec.pubkey_hex
+            {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(adir.join(format!("{}.decision.json", old.id)));
+            }
+        }
+    }
     let path = adir.join(format!("{}.pending.json", rec.id));
     let json = serde_json::to_string_pretty(rec).map_err(std::io::Error::other)?;
     write_private_file(&path, json.as_bytes())
