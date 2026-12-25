@@ -239,6 +239,53 @@ enum TwoFingerMode {
     Pinch,
 }
 
+/// Classifies a 2-finger touch gesture into `Pinch` vs parallel `Scroll` based solely on
+/// two-finger spread change vs midpoint travel since both fingers landed (never polluted by
+/// slight 1-finger movement before finger #2 touched down), and allows upgrading from `Scroll`
+/// to `Pinch` if the user intentionally spreads/pinches fingers.
+fn classify_two_finger(
+    current: TwoFingerMode,
+    init_dist: f32,
+    dist: f32,
+    init_mid: Point,
+    mid: Point,
+) -> TwoFingerMode {
+    let init_d = init_dist.max(1.0);
+    let pinch_delta = (dist - init_d).abs();
+    let pinch_ratio = (dist / init_d - 1.0).abs();
+    let mid_total = (mid.x - init_mid.x).hypot(mid.y - init_mid.y);
+    match current {
+        TwoFingerMode::Pinch => TwoFingerMode::Pinch,
+        TwoFingerMode::Scroll => {
+            if pinch_delta >= 26.0 && pinch_ratio >= 0.14 {
+                TwoFingerMode::Pinch
+            } else {
+                TwoFingerMode::Scroll
+            }
+        }
+        TwoFingerMode::Undecided => {
+            if (pinch_delta >= 10.0 || pinch_ratio >= 0.06) && pinch_delta >= mid_total * 0.40 {
+                TwoFingerMode::Pinch
+            } else if mid_total >= 14.0 && pinch_delta < 8.0 && pinch_ratio < 0.05 {
+                TwoFingerMode::Scroll
+            } else {
+                TwoFingerMode::Undecided
+            }
+        }
+    }
+}
+
+/// Smooth MacBook-style trackpad cursor gain for phone touch:
+/// `0.75x -> 1.0x` for slow/normal finger motion (never faster/bigger than finger travel),
+/// ramping gently up to `1.35x` only on fast cross-screen flicks.
+fn trackpad_gain(speed_dp: f32) -> f32 {
+    if speed_dp <= 12.0 {
+        0.75 + (speed_dp / 12.0) * 0.25
+    } else {
+        1.0 + ((speed_dp - 12.0) / 45.0).min(0.35)
+    }
+}
+
 #[derive(Default)]
 struct GestureState {
     /// Active touch contacts: `id -> (down_pos, current_pos, down_instant, moved)`.
@@ -251,6 +298,7 @@ struct GestureState {
     two_mode: TwoFingerMode,
     pinch_init_dist: Option<f32>,
     pinch_prev_dist: Option<f32>,
+    two_init_mid: Option<Point>,
     multi_prev_mid: Option<Point>,
     scroll_accum: (f32, f32),
     /// Three-finger swipe state (pan zoomed view, or macOS Spaces/Mission Control at 1.0x).
@@ -1272,12 +1320,14 @@ fn ViewerScreen(
                                                             let ddx = pts[0].x - pts[1].x;
                                                             let ddy = pts[0].y - pts[1].y;
                                                             let dist = (ddx * ddx + ddy * ddy).sqrt().max(1.0);
-                                                            g.pinch_init_dist = Some(dist);
-                                                            g.pinch_prev_dist = Some(dist);
-                                                            g.multi_prev_mid = Some(Point {
+                                                            let mid = Point {
                                                                 x: (pts[0].x + pts[1].x) * 0.5,
                                                                 y: (pts[0].y + pts[1].y) * 0.5,
-                                                            });
+                                                            };
+                                                            g.pinch_init_dist = Some(dist);
+                                                            g.pinch_prev_dist = Some(dist);
+                                                            g.two_init_mid = Some(mid);
+                                                            g.multi_prev_mid = Some(mid);
                                                             g.two_mode = TwoFingerMode::Undecided;
                                                             drag_st.set(None);
                                                         } else if n >= 3 {
@@ -1315,7 +1365,7 @@ fn ViewerScreen(
                                                     }
                                                     PointerEventKind::Move => {
                                                         let n_active = g.touches.len();
-                                                        let move_thresh_sq = if n_active >= 2 { 144.0 } else { 36.0 };
+                                                        let move_thresh_sq = if n_active >= 2 { 144.0 } else { 16.0 };
                                                         let update = g.touches.get_mut(&event.id).map(|entry| {
                                                             let prev_pos = entry.1;
                                                             entry.1 = event.position;
@@ -1391,23 +1441,23 @@ fn ViewerScreen(
                                                                     x: (pts[0].x + pts[1].x) * 0.5,
                                                                     y: (pts[0].y + pts[1].y) * 0.5,
                                                                 };
-                                                                if g.two_mode == TwoFingerMode::Undecided {
-                                                                    let pinch_delta = g
-                                                                        .pinch_init_dist
-                                                                        .map_or(0.0, |d0| (dist - d0).abs());
-                                                                    let pinch_ratio = g
-                                                                        .pinch_init_dist
-                                                                        .map_or(0.0, |d0| (dist / d0.max(1.0) - 1.0).abs());
-                                                                    let mid_step = g.multi_prev_mid.map_or(0.0, |pm| {
-                                                                        (mid.x - pm.x).hypot(mid.y - pm.y)
-                                                                    });
-                                                                    if pinch_delta > 16.0 || pinch_ratio > 0.10 {
-                                                                        g.two_mode = TwoFingerMode::Pinch;
-                                                                        g.gesture_moved = true;
-                                                                    } else if mid_step > 6.0 || g.gesture_moved {
-                                                                        g.two_mode = TwoFingerMode::Scroll;
-                                                                        g.gesture_moved = true;
-                                                                    }
+                                                                let prev_mode = g.two_mode;
+                                                                if let (Some(d0), Some(m0)) =
+                                                                    (g.pinch_init_dist, g.two_init_mid)
+                                                                {
+                                                                    g.two_mode = classify_two_finger(
+                                                                        prev_mode, d0, dist, m0, mid,
+                                                                    );
+                                                                }
+                                                                if g.two_mode != TwoFingerMode::Undecided {
+                                                                    g.gesture_moved = true;
+                                                                }
+                                                                if prev_mode == TwoFingerMode::Scroll
+                                                                    && g.two_mode == TwoFingerMode::Pinch
+                                                                {
+                                                                    // Seamless promotion from scroll to pinch without jump.
+                                                                    g.pinch_prev_dist = Some(dist);
+                                                                    g.multi_prev_mid = Some(mid);
                                                                 }
                                                                 match g.two_mode {
                                                                     TwoFingerMode::Pinch => {
@@ -1418,17 +1468,15 @@ fn ViewerScreen(
                                                                             next = pan_region(next, dvx, dvy);
                                                                         }
                                                                         if let Some(pd) = g.pinch_prev_dist {
-                                                                            let factor = dist / pd;
-                                                                            let (cx, cy) = cc.get();
-                                                                            let ax = ((cx - next.0) / next.2.max(0.01))
-                                                                                .clamp(0.15, 0.85);
-                                                                            let ay = ((cy - next.1) / next.3.max(0.01))
-                                                                                .clamp(0.15, 0.85);
-                                                                            if (factor - 1.0).abs() > 0.008 {
+                                                                            let factor = dist / pd.max(1.0);
+                                                                            let (amx, amy) = map_pointer(
+                                                                                mid.x, mid.y, vw, vh, fw, fh,
+                                                                            );
+                                                                            if (factor - 1.0).abs() > 0.002 {
                                                                                 next = zoom_region_fill(
                                                                                     next,
-                                                                                    ax,
-                                                                                    ay,
+                                                                                    amx.clamp(0.05, 0.95),
+                                                                                    amy.clamp(0.05, 0.95),
                                                                                     factor,
                                                                                     disp_aspect,
                                                                                     view_aspect,
@@ -1485,12 +1533,11 @@ fn ViewerScreen(
                                                                         next.0, next.1, next.2, next.3,
                                                                     );
                                                                 } else if g.dragging_left || moved {
-                                                                    // Relative MacBook trackpad cursor: exact 1:1 isotropic X/Y speed
-                                                                    // matching visual display pixels with subtle speed acceleration.
+                                                                    // Relative MacBook trackpad cursor: 0.75x..1.0x precision matching
+                                                                    // finger travel on screen, gently boosting only on fast flicks.
                                                                     let step_x = event.position.x - prev_pos.x;
                                                                     let step_y = event.position.y - prev_pos.y;
-                                                                    let speed = step_x.hypot(step_y);
-                                                                    let gain = 1.2 + (speed / 16.0).min(1.6);
+                                                                    let gain = trackpad_gain(step_x.hypot(step_y));
                                                                     let ddx = (step_x * gain / rw_px.max(1.0)) * reg.2;
                                                                     let ddy = (step_y * gain / rh_px.max(1.0)) * reg.3;
                                                                     let (cur_x, cur_y) = cc.get();
@@ -1534,6 +1581,7 @@ fn ViewerScreen(
                                                         if g.touches.len() < 2 {
                                                             g.pinch_init_dist = None;
                                                             g.pinch_prev_dist = None;
+                                                            g.two_init_mid = None;
                                                             g.multi_prev_mid = None;
                                                         }
                                                         if g.touches.is_empty() {
@@ -2486,5 +2534,50 @@ mod tests {
             (roi_aspect2 - view_aspect).abs() < 0.02,
             "expected deep zoom roi_aspect≈{view_aspect:.3}, got {roi_aspect2:.3} for {r2:?}"
         );
+    }
+
+    #[test]
+    fn two_finger_pinch_wins_reliably_over_scroll_and_promotes() {
+        let m0 = Point { x: 200.0, y: 400.0 };
+        // Slight midpoint drift while spreading fingers 14 dp -> must recognize Pinch immediately.
+        assert_eq!(
+            classify_two_finger(
+                TwoFingerMode::Undecided,
+                120.0,
+                134.0,
+                m0,
+                Point { x: 208.0, y: 406.0 }
+            ),
+            TwoFingerMode::Pinch
+        );
+        // Parallel 2-finger drag (20 dp travel, 2 dp spread) -> Scroll.
+        assert_eq!(
+            classify_two_finger(
+                TwoFingerMode::Undecided,
+                120.0,
+                122.0,
+                m0,
+                Point { x: 200.0, y: 420.0 }
+            ),
+            TwoFingerMode::Scroll
+        );
+        // Spreading fingers after Scroll started promotes cleanly to Pinch.
+        assert_eq!(
+            classify_two_finger(
+                TwoFingerMode::Scroll,
+                120.0,
+                155.0,
+                m0,
+                Point { x: 200.0, y: 425.0 }
+            ),
+            TwoFingerMode::Pinch
+        );
+    }
+
+    #[test]
+    fn trackpad_gain_stays_precise_and_never_overshoots_normal_finger_moves() {
+        assert!(trackpad_gain(1.0) < 0.80);
+        assert!((trackpad_gain(12.0) - 1.0).abs() < 0.001);
+        assert!(trackpad_gain(100.0) <= 1.351);
     }
 }
