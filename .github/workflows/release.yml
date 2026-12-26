@@ -8,9 +8,10 @@ name: Release
 #   - Android (arm64-v8a .apk)
 #   - iOS (sideloadable .ipa + Simulator .app.zip)
 #
-# A `vMAJOR.MINOR.PATCH` tag publishes a GitHub Release automatically.
-# A manual dispatch or a PR touching the release pipeline builds and validates all 5 platforms
-# without publishing anything or touching signing secrets.
+# Tag pushes (`vMAJOR.MINOR.PATCH`) create a draft GitHub Release, attach each platform's assets
+# directly to the draft release (zero Actions Artifact storage quota used), generate SHA256SUMS,
+# and publish atomically. PRs and manual runs build and verify all 5 platform packages without
+# publishing or accessing signing secrets.
 on:
   push:
     tags:
@@ -36,8 +37,10 @@ env:
 
 jobs:
   version:
-    name: Resolve version
+    name: Resolve version & prepare draft release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.ver.outputs.version }}
       version_code: ${{ steps.ver.outputs.version_code }}
@@ -64,12 +67,29 @@ jobs:
           if [ "$code" -lt 1 ]; then code=1; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "version_code=$code" >> "$GITHUB_OUTPUT"
+      - name: Create draft release for tag push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "CranDesk $VERSION" \
+              --notes "Building release assets..." \
+              --draft \
+              --verify-tag
+          fi
 
   macos:
     name: macOS (arm64 .dmg)
     needs: version
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     outputs:
       signed: ${{ steps.build.outputs.signed }}
     env:
@@ -107,7 +127,7 @@ jobs:
           test -n "$IDENTITY" || { echo "::error::No Developer ID Application cert in p12"; exit 1; }
           echo "CODESIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-      - name: Build and package macOS .dmg
+      - name: Build, package, and verify macOS .dmg
         id: build
         run: |
           set -euo pipefail
@@ -126,24 +146,26 @@ jobs:
             DMG_OUT="dist/crandesk-${version}-macos-arm64.dmg" \
             bash scripts/bundle-macos.sh --ad-hoc
           fi
+          ls -lh dist/
           echo "signed=$SIGN" >> "$GITHUB_OUTPUT"
       - name: Remove temporary signing keychain
         if: always() && env.SIGN == 'true'
         run: |
           security delete-keychain "$RUNNER_TEMP/crandesk-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/devid.p12"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crandesk-macos
-          path: dist/crandesk-*-macos-arm64.dmg
-          if-no-files-found: error
-          retention-days: 3
+      - name: Attach macOS .dmg to draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/crandesk-*-macos-arm64.dmg --repo "$GITHUB_REPOSITORY" --clobber
 
   linux:
     name: Linux (x86_64 .tar.gz)
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -162,7 +184,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev pkg-config
       - name: Build crandesk and crandesk-bt-hid
         run: cargo build --release --target x86_64-unknown-linux-gnu -p crandesk-app -p crandesk-bt-hid
-      - name: Package Linux tarball
+      - name: Package and verify Linux tarball
         run: |
           set -euo pipefail
           version="${{ needs.version.outputs.version }}"
@@ -178,18 +200,21 @@ jobs:
           chmod +x "$stage/crandesk" "$stage/crandesk-bt-hid" \
             "$stage/scripts/crandesk-bt-hid-bluez.py" "$stage/scripts/setup-ios-bt-hid-linux.sh"
           tar -czf "dist/${pkg}.tar.gz" -C "$RUNNER_TEMP" "$pkg"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crandesk-linux
-          path: dist/crandesk-*-linux-x86_64.tar.gz
-          if-no-files-found: error
-          retention-days: 3
+          tar -tzf "dist/${pkg}.tar.gz"
+          ls -lh dist/
+      - name: Attach Linux tarball to draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/crandesk-*-linux-x86_64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
 
   windows:
     name: Windows (x86_64 .zip)
     needs: version
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -202,7 +227,7 @@ jobs:
           cache-bin: false
       - name: Build Windows release binary
         run: cargo build --release --target x86_64-pc-windows-msvc -p crandesk-app --bin crandesk
-      - name: Package Windows zip
+      - name: Package and verify Windows zip
         shell: pwsh
         run: |
           $version = "${{ needs.version.outputs.version }}"
@@ -211,19 +236,25 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/crandesk.exe" $stage
           Copy-Item "README.md", "LICENSE", "LICENSE-MIT" $stage
-          Compress-Archive -Path $stage -DestinationPath "dist/$pkg.zip" -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crandesk-windows
-          path: dist/crandesk-*-windows-x86_64.zip
-          if-no-files-found: error
-          retention-days: 3
+          $zip = "dist/$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Get-Item $zip | Format-List Name, Length
+      - name: Attach Windows zip to draft release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          gh release upload "$env:GITHUB_REF_NAME" "dist/crandesk-$version-windows-x86_64.zip" --repo "$env:GITHUB_REPOSITORY" --clobber
 
   android:
     name: Android (arm64 .apk)
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     outputs:
       signed: ${{ steps.build.outputs.signed }}
     env:
@@ -252,7 +283,7 @@ jobs:
           sdkmanager="$(find "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort | tail -n1)"
           yes | "$sdkmanager" --licenses >/dev/null || true
           ndk_ver="28.2.13676358"
-          "$sdkmanager" "platform-tools" "platforms;android-37" "build-tools;36.1.0" "ndk;$ndk_ver"
+          "$sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;$ndk_ver"
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk_root/ndk/$ndk_ver" >> "$GITHUB_ENV"
@@ -266,7 +297,7 @@ jobs:
           set -euo pipefail
           (umask 077; printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/crandesk-release.jks")
           echo "CRANDESK_ANDROID_KEYSTORE=$RUNNER_TEMP/crandesk-release.jks" >> "$GITHUB_ENV"
-      - name: Build Android release APK
+      - name: Build and verify Android release APK
         id: build
         env:
           CRANDESK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.CRANDESK_ANDROID_KEYSTORE_PASSWORD }}
@@ -281,23 +312,27 @@ jobs:
             -PcrandeskVersionCode="$code")
           mkdir -p dist
           apk="$(ls android/app/build/outputs/apk/release/*.apk | head -n1)"
-          cp "$apk" "dist/crandesk-${version}-android-arm64.apk"
+          out="dist/crandesk-${version}-android-arm64.apk"
+          cp "$apk" "$out"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$out"
+          ls -lh dist/
           echo "signed=$SIGN" >> "$GITHUB_OUTPUT"
       - name: Remove temporary keystore
         if: always() && env.SIGN == 'true'
         run: rm -f "$RUNNER_TEMP/crandesk-release.jks"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crandesk-android
-          path: dist/crandesk-*-android-arm64.apk
-          if-no-files-found: error
-          retention-days: 3
+      - name: Attach Android APK to draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/crandesk-*-android-arm64.apk --repo "$GITHUB_REPOSITORY" --clobber
 
   ios:
     name: iOS (unsigned .ipa + Simulator .app.zip)
     needs: version
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -314,7 +349,7 @@ jobs:
           version="${{ needs.version.outputs.version }}"
           VERSION="$version" PROFILE=release bash scripts/build-ios.sh aarch64-apple-ios
           VERSION="$version" PROFILE=release bash scripts/build-ios.sh aarch64-apple-ios-sim
-      - name: Package sideloadable .ipa and Simulator .app.zip
+      - name: Package and verify sideloadable .ipa and Simulator .app.zip
         run: |
           set -euo pipefail
           version="${{ needs.version.outputs.version }}"
@@ -327,14 +362,18 @@ jobs:
           (cd target/aarch64-apple-ios-sim/release && zip -qry "$stage/sim.zip" CranDesk.app)
           mv "$stage/sim.zip" "dist/crandesk-${version}-ios-simulator.app.zip"
           rm -rf "$stage"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crandesk-ios
-          path: |
-            dist/crandesk-*-ios-unsigned.ipa
-            dist/crandesk-*-ios-simulator.app.zip
-          if-no-files-found: error
-          retention-days: 3
+          unzip -tq "dist/crandesk-${version}-ios-unsigned.ipa"
+          unzip -tq "dist/crandesk-${version}-ios-simulator.app.zip"
+          ls -lh dist/
+      - name: Attach iOS packages to draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/crandesk-*-ios-unsigned.ipa \
+            dist/crandesk-*-ios-simulator.app.zip \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
   publish:
     name: Publish GitHub Release
@@ -344,18 +383,22 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Generate checksums and release notes
+      - name: Generate checksums, write release notes, and publish
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
           MAC_SIGNED: ${{ needs.macos.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
         run: |
           set -euo pipefail
+          mkdir -p artifacts
+          gh release download "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir artifacts \
+            --pattern "crandesk-*"
           (cd artifacts && sha256sum crandesk-* > SHA256SUMS.txt)
+          gh release upload "$GITHUB_REF_NAME" artifacts/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
           {
             echo "## CranDesk $VERSION"
             echo
@@ -375,19 +418,9 @@ jobs:
             echo "- **iOS (arm64)**: \`crandesk-$VERSION-ios-unsigned.ipa\` (includes ReplayKit broadcast extension; install via AltStore, Sideloadly, or Xcode signing with your Apple ID) and \`crandesk-$VERSION-ios-simulator.app.zip\`."
             echo "- **Checksums**: \`SHA256SUMS.txt\`"
           } > notes.md
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
+          gh release edit "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "CranDesk $VERSION" \
             --notes-file notes.md \
-            --draft \
-            --verify-tag
-          gh release edit "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
             --draft=false \
             --latest

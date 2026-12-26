@@ -16,7 +16,7 @@ val releaseKeystorePath = System.getenv("CRANDESK_ANDROID_KEYSTORE")?.takeIf { i
 
 android {
     namespace = "dev.crandesk.app"
-    compileSdk = 37
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.crandesk.app"
