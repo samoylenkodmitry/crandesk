@@ -1,0 +1,17 @@
+[package]
+name = "crandesk-ios-broadcast"
+description = "Lightweight staticlib for iOS ReplayKit Broadcast Upload Extension (stays well under iOS 50 MB extension RAM limit)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "crandesk_ios_broadcast"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+crandesk-proto.workspace = true
+crandesk-core.workspace = true
+crandesk-host.workspace = true
+parking_lot.workspace = true

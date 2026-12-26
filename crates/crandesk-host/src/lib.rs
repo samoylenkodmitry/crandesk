@@ -7,6 +7,8 @@ pub mod video_enc;
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(target_os = "ios")]
+pub mod ios;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -293,7 +295,17 @@ pub fn open_native_backend(
         return android::open_backend();
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        return ios::open_backend();
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios"
+    )))]
     {
         let cap = synthetic::SyntheticCapturer::new(width, height, fps);
         let shared = cap.shared_cursor();
