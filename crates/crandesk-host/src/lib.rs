@@ -33,6 +33,11 @@ pub struct CapturedFrame {
     /// True when the OS cursor is already composited into `pixels`.
     pub cursor_baked: bool,
     pub t_capture_ns: u64,
+    /// Rolling `1..=7` tag identifying the active crop region for this captured frame (`0` = unset).
+    pub region_tag: u8,
+    /// True when this frame is the first capture after a region/display reconfiguration and must
+    /// be encoded as a full IDR keyframe so viewers cleanly synchronize.
+    pub force_idr: bool,
 }
 
 impl CapturedFrame {
@@ -128,6 +133,8 @@ pub struct EncodedVideoMeta {
     pub cursor_baked: bool,
     pub ack_input_seq: u32,
     pub t_capture_ns: u64,
+    pub region_tag: u8,
+    pub encoder_gen: u64,
 }
 
 /// One completed Annex-B access unit delivered asynchronously from a hardware encoder.
@@ -161,6 +168,11 @@ pub trait ScreenCapturer: Send {
     fn set_prefer_yuv(&mut self, _yuv: bool) {}
     /// Crops capture & encoding to a normalized region `[0.0, 1.0]` in full-display space.
     fn set_region(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    /// Crops capture & encoding to a normalized region and stamps resulting frames with `tag`
+    /// (`1..=7`) so viewers can drop GPU zoom-preview transforms on the exact VSync frame.
+    fn set_region_tagged(&mut self, x: f32, y: f32, w: f32, h: f32, _tag: u8) {
+        self.set_region(x, y, w, h);
+    }
     /// Informs the capturer of the viewer's physical viewport pixels so zoomed crops stay sharp
     /// at 1:1 native viewer resolution without wasting encoder/decoder budget.
     fn set_client_viewport(&mut self, _width_px: u32, _height_px: u32) {}

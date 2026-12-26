@@ -242,6 +242,8 @@ pub struct X11Capturer {
     damage: Damage,
     has_damage: bool,
     first_frame: bool,
+    region_tag: u8,
+    reconfig_needs_idr: bool,
 }
 
 // SAFETY: XInitThreads is called before opening the Display and each struct owns its own Display*.
@@ -360,6 +362,8 @@ impl X11Capturer {
                 damage,
                 has_damage,
                 first_frame: true,
+                region_tag: 1,
+                reconfig_needs_idr: false,
             })
         }
     }
@@ -431,7 +435,14 @@ impl ScreenCapturer for X11Capturer {
     }
 
     fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.set_region_tagged(x, y, w, h, self.region_tag);
+    }
+
+    fn set_region_tagged(&mut self, x: f32, y: f32, w: f32, h: f32, tag: u8) {
         let (rx, ry, rw, rh) = crandesk_proto::message::sanitize_region(x, y, w, h);
+        if tag != 0 {
+            self.region_tag = tag;
+        }
         let full = rx <= 0.001 && ry <= 0.001 && rw >= 0.999 && rh >= 0.999;
         let (nw, nh) = if full {
             (self.width, self.height)
@@ -446,6 +457,8 @@ impl ScreenCapturer for X11Capturer {
         let nx = ((rx * self.width as f32).round() as u32).min(self.width.saturating_sub(nw));
         let ny = ((ry * self.height as f32).round() as u32).min(self.height.saturating_sub(nh));
         if nx == self.crop_x && ny == self.crop_y && nw == self.crop_w && nh == self.crop_h {
+            self.first_frame = true;
+            self.reconfig_needs_idr = true;
             return;
         }
         if nw != self.crop_w || nh != self.crop_h {
@@ -464,6 +477,7 @@ impl ScreenCapturer for X11Capturer {
         self.crop_x = nx;
         self.crop_y = ny;
         self.first_frame = true;
+        self.reconfig_needs_idr = true;
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
@@ -528,6 +542,8 @@ impl ScreenCapturer for X11Capturer {
                 damage_rects,
                 cursor_baked: false,
                 t_capture_ns,
+                region_tag: self.region_tag,
+                force_idr: std::mem::take(&mut self.reconfig_needs_idr),
             }))
         }
     }

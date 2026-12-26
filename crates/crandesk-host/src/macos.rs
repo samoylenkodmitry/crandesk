@@ -33,7 +33,7 @@ use objc2_screen_capture_kit::{
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
@@ -77,12 +77,13 @@ unsafe extern "C" {
 #[derive(Default)]
 struct FrameSlot {
     seq: u64,
-    buf: Option<(u64, PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>)>,
+    buf: Option<(u64, PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, u64)>,
 }
 
 struct OutputState {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     want_dirty_rects: Arc<AtomicBool>,
+    config_applied_gen: Arc<AtomicU64>,
 }
 
 define_class!(
@@ -125,21 +126,27 @@ define_class!(
                 CFRetain(image);
             }
             let pb = unsafe { PixelBuffer::adopt_raw(image as _) };
+            let applied_gen = self.ivars().config_applied_gen.load(Ordering::Acquire);
             let (lock, cv) = &*self.ivars().slot;
             let mut guard = lock.lock();
             guard.seq += 1;
             let seq = guard.seq;
-            guard.buf = Some((seq, pb, dirty));
+            guard.buf = Some((seq, pb, dirty, applied_gen));
             cv.notify_one();
         }
     }
 );
 
 impl Output {
-    fn new(slot: Arc<(Mutex<FrameSlot>, Condvar)>, want_dirty_rects: Arc<AtomicBool>) -> Retained<Self> {
+    fn new(
+        slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+        want_dirty_rects: Arc<AtomicBool>,
+        config_applied_gen: Arc<AtomicU64>,
+    ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputState {
             slot,
             want_dirty_rects,
+            config_applied_gen,
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -162,8 +169,15 @@ pub struct MacCapturer {
     prefer_yuv: bool,
     want_dirty_rects: Arc<AtomicBool>,
     region: (f32, f32, f32, f32),
-    pending_region: Option<(f32, f32, f32, f32)>,
+    region_tag: u8,
+    active_region_tag: u8,
+    pending_region: Option<((f32, f32, f32, f32), u8)>,
     client_viewport_px: Option<(u32, u32)>,
+    applied_sc_cfg: (u32, u32, (f32, f32, f32, f32), bool),
+    config_applied_gen: Arc<AtomicU64>,
+    config_target_gen: u64,
+    reconfig_needs_idr: bool,
+    held_reconfig_frame: Option<(PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, Instant)>,
     last_reconfig: Instant,
     stream: Retained<SCStream>,
     _output: Retained<Output>,
@@ -352,8 +366,29 @@ impl MacCapturer {
         self.cap_h = ch;
         self.stream_w = sw;
         self.stream_h = sh;
+        self.active_region_tag = self.region_tag;
+        self.reconfig_needs_idr = true;
         self.want_dirty_rects
             .store(!self.prefer_yuv, Ordering::Relaxed);
+        let (prev_cw, prev_ch, prev_reg, prev_yuv) = self.applied_sc_cfg;
+        let sc_changed = cw != prev_cw
+            || ch != prev_ch
+            || self.prefer_yuv != prev_yuv
+            || (self.region.0 - prev_reg.0).abs() > 0.0005
+            || (self.region.1 - prev_reg.1).abs() > 0.0005
+            || (self.region.2 - prev_reg.2).abs() > 0.0005
+            || (self.region.3 - prev_reg.3).abs() > 0.0005;
+        if !sc_changed {
+            return;
+        }
+        self.applied_sc_cfg = (cw, ch, self.region, self.prefer_yuv);
+        self.config_target_gen = self.config_target_gen.wrapping_add(1);
+        let target_gen = self.config_target_gen;
+        {
+            let mut guard = self.slot.0.lock();
+            guard.buf = None;
+        }
+        self.held_reconfig_frame = None;
         let cfg = Self::make_config(
             self.disp_pts_w,
             self.disp_pts_h,
@@ -364,7 +399,10 @@ impl MacCapturer {
             self.prefer_yuv,
             self.ten_bit,
         );
-        let handler = RcBlock::new(|_err: *mut NSError| {});
+        let applied_gen = self.config_applied_gen.clone();
+        let handler = RcBlock::new(move |_err: *mut NSError| {
+            applied_gen.fetch_max(target_gen, Ordering::Release);
+        });
         unsafe {
             self.stream
                 .updateConfiguration_completionHandler(&cfg, Some(&handler));
@@ -449,7 +487,12 @@ impl MacCapturer {
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
         let want_dirty_rects = Arc::new(AtomicBool::new(!prefer_yuv));
-        let output = Output::new(slot.clone(), want_dirty_rects.clone());
+        let config_applied_gen = Arc::new(AtomicU64::new(0));
+        let output = Output::new(
+            slot.clone(),
+            want_dirty_rects.clone(),
+            config_applied_gen.clone(),
+        );
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, None)
         };
@@ -491,8 +534,15 @@ impl MacCapturer {
             prefer_yuv,
             want_dirty_rects,
             region,
+            region_tag: 1,
+            active_region_tag: 1,
             pending_region: None,
             client_viewport_px: None,
+            applied_sc_cfg: (cap_w, cap_h, region, prefer_yuv),
+            config_applied_gen,
+            config_target_gen: 0,
+            reconfig_needs_idr: false,
+            held_reconfig_frame: None,
             last_reconfig: Instant::now() - Duration::from_secs(1),
             stream,
             _output: output,
@@ -559,12 +609,20 @@ impl ScreenCapturer for MacCapturer {
     }
 
     fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.set_region_tagged(x, y, w, h, self.region_tag);
+    }
+
+    fn set_region_tagged(&mut self, x: f32, y: f32, w: f32, h: f32, tag: u8) {
         let clamped = crandesk_proto::message::sanitize_region(x, y, w, h);
+        let next_tag = if tag == 0 { self.region_tag } else { tag };
+        self.region_tag = next_tag;
         if (clamped.0 - self.region.0).abs() < 0.001
             && (clamped.1 - self.region.1).abs() < 0.001
             && (clamped.2 - self.region.2).abs() < 0.001
             && (clamped.3 - self.region.3).abs() < 0.001
         {
+            self.active_region_tag = next_tag;
+            self.reconfig_needs_idr = true;
             self.pending_region = None;
             return;
         }
@@ -590,12 +648,12 @@ impl ScreenCapturer for MacCapturer {
             self.pending_region = None;
             self.apply_config();
         } else {
-            self.pending_region = Some(clamped);
+            self.pending_region = Some((clamped, next_tag));
         }
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
-        if let Some(pending) = self.pending_region {
+        if let Some((pending, pending_tag)) = self.pending_region {
             let ((_, _), (sw, sh)) = compute_capture_and_stream_sizes(
                 self.phys_w,
                 self.phys_h,
@@ -613,6 +671,7 @@ impl ScreenCapturer for MacCapturer {
             };
             if self.last_reconfig.elapsed() >= debounce {
                 self.region = pending;
+                self.region_tag = pending_tag;
                 self.pending_region = None;
                 self.apply_config();
             }
@@ -622,14 +681,62 @@ impl ScreenCapturer for MacCapturer {
         if guard.seq == self.last_seq {
             let _ = cv.wait_for(&mut guard, timeout);
         }
-        if guard.seq == self.last_seq {
-            return Ok(None);
-        }
-        let Some((seq, pb, dirty)) = guard.buf.take() else {
-            return Ok(None);
+        let (pb, dirty) = if guard.seq == self.last_seq {
+            drop(guard);
+            // If an ambiguous-generation frame arrived right as `updateConfiguration` completed
+            // on a 100% static desktop and no newer frame followed within 25 ms, release it so
+            // static screens never stall after a pan/zoom.
+            let applied_done =
+                self.config_applied_gen.load(Ordering::Acquire) >= self.config_target_gen;
+            let release_held = self.held_reconfig_frame.as_ref().is_some_and(|(_, _, at)| {
+                (applied_done && at.elapsed() >= Duration::from_millis(25))
+                    || self.last_reconfig.elapsed() >= Duration::from_millis(160)
+            });
+            if release_held {
+                let Some((pb, dirty, _)) = self.held_reconfig_frame.take() else {
+                    return Ok(None);
+                };
+                (pb, dirty)
+            } else {
+                return Ok(None);
+            }
+        } else {
+            let Some((seq, pb, dirty, frame_applied_gen)) = guard.buf.take() else {
+                return Ok(None);
+            };
+            self.last_seq = seq;
+            drop(guard);
+
+            let raw = pb.raw() as *mut c_void;
+            let (w, h) = unsafe {
+                (
+                    CVPixelBufferGetWidth(raw) as u32,
+                    CVPixelBufferGetHeight(raw) as u32,
+                )
+            };
+            if w == 0 || h == 0 {
+                return Ok(None);
+            }
+            // Drop stale in-flight SCStream frames still arriving from before an async
+            // updateConfiguration() so VideoToolbox and client decoders never spuriously tear down
+            // and reopen for an obsolete resolution during zoom/viewport transitions.
+            if (w, h) != (self.cap_w, self.cap_h)
+                && self.last_reconfig.elapsed() < Duration::from_millis(250)
+            {
+                return Ok(None);
+            }
+            // Even when (cap_w, cap_h) stayed identical (e.g. panning or same-dim zoom), defer
+            // frames delivered before `updateConfiguration` completion so stale pre-reconfig
+            // content cannot flash onto the client while still guaranteeing zero static freeze.
+            if frame_applied_gen < self.config_target_gen
+                && self.last_reconfig.elapsed() < Duration::from_millis(120)
+            {
+                self.held_reconfig_frame = Some((pb, dirty, Instant::now()));
+                return Ok(None);
+            }
+            self.held_reconfig_frame = None;
+            (pb, dirty)
         };
-        self.last_seq = seq;
-        drop(guard);
 
         let t_capture_ns = now_ns();
         let raw = pb.raw() as *mut c_void;
@@ -641,12 +748,6 @@ impl ScreenCapturer for MacCapturer {
             )
         };
         if w == 0 || h == 0 {
-            return Ok(None);
-        }
-        // Drop stale in-flight SCStream frames still arriving from before an async
-        // updateConfiguration() so VideoToolbox and client decoders never spuriously tear down
-        // and reopen for an obsolete resolution during zoom/viewport transitions.
-        if (w, h) != (self.cap_w, self.cap_h) && self.last_reconfig.elapsed() < Duration::from_millis(250) {
             return Ok(None);
         }
         // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`
@@ -669,6 +770,8 @@ impl ScreenCapturer for MacCapturer {
             damage_rects: dirty,
             cursor_baked: false,
             t_capture_ns,
+            region_tag: self.active_region_tag,
+            force_idr: std::mem::take(&mut self.reconfig_needs_idr),
         }))
     }
 }

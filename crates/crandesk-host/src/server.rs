@@ -30,7 +30,7 @@ use cranvr_proto::{
 use parking_lot::{Condvar, Mutex};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -454,7 +454,7 @@ fn serve_session(
         bitrate_bps.clamp(500_000, 120_000_000),
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
-    let region_state = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
+    let region_state = Arc::new(Mutex::new(None::<((f32, f32, f32, f32), u8)>));
     let viewport_state = Arc::new(Mutex::new(None::<(u32, u32)>));
     let pending_paste = Arc::new(AtomicBool::new(false));
     let reliable_inputs = Arc::new(Mutex::new(
@@ -751,6 +751,7 @@ fn serve_session(
         .spawn(move || {
             let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(50)));
             let mut last_poll = Instant::now();
+            let mut host_region_tag: u8 = 1;
             while !done_ctrl.load(Ordering::Acquire) && !stop_ctrl.load(Ordering::Acquire) {
                 if !auto_trust_flag && last_poll.elapsed() >= Duration::from_millis(250) {
                     last_poll = Instant::now();
@@ -783,8 +784,11 @@ fn serve_session(
                         recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                     }
                     Ok(ControlMsg::SetRegion { x, y, w, h }) => {
-                        *region_ctrl.lock() =
-                            Some(crandesk_proto::message::sanitize_region(x, y, w, h));
+                        host_region_tag = video_flags::next_region_tag(host_region_tag);
+                        *region_ctrl.lock() = Some((
+                            crandesk_proto::message::sanitize_region(x, y, w, h),
+                            host_region_tag,
+                        ));
                         recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                     }
                     Ok(ControlMsg::ViewportSize {
@@ -959,7 +963,7 @@ fn serve_session(
         fec: Fec,
         parity_pad: Vec<u8>,
         frame_seq: u32,
-        last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)>,
+        last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
         last_idr_sent: Instant,
     }
 
@@ -975,6 +979,7 @@ fn serve_session(
         is_ltr_frame: bool,
         is_ltr_refresh: bool,
         cursor_baked: bool,
+        region_tag: u8,
         wc: WireVideoCodec,
         width: u16,
         height: u16,
@@ -994,7 +999,7 @@ fn serve_session(
         let total_packets = frag_count + parity_count as usize;
         let mut pacer = UdpBurstPacer::for_burst(udp_dst.ip(), total_packets);
 
-        let mut base_flags = 0u8;
+        let mut base_flags = video_flags::pack_region_tag(region_tag);
         if is_key {
             base_flags |= video_flags::KEYFRAME;
         }
@@ -1113,6 +1118,8 @@ fn serve_session(
         last_idr_sent: Instant::now() - Duration::from_secs(1),
     }));
 
+    let encoder_gen = Arc::new(AtomicU64::new(1));
+
     let video_sink: crate::VideoOutputSink = {
         let st_arc = sender_state.clone();
         let udp_cb = udp.clone();
@@ -1121,10 +1128,17 @@ fn serve_session(
         let done_cb = session_done.clone();
         let parity_cb = parity_ctrl.clone();
         let pkts_sent_cb = packets_sent_window.clone();
+        let enc_gen_cb = encoder_gen.clone();
         #[cfg(target_os = "macos")]
         let ltr_cb = ltr_tracker.clone();
         Arc::new(move |unit: crate::EncodedVideoUnit| {
             if done_cb.load(Ordering::Acquire) {
+                return;
+            }
+            // Discard stale frames flushed asynchronously by an old VideoToolbox session or
+            // submitted before a SetRegion reconfiguration so obsolete pre-zoom frames never
+            // hit the wire.
+            if unit.meta.encoder_gen != enc_gen_cb.load(Ordering::Acquire) {
                 return;
             }
             let Some(udp_dst) = *peer_cb.lock() else {
@@ -1142,6 +1156,7 @@ fn serve_session(
                 unit.ltr_token.is_some(),
                 unit.is_ltr_refresh,
                 unit.meta.cursor_baked,
+                unit.meta.region_tag,
                 unit.meta.codec,
                 unit.meta.width,
                 unit.meta.height,
@@ -1162,6 +1177,7 @@ fn serve_session(
                     unit.meta.height,
                     unit.meta.codec,
                     unit.meta.cursor_baked,
+                    unit.meta.region_tag,
                 ));
             }
         })
@@ -1187,8 +1203,16 @@ fn serve_session(
         if codec_mode != pref_codec {
             capturer.set_prefer_yuv(cfg.allow_video && codec_mode != CodecMode::Tiles);
         }
-        if let Some((rx, ry, rw, rh)) = region_state.lock().take() {
-            capturer.set_region(rx, ry, rw, rh);
+        if let Some(((rx, ry, rw, rh), rtag)) = region_state.lock().take() {
+            capturer.set_region_tagged(rx, ry, rw, rh, rtag);
+            // Invalidate any cached pre-zoom IDR, stillness frame, and in-flight encoder
+            // submissions so stale pre-zoom frames can NEVER be retransmitted after SetRegion.
+            encoder_gen.fetch_add(1, Ordering::AcqRel);
+            sender_state.lock().last_idr = None;
+            #[cfg(target_os = "macos")]
+            {
+                still_frame = None;
+            }
         }
         if let Some((vw, vh)) = viewport_state.lock().take() {
             capturer.set_client_viewport(vw, vh);
@@ -1201,14 +1225,16 @@ fn serve_session(
             // Static desktop:
             // (a) Retransmit cached IDR if viewer asked for a keyframe/recovery (debounced to
             // avoid piling up back-to-back IDRs over Wi-Fi while one is already in flight).
+            // Crucially, NEVER clear `recovery_req` while inside the cooldown or while `last_idr`
+            // is invalidated by a pending SetRegion — leaving it armed guarantees recovery fires
+            // automatically once the cooldown elapses or the new cropped frame arrives.
             let pending_rec = recovery_req.load(Ordering::Acquire);
             if pending_rec != RECOVERY_NONE {
                 let mut st = sender_state.lock();
-                if st.last_idr_sent.elapsed() < Duration::from_millis(180) {
-                    recovery_req.store(RECOVERY_NONE, Ordering::Release);
+                if st.last_idr_sent.elapsed() < Duration::from_millis(120) {
                     continue;
                 }
-                if let Some((au, w, h, wc, baked)) = st.last_idr.clone() {
+                if let Some((au, w, h, wc, baked, rtag)) = st.last_idr.clone() {
                     recovery_req.store(RECOVERY_NONE, Ordering::Release);
                     let now = now_ns();
                     let ack_seq = last_input_seq.load(Ordering::Acquire);
@@ -1223,6 +1249,7 @@ fn serve_session(
                         false,
                         false,
                         baked,
+                        rtag,
                         wc,
                         w,
                         h,
@@ -1253,6 +1280,8 @@ fn serve_session(
                     cursor_baked: cached.cursor_baked,
                     ack_input_seq: last_input_seq.load(Ordering::Acquire),
                     t_capture_ns: cached.t_capture_ns,
+                    region_tag: cached.region_tag,
+                    encoder_gen: encoder_gen.load(Ordering::Acquire),
                 };
                 let _ = venc.submit_async(
                     cached,
@@ -1268,11 +1297,14 @@ fn serve_session(
         // legitimately arrive 15.5 ms apart; 80% guard prevents halving 60 fps -> 30 fps).
         let min_interval = Duration::from_secs_f64(0.80 / max_fps.max(1) as f64);
         let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
-        let recovery = match rec_code {
+        let mut recovery = match rec_code {
             RECOVERY_IDR => crate::RecoveryRequest::ForceIdr,
             RECOVERY_LTR => crate::RecoveryRequest::LtrOrIdr,
             _ => crate::RecoveryRequest::None,
         };
+        if frame.force_idr {
+            recovery = crate::RecoveryRequest::ForceIdr;
+        }
         let force = !matches!(recovery, crate::RecoveryRequest::None);
         if !force && !frame.has_native_pb() && last_send.elapsed() < min_interval {
             continue;
@@ -1352,6 +1384,12 @@ fn serve_session(
             let (sw, sh) = frame.stream_size();
             let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
             if video_encoder.is_none() || video_dims != (sw, sh, wc) {
+                // Bump generation and drop the previous encoder BEFORE opening the new one so
+                // any frames flushed during old session teardown are discarded instead of racing
+                // onto the wire with obsolete dimensions.
+                encoder_gen.fetch_add(1, Ordering::AcqRel);
+                drop(video_encoder.take());
+                sender_state.lock().last_idr = None;
                 #[cfg(target_os = "macos")]
                 let ltr_arg = Some(ltr_tracker.clone());
                 #[cfg(not(target_os = "macos"))]
@@ -1366,6 +1404,7 @@ fn serve_session(
                     ltr_arg,
                 );
                 video_dims = (sw, sh, wc);
+                recovery = crate::RecoveryRequest::ForceIdr;
             }
             if let Some(ref mut venc) = video_encoder {
                 let meta = crate::EncodedVideoMeta {
@@ -1375,6 +1414,8 @@ fn serve_session(
                     cursor_baked: frame.cursor_baked,
                     ack_input_seq: ack_seq,
                     t_capture_ns: frame.t_capture_ns,
+                    region_tag: frame.region_tag,
+                    encoder_gen: encoder_gen.load(Ordering::Acquire),
                 };
                 match venc.submit_async(&frame, recovery, meta, &video_sink) {
                     Ok(submitted) => {
@@ -1396,14 +1437,21 @@ fn serve_session(
                                         damage_rects: None,
                                         cursor_baked: frame.cursor_baked,
                                         t_capture_ns: frame.t_capture_ns,
+                                        region_tag: frame.region_tag,
+                                        force_idr: false,
                                     },
                                     Instant::now(),
                                     true,
                                 ));
                             }
-                        } else if rec_code != RECOVERY_NONE {
+                        } else if rec_code != RECOVERY_NONE || frame.force_idr {
                             // Never drop a requested recovery on backpressure.
-                            recovery_req.fetch_max(rec_code, Ordering::AcqRel);
+                            let restore = if frame.force_idr {
+                                RECOVERY_IDR
+                            } else {
+                                rec_code
+                            };
+                            recovery_req.fetch_max(restore, Ordering::AcqRel);
                         }
                     }
                     Err(e) => {

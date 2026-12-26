@@ -29,6 +29,8 @@ pub struct SyntheticCapturer {
     last_tick: Instant,
     pixels: Vec<u8>,
     cursor: Arc<Mutex<SharedCursor>>,
+    region_tag: u8,
+    reconfig_needs_idr: bool,
 }
 
 impl SyntheticCapturer {
@@ -47,6 +49,8 @@ impl SyntheticCapturer {
                 dirty: true,
                 ..Default::default()
             })),
+            region_tag: 1,
+            reconfig_needs_idr: false,
         }
     }
 
@@ -70,6 +74,11 @@ impl ScreenCapturer for SyntheticCapturer {
 
     fn select_display(&mut self, _index: u8) -> Result<(), String> {
         Ok(())
+    }
+
+    fn set_region_tagged(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, tag: u8) {
+        self.region_tag = tag;
+        self.reconfig_needs_idr = true;
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
@@ -186,6 +195,8 @@ impl ScreenCapturer for SyntheticCapturer {
             damage_rects,
             cursor_baked: false,
             t_capture_ns: now_ns(),
+            region_tag: self.region_tag,
+            force_idr: std::mem::take(&mut self.reconfig_needs_idr),
         }))
     }
 }
