@@ -3,25 +3,31 @@
 //! Uses a thin [`DeskUiHost`] adapter so the exact same composables run inside CranOS's
 //! bare-metal kernel, macOS/Linux desktop windows, iOS, and Android.
 
+mod icons;
+mod lobby;
+mod theme;
+mod viewer_hud;
+
+use cranpose::liquid::prelude::LiquidTheme;
 use cranpose::prelude::*;
-use cranpose::text::{FontWeight, TextUnit};
 use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
-    Alignment, Axis, BasicTextFieldDecorated, BasicTextFieldOptions, BasicTextFieldWithOptions,
-    BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale, FocusRequester,
-    GraphicsLayer, HorizontalAlignment, ImageBitmap, ImeAction, Key as UiKey, KeyEvent,
-    KeyEventType, KeyboardActionHandler, KeyboardCapitalization, KeyboardOptions, KeyboardType,
-    LinearArrangement, Modifier, PointerButton, PointerEventKind, PointerId, PointerSource,
-    RoundedCornerShape, RowSpec, ScrollState, Size, TextFieldLineLimits, TextFieldState,
-    TransformOrigin, VerticalAlignment,
-    clipboard_session::ClipboardManager,
-    local_density, local_ime_insets, local_safe_area_insets,
-    widgets::{Scrollbar, ScrollbarColors, ScrollbarSpec},
+    Alignment, BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale,
+    FocusRequester, GraphicsLayer, HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent,
+    KeyEventType, KeyboardActionHandler, LinearArrangement, Modifier, PointerButton,
+    PointerEventKind, PointerId, PointerSource, Size, TextFieldState, TransformOrigin,
+    clipboard_session::ClipboardManager, local_density, local_ime_insets, local_safe_area_insets,
 };
 use crandesk_core::LatencySnapshot;
 use crandesk_proto::message::{CodecMode, InputAction, Key as DeskKey, MouseButton, PathKind, mods};
 use std::rc::Rc;
 use std::time::Duration;
+
+use crate::theme::{DeskPalette, text_style};
+use crate::viewer_hud::{
+    HudMode, ViewerFloatingOverlay, ViewerHudContext, compute_hud_top_clearance,
+    is_mobile_hud_layout,
+};
 
 /// One discovered or saved peer rendered in the CranDesk lobby.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,18 +164,6 @@ impl PartialEq for DeskHostHandle {
     }
 }
 
-fn text_style(size: f32, color: Color, bold: bool) -> TextStyle {
-    TextStyle {
-        span_style: SpanStyle {
-            color: Some(color),
-            font_size: TextUnit::Sp(size),
-            font_weight: bold.then_some(FontWeight::BOLD),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
 /// Computes `(ox, oy, rw, rh)` for a `ContentScale::Fit` remote frame inside `(vw, vh)`.
 fn fit_rect(vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
     let vw = vw.max(1.0);
@@ -183,13 +177,13 @@ fn fit_rect(vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewerTool {
+pub(crate) enum ViewerTool {
     Pointer,
     ZoomArea,
     Pan,
 }
 
-fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
     crandesk_proto::message::sanitize_region(x, y, w, h)
 }
 
@@ -298,7 +292,7 @@ fn zoom_center_cursor(view_reg: (f32, f32, f32, f32)) -> (f32, f32) {
     )
 }
 
-fn sync_cursor_to_zoom_center(
+pub(crate) fn sync_cursor_to_zoom_center(
     host: &DeskHostHandle,
     cursor_cell: &std::cell::Cell<(f32, f32)>,
     view_reg: (f32, f32, f32, f32),
@@ -425,7 +419,7 @@ fn compute_visible_stream_viewport_px(
 
 /// Sends the exact visible physical viewport pixels BEFORE `SetRegion` so the host applies both
 /// in a single reconfiguration and encodes ONLY what the user sees at exact 1:1 resolution.
-fn commit_visible_region_to_host(
+pub(crate) fn commit_visible_region_to_host(
     host: &DeskHostHandle,
     canvas_w: f32,
     canvas_h: f32,
@@ -515,7 +509,7 @@ fn resolve_zoom_preview_layer(
 /// Zooms `region` around normalized anchor `(ax, ay)` inside the current region by `factor`,
 /// expanding the crop aspect ratio to fill the viewport (`view_aspect`) at 1:1 square pixels
 /// relative to `disp_aspect` (eliminating letterbox bars when zooming on portrait/wide phones).
-fn zoom_region_fill(
+pub(crate) fn zoom_region_fill(
     reg: (f32, f32, f32, f32),
     ax: f32,
     ay: f32,
@@ -976,8 +970,17 @@ fn emit_soft_kbd_delta(host: &DeskHostHandle, backspaces: usize, inserted: &str)
 #[composable]
 pub fn CranDeskApp(host: DeskHostHandle) {
     let tick = rememberMutableStateOf(|| 0u64);
-    let hud_visible = rememberMutableStateOf(|| true);
     let state = host.0.state();
+    let initial_mobile = cfg!(any(target_os = "ios", target_os = "android"))
+        || state.is_ios
+        || state.android_control_ready.is_some();
+    let hud_mode = rememberMutableStateOf(move || {
+        if initial_mobile {
+            HudMode::Orb
+        } else {
+            HudMode::Expanded
+        }
+    });
     let active = state.connected_name.is_some();
 
     let tick_set = tick.clone();
@@ -1002,1213 +1005,30 @@ pub fn CranDeskApp(host: DeskHostHandle) {
     });
     let _ = tick.get();
     if let Some(clip) = host.0.take_received_clipboard() {
-        ClipboardManager::default().set_text(&clip);
+        ClipboardManager.set_text(&clip);
     }
 
     let manual_addr = remember(|| TextFieldState::new("")).with(Clone::clone);
-    let bg = Color::rgba(0.047, 0.055, 0.075, 1.0);
 
-    Box(
-        Modifier::empty().fill_max_size().background(bg),
-        BoxSpec::new().content_alignment(Alignment::TOP_START),
-        move || {
-            if state.connected_name.is_some() {
-                ViewerScreen(host.clone(), state.clone(), hud_visible.clone());
-            } else {
-                LobbyScreen(host.clone(), state.clone(), manual_addr.clone());
-            }
-        },
-    );
-}
-
-#[composable]
-fn SectionLabel(title: String, hint: Option<String>) {
-    let text_dim = Color::rgba(0.54, 0.60, 0.70, 1.0);
-    let text_subtle = Color::rgba(0.38, 0.44, 0.54, 1.0);
-    Row(
-        Modifier::empty().fill_max_width().padding_each(2.0, 4.0, 2.0, 0.0),
-        RowSpec::new()
-            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-            .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            Text(
-                title.clone(),
-                Modifier::empty(),
-                text_style(11.0, text_dim, true),
-            );
-            if let Some(h) = hint.clone() {
-                Text(h, Modifier::empty(), text_style(11.0, text_subtle, false));
-            }
-        },
-    );
-}
-
-#[composable]
-fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldState) {
-    let bg = Color::rgba(0.047, 0.055, 0.075, 1.0);
-    let header_bg = Color::rgba(0.062, 0.073, 0.098, 1.0);
-    let card_bg = Color::rgba(0.088, 0.100, 0.132, 1.0);
-    let well_bg = Color::rgba(0.055, 0.064, 0.088, 1.0);
-    let border_col = Color::rgba(0.18, 0.21, 0.28, 0.90);
-    let accent = Color::rgba(0.22, 0.58, 1.0, 1.0);
-    let green = Color::rgba(0.16, 0.78, 0.45, 1.0);
-    let green_soft = Color::rgba(0.09, 0.23, 0.16, 1.0);
-    let green_border = Color::rgba(0.18, 0.68, 0.40, 0.55);
-    let cyan = Color::rgba(0.26, 0.78, 0.96, 1.0);
-    let amber = Color::rgba(0.95, 0.68, 0.18, 1.0);
-    let amber_soft = Color::rgba(0.22, 0.16, 0.07, 1.0);
-    let amber_border = Color::rgba(0.90, 0.64, 0.18, 0.55);
-    let red_soft = Color::rgba(0.32, 0.12, 0.14, 1.0);
-    let red_border = Color::rgba(0.72, 0.24, 0.26, 0.55);
-    let text_primary = Color::rgba(0.96, 0.97, 1.0, 1.0);
-    let muted = Color::rgba(0.58, 0.64, 0.74, 1.0);
-    let dim = Color::rgba(0.42, 0.48, 0.58, 1.0);
-    let pill_bg = Color::rgba(0.14, 0.165, 0.215, 1.0);
-
-    let safe_top = local_safe_area_insets().current().top.max(state.safe_top_dp);
-    let scroll_state = remember(|| ScrollState::new(0.0)).with(Clone::clone);
-    let submit_action = remember({
-        let h = host.clone();
-        let st = manual_addr.clone();
-        move || {
-            KeyboardActionHandler::new(move |_scope| {
-                let ep = st.text().trim().to_owned();
-                if !ep.is_empty() {
-                    h.0.on_connect(ep);
+    LiquidTheme(theme::theme_spec(), move || {
+        let host = host.clone();
+        let state = state.clone();
+        let hud_mode = hud_mode.clone();
+        let manual_addr = manual_addr.clone();
+        Box(
+            Modifier::empty()
+                .fill_max_size()
+                .background(DeskPalette::CANVAS_BG),
+            BoxSpec::new().content_alignment(Alignment::TOP_START),
+            move || {
+                if state.connected_name.is_some() {
+                    ViewerScreen(host.clone(), state.clone(), hud_mode.clone());
+                } else {
+                    lobby::LobbyScreen(host.clone(), state.clone(), manual_addr.clone());
                 }
-            })
-        }
-    })
-    .with(Clone::clone);
-
-    Column(
-        Modifier::empty().fill_max_size().background(bg),
-        ColumnSpec::new()
-            .vertical_arrangement(LinearArrangement::Start)
-            .horizontal_alignment(HorizontalAlignment::Start),
-        move || {
-            // Pinned top header bar (stays reachable while scrolling long peer lists)
-            Column(
-                Modifier::empty()
-                    .fill_max_width()
-                    .background(header_bg)
-                    .padding_each(20.0, 14.0 + safe_top, 20.0, 14.0),
-                ColumnSpec::new()
-                    .vertical_arrangement(LinearArrangement::spaced_by(10.0))
-                    .horizontal_alignment(HorizontalAlignment::Start),
-                {
-                    let host = host.clone();
-                    let name = state.self_name.clone();
-                    let ip = state.self_ip.clone();
-                    let running = state.host_running;
-                    let port = state.host_port;
-                    let autostart_supported = state.autostart_supported;
-                    let autostart_enabled = state.autostart_enabled;
-                    move || {
-                        Row(
-                            Modifier::empty().fill_max_width(),
-                            RowSpec::new()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            {
-                                let host = host.clone();
-                                let name = name.clone();
-                                let ip = ip.clone();
-                                move || {
-                                    // Brand & device identity
-                                    Row(
-                                        Modifier::empty().weight(1.0),
-                                        RowSpec::new()
-                                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                                        {
-                                            let name = name.clone();
-                                            let ip = ip.clone();
-                                            move || {
-                                                Box(
-                                                    Modifier::empty()
-                                                        .size(Size::new(10.0, 10.0))
-                                                        .background(if running { green } else { dim })
-                                                        .rounded_corners(5.0),
-                                                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                    || {},
-                                                );
-                                                Column(
-                                                    Modifier::empty(),
-                                                    ColumnSpec::new()
-                                                        .vertical_arrangement(LinearArrangement::spaced_by(2.0))
-                                                        .horizontal_alignment(HorizontalAlignment::Start),
-                                                    {
-                                                        let name = name.clone();
-                                                        let ip = ip.clone();
-                                                        move || {
-                                                            Text(
-                                                                "CranDesk",
-                                                                Modifier::empty(),
-                                                                text_style(20.0, text_primary, true),
-                                                            );
-                                                            let addr_sub = if ip.is_empty() {
-                                                                format!("{name}  •  :{port}")
-                                                            } else {
-                                                                format!("{name}  •  {ip}:{port}")
-                                                            };
-                                                            Text(
-                                                                addr_sub,
-                                                                Modifier::empty(),
-                                                                text_style(12.0, muted, false),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    );
-
-                                    // Header action pills
-                                    Row(
-                                        Modifier::empty(),
-                                        RowSpec::new()
-                                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                                        {
-                                            let host = host.clone();
-                                            move || {
-                                                let share_label = if running { "Sharing" } else { "Share" };
-                                                Box(
-                                                    Modifier::empty()
-                                                        .background(if running { green_soft } else { pill_bg })
-                                                        .border(
-                                                            1.0,
-                                                            if running { green_border } else { border_col },
-                                                            RoundedCornerShape::uniform(9.0),
-                                                        )
-                                                        .rounded_corners(9.0)
-                                                        .padding_symmetric(12.0, 7.0)
-                                                        .clickable({
-                                                            let h = host.clone();
-                                                            move |_pt| h.0.on_toggle_host()
-                                                        }),
-                                                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                    move || {
-                                                        Text(
-                                                            share_label,
-                                                            Modifier::empty(),
-                                                            text_style(
-                                                                12.0,
-                                                                if running { green } else { text_primary },
-                                                                true,
-                                                            ),
-                                                        );
-                                                    },
-                                                );
-                                                if autostart_supported {
-                                                    let auto_label = if autostart_enabled {
-                                                        "Autostart: ON"
-                                                    } else {
-                                                        "Autostart"
-                                                    };
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if autostart_enabled {
-                                                                Color::rgba(0.11, 0.22, 0.38, 1.0)
-                                                            } else {
-                                                                pill_bg
-                                                            })
-                                                            .border(
-                                                                1.0,
-                                                                if autostart_enabled {
-                                                                    Color::rgba(0.24, 0.60, 1.0, 0.55)
-                                                                } else {
-                                                                    border_col
-                                                                },
-                                                                RoundedCornerShape::uniform(9.0),
-                                                            )
-                                                            .rounded_corners(9.0)
-                                                            .padding_symmetric(11.0, 7.0)
-                                                            .clickable({
-                                                                let h = host.clone();
-                                                                move |_pt| h.0.on_toggle_autostart()
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                auto_label,
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    12.0,
-                                                                    if autostart_enabled { cyan } else { muted },
-                                                                    autostart_enabled,
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                                Box(
-                                                    Modifier::empty()
-                                                        .background(pill_bg)
-                                                        .border(
-                                                            1.0,
-                                                            border_col,
-                                                            RoundedCornerShape::uniform(9.0),
-                                                        )
-                                                        .rounded_corners(9.0)
-                                                        .padding_symmetric(12.0, 7.0)
-                                                        .clickable({
-                                                            let h = host.clone();
-                                                            move |_pt| h.0.on_refresh_peers()
-                                                        }),
-                                                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                    move || {
-                                                        Text(
-                                                            "Scan",
-                                                            Modifier::empty(),
-                                                            text_style(12.0, text_primary, false),
-                                                        );
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
-                            },
-                        );
-                    }
-                },
-            );
-
-            // Hairline divider under pinned header
-            Box(
-                Modifier::empty()
-                    .fill_max_width()
-                    .height(1.0)
-                    .background(border_col),
-                BoxSpec::default(),
-                || {},
-            );
-
-            // Scrollable main content + trailing draggable scrollbar
-            Box(
-                Modifier::empty().fill_max_width().weight(1.0),
-                BoxSpec::new().content_alignment(Alignment::TOP_START),
-                {
-                    let host = host.clone();
-                    let state = state.clone();
-                    let manual_addr = manual_addr.clone();
-                    let scroll_state = scroll_state.clone();
-                    let submit_action = submit_action.clone();
-                    move || {
-                        Column(
-                            Modifier::empty()
-                                .fill_max_size()
-                                .vertical_scroll(scroll_state.clone(), false)
-                                .padding_each(20.0, 16.0, 24.0, 28.0),
-                            ColumnSpec::new()
-                                .vertical_arrangement(LinearArrangement::spaced_by(14.0))
-                                .horizontal_alignment(HorizontalAlignment::Start),
-                            {
-                                let host = host.clone();
-                                let state = state.clone();
-                                let manual_addr = manual_addr.clone();
-                                let submit_action = submit_action.clone();
-                                move || {
-                                    // 1. Pending first-time connection approvals
-                                    if !state.pending_approvals.is_empty() {
-                                        for req in state.pending_approvals.iter().cloned() {
-                                            ApprovalBanner(host.clone(), req);
-                                        }
-                                    }
-
-                                    // 2. Quick Connect card (Enter submits, placeholder hint)
-                                    Row(
-                                        Modifier::empty()
-                                            .fill_max_width()
-                                            .background(card_bg)
-                                            .border(1.0, border_col, RoundedCornerShape::uniform(12.0))
-                                            .rounded_corners(12.0)
-                                            .padding(10.0),
-                                        RowSpec::new()
-                                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                                        {
-                                            let host = host.clone();
-                                            let addr_state = manual_addr.clone();
-                                            let submit_action = submit_action.clone();
-                                            move || {
-                                                let empty_now = addr_state.text().is_empty();
-                                                BasicTextFieldDecorated(
-                                                    addr_state.clone(),
-                                                    Modifier::empty()
-                                                        .weight(1.0)
-                                                        .background(well_bg)
-                                                        .border(
-                                                            1.0,
-                                                            border_col,
-                                                            RoundedCornerShape::uniform(8.0),
-                                                        )
-                                                        .rounded_corners(8.0)
-                                                        .padding_symmetric(12.0, 9.0),
-                                                    BasicTextFieldOptions {
-                                                        text_style: text_style(13.0, text_primary, false),
-                                                        line_limits: TextFieldLineLimits::SingleLine,
-                                                        keyboard_options: KeyboardOptions {
-                                                            keyboard_type: KeyboardType::Uri,
-                                                            capitalization: KeyboardCapitalization::None,
-                                                            auto_correct: false,
-                                                            ime_action: ImeAction::Go,
-                                                            content_type: None,
-                                                        },
-                                                        on_keyboard_action: Some(submit_action.clone()),
-                                                        ..BasicTextFieldOptions::default()
-                                                    },
-                                                    move |scope| {
-                                                        Box(
-                                                            Modifier::empty().fill_max_width(),
-                                                            BoxSpec::new().content_alignment(Alignment::CENTER_START),
-                                                            move || {
-                                                                if empty_now {
-                                                                    Text(
-                                                                        "Enter LAN IP, Tailscale IP, or host:port...",
-                                                                        Modifier::empty(),
-                                                                        text_style(13.0, dim, false),
-                                                                    );
-                                                                }
-                                                                let _ = scope.inner_text_field();
-                                                            },
-                                                        );
-                                                    },
-                                                );
-                                                Box(
-                                                    Modifier::empty()
-                                                        .background(accent)
-                                                        .rounded_corners(8.0)
-                                                        .padding_symmetric(18.0, 9.0)
-                                                        .clickable({
-                                                            let h = host.clone();
-                                                            let st = addr_state.clone();
-                                                            move |_pt| {
-                                                                let ep = st.text().trim().to_owned();
-                                                                if !ep.is_empty() {
-                                                                    h.0.on_connect(ep);
-                                                                }
-                                                            }
-                                                        }),
-                                                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                    || {
-                                                        Text(
-                                                            "Connect",
-                                                            Modifier::empty(),
-                                                            text_style(13.0, Color::WHITE, true),
-                                                        );
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    );
-
-                                    // 3. Inline status bar
-                                    if !state.status_line.is_empty() {
-                                        let is_warn = state.status_line.contains("Waiting for approval")
-                                            || state.status_line.contains("failed")
-                                            || state.status_line.contains("Cannot connect")
-                                            || state.status_line.contains("not installed")
-                                            || state.status_line.contains("did not");
-                                        let dot_col = if is_warn { amber } else { cyan };
-                                        Row(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(if is_warn { amber_soft } else { well_bg })
-                                                .border(
-                                                    1.0,
-                                                    if is_warn { amber_border } else { border_col },
-                                                    RoundedCornerShape::uniform(9.0),
-                                                )
-                                                .rounded_corners(9.0)
-                                                .padding_symmetric(12.0, 8.0),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let line = state.status_line.clone();
-                                                move || {
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .size(Size::new(7.0, 7.0))
-                                                            .background(dot_col)
-                                                            .rounded_corners(4.0),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {},
-                                                    );
-                                                    Text(
-                                                        line.clone(),
-                                                        Modifier::empty().weight(1.0),
-                                                        text_style(
-                                                            12.0,
-                                                            if is_warn { amber } else { muted },
-                                                            is_warn,
-                                                        ),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }
-
-                                    // 4A. Android Remote Control & iOS BT HID Bridge cards
-                                    if let Some(a11y_ready) = state.android_control_ready {
-                                        Row(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(if a11y_ready { green_soft } else { amber_soft })
-                                                .border(
-                                                    1.0,
-                                                    if a11y_ready { green_border } else { amber_border },
-                                                    RoundedCornerShape::uniform(12.0),
-                                                )
-                                                .rounded_corners(12.0)
-                                                .padding(12.0),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let h = host.clone();
-                                                move || {
-                                                    Column(
-                                                        Modifier::empty().weight(1.0),
-                                                        ColumnSpec::new()
-                                                            .vertical_arrangement(LinearArrangement::spaced_by(3.0))
-                                                            .horizontal_alignment(HorizontalAlignment::Start),
-                                                        move || {
-                                                            Text(
-                                                                if a11y_ready {
-                                                                    "Remote Input Ready"
-                                                                } else {
-                                                                    "Remote Input Disabled (View-Only)"
-                                                                },
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    13.0,
-                                                                    if a11y_ready { green } else { amber },
-                                                                    true,
-                                                                ),
-                                                            );
-                                                            Text(
-                                                                if a11y_ready {
-                                                                    "CranDesk Accessibility Service is active — viewers can tap, drag, scroll, and type."
-                                                                } else {
-                                                                    "Enable CranDesk Remote Control in Accessibility Settings to allow touch & keyboard input."
-                                                                },
-                                                                Modifier::empty(),
-                                                                text_style(11.0, muted, false),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if a11y_ready { pill_bg } else { amber })
-                                                            .border(
-                                                                1.0,
-                                                                if a11y_ready { border_col } else { amber },
-                                                                RoundedCornerShape::uniform(8.0),
-                                                            )
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(12.0, 7.0)
-                                                            .clickable({
-                                                                let h_click = h.clone();
-                                                                move |_pt| {
-                                                                    h_click
-                                                                        .0
-                                                                        .on_open_android_control_settings()
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                if a11y_ready { "Settings" } else { "Enable Control" },
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    12.0,
-                                                                    if a11y_ready {
-                                                                        text_primary
-                                                                    } else {
-                                                                        Color::rgba(0.06, 0.06, 0.08, 1.0)
-                                                                    },
-                                                                    true,
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }
-
-                                    if let Some(bt_active) = state.android_bt_hid_running {
-                                        Row(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(if bt_active { green_soft } else { card_bg })
-                                                .border(
-                                                    1.0,
-                                                    if bt_active { green_border } else { border_col },
-                                                    RoundedCornerShape::uniform(12.0),
-                                                )
-                                                .rounded_corners(12.0)
-                                                .padding(12.0),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let h = host.clone();
-                                                move || {
-                                                    Column(
-                                                        Modifier::empty().weight(1.0),
-                                                        ColumnSpec::new()
-                                                            .vertical_arrangement(LinearArrangement::spaced_by(3.0))
-                                                            .horizontal_alignment(HorizontalAlignment::Start),
-                                                        move || {
-                                                            Text(
-                                                                if bt_active {
-                                                                    "iOS Bluetooth HID Bridge Active"
-                                                                } else {
-                                                                    "iOS Bluetooth HID Bridge"
-                                                                },
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    13.0,
-                                                                    if bt_active { green } else { text_primary },
-                                                                    true,
-                                                                ),
-                                                            );
-                                                            Text(
-                                                                if bt_active {
-                                                                    "Listening on UDP :9971 — pair this phone in iPhone Settings -> Bluetooth & enable AssistiveTouch."
-                                                                } else {
-                                                                    "Relay desktop mouse & keyboard to your iPhone over Bluetooth HID with zero root or dongle."
-                                                                },
-                                                                Modifier::empty(),
-                                                                text_style(11.0, muted, false),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if bt_active { red_soft } else { accent })
-                                                            .border(
-                                                                1.0,
-                                                                if bt_active { red_border } else { accent },
-                                                                RoundedCornerShape::uniform(8.0),
-                                                            )
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(12.0, 7.0)
-                                                            .clickable({
-                                                                let h_click = h.clone();
-                                                                move |_pt| {
-                                                                    h_click.0.on_toggle_android_bt_hid()
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                if bt_active { "Stop Bridge" } else { "Start BT HID" },
-                                                                Modifier::empty(),
-                                                                text_style(12.0, Color::WHITE, true),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }
-
-                                    // 4B. iOS Remote Control (Bluetooth HID) live status card
-                                    if state.is_ios {
-                                        let bridge_addr = state.ios_hid_bridge.clone();
-                                        let ready = bridge_addr.is_some();
-                                        Row(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(if ready { green_soft } else { card_bg })
-                                                .border(
-                                                    1.0,
-                                                    if ready { green_border } else { border_col },
-                                                    RoundedCornerShape::uniform(12.0),
-                                                )
-                                                .rounded_corners(12.0)
-                                                .padding(12.0),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let h = host.clone();
-                                                let bridge_addr = bridge_addr.clone();
-                                                move || {
-                                                    Column(
-                                                        Modifier::empty().weight(1.0),
-                                                        ColumnSpec::new()
-                                                            .vertical_arrangement(LinearArrangement::spaced_by(3.0))
-                                                            .horizontal_alignment(HorizontalAlignment::Start),
-                                                        {
-                                                            let bridge_addr = bridge_addr.clone();
-                                                            move || {
-                                                                Text(
-                                                                    if ready {
-                                                                        "iOS Remote Control Ready (BT HID)"
-                                                                    } else {
-                                                                        "iOS Remote Control (Bluetooth HID)"
-                                                                    },
-                                                                    Modifier::empty(),
-                                                                    text_style(
-                                                                        13.0,
-                                                                        if ready { green } else { text_primary },
-                                                                        true,
-                                                                    ),
-                                                                );
-                                                                let desc = match bridge_addr.as_deref() {
-                                                                    Some(addr) => format!(
-                                                                        "Bridge found at {addr}. Ensure Bluetooth is paired & AssistiveTouch is ON."
-                                                                    ),
-                                                                    None => "Screen share works now. For mouse/keyboard control, enable 'Start BT HID' on an Android phone on this Wi-Fi (or run crandesk-bt-hid on Linux), pair in Bluetooth, and turn on AssistiveTouch.".to_owned(),
-                                                                };
-                                                                Text(
-                                                                    desc,
-                                                                    Modifier::empty(),
-                                                                    text_style(11.0, muted, false),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(pill_bg)
-                                                            .border(1.0, border_col, RoundedCornerShape::uniform(8.0))
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(10.0, 7.0)
-                                                            .clickable({
-                                                                let h_click = h.clone();
-                                                                move |_pt| h_click.0.on_refresh_peers()
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                "Probe",
-                                                                Modifier::empty(),
-                                                                text_style(12.0, text_primary, false),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    }
-
-                                    // 5. Online LAN / Tailscale Peers
-                                    let online_peers: Vec<PeerCard> =
-                                        state.peers.iter().filter(|p| p.online).cloned().collect();
-                                    let saved_peers: Vec<PeerCard> =
-                                        state.peers.iter().filter(|p| !p.online).cloned().collect();
-
-                                    SectionLabel(
-                                        format!("ONLINE PEERS ({})", online_peers.len()),
-                                        Some("LAN & Tailscale".into()),
-                                    );
-
-                                    if online_peers.is_empty() {
-                                        Box(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(card_bg)
-                                                .border(1.0, border_col, RoundedCornerShape::uniform(12.0))
-                                                .rounded_corners(12.0)
-                                                .padding(20.0),
-                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                            move || {
-                                                Text(
-                                                    "No online CranDesk hosts found yet. Click Scan or enter an IP address above.",
-                                                    Modifier::empty(),
-                                                    text_style(13.0, muted, false),
-                                                );
-                                            },
-                                        );
-                                    } else {
-                                        for peer in online_peers {
-                                            PeerRowCard(host.clone(), peer);
-                                        }
-                                    }
-
-                                    // 6. Desktop USB / ADB Android Devices (Variant 2 native 1-click control)
-                                    if !state.usb_android_devices.is_empty() {
-                                        SectionLabel(
-                                            format!(
-                                                "USB & ADB ANDROID ({})",
-                                                state.usb_android_devices.len()
-                                            ),
-                                            Some("Native 120 Hz + full input, zero popups".into()),
-                                        );
-                                        for dev in state.usb_android_devices.iter().cloned() {
-                                            let h = host.clone();
-                                            let serial_click = dev.serial.clone();
-                                            Row(
-                                                Modifier::empty()
-                                                    .fill_max_width()
-                                                    .background(card_bg)
-                                                    .border(1.0, border_col, RoundedCornerShape::uniform(12.0))
-                                                    .rounded_corners(12.0)
-                                                    .padding_symmetric(14.0, 12.0)
-                                                    .clickable(move |_pt| {
-                                                        h.0.on_connect_usb_android(serial_click.clone())
-                                                    }),
-                                                RowSpec::new()
-                                                    .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                                move || {
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .size(Size::new(8.0, 8.0))
-                                                            .background(cyan)
-                                                            .rounded_corners(4.0),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {},
-                                                    );
-                                                    Column(
-                                                        Modifier::empty().weight(1.0),
-                                                        ColumnSpec::new()
-                                                            .vertical_arrangement(LinearArrangement::spaced_by(2.0))
-                                                            .horizontal_alignment(HorizontalAlignment::Start),
-                                                        {
-                                                            let d = dev.clone();
-                                                            move || {
-                                                                Text(
-                                                                    d.model.clone(),
-                                                                    Modifier::empty(),
-                                                                    text_style(14.0, text_primary, true),
-                                                                );
-                                                                Text(
-                                                                    d.serial.clone(),
-                                                                    Modifier::empty(),
-                                                                    text_style(11.0, dim, false),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.11, 0.24, 0.34, 1.0))
-                                                            .border(
-                                                                1.0,
-                                                                Color::rgba(0.24, 0.68, 0.88, 0.45),
-                                                                RoundedCornerShape::uniform(6.0),
-                                                            )
-                                                            .rounded_corners(6.0)
-                                                            .padding_symmetric(8.0, 4.0),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        {
-                                                            let tr = dev.transport.clone();
-                                                            move || {
-                                                                Text(
-                                                                    tr.clone(),
-                                                                    Modifier::empty(),
-                                                                    text_style(11.0, cyan, true),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(accent)
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(12.0, 7.0),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text(
-                                                                "Control",
-                                                                Modifier::empty(),
-                                                                text_style(12.0, Color::WHITE, true),
-                                                            );
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    }
-
-                                    if !saved_peers.is_empty() {
-                                        SectionLabel(
-                                            format!("SAVED PEERS ({})", saved_peers.len()),
-                                            Some("Offline or unreachable".into()),
-                                        );
-                                        for peer in saved_peers {
-                                            PeerRowCard(host.clone(), peer);
-                                        }
-                                    }
-
-                                    // 7. Trusted Peers — Permissions on This Device
-                                    if !state.trusted_peers.is_empty() {
-                                        SectionLabel(
-                                            format!("TRUSTED PEERS ({})", state.trusted_peers.len()),
-                                            Some("Permissions on this device".into()),
-                                        );
-                                        for tp in state.trusted_peers.iter().cloned() {
-                                            let h = host.clone();
-                                            Row(
-                                                Modifier::empty()
-                                                    .fill_max_width()
-                                                    .background(card_bg)
-                                                    .border(
-                                                        1.0,
-                                                        border_col,
-                                                        RoundedCornerShape::uniform(12.0),
-                                                    )
-                                                    .rounded_corners(12.0)
-                                                    .padding_symmetric(14.0, 12.0),
-                                                RowSpec::new()
-                                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                                move || {
-                                                    Column(
-                                                        Modifier::empty().weight(1.0),
-                                                        ColumnSpec::new()
-                                                            .vertical_arrangement(LinearArrangement::spaced_by(2.0))
-                                                            .horizontal_alignment(HorizontalAlignment::Start),
-                                                        {
-                                                            let p = tp.clone();
-                                                            move || {
-                                                                Text(
-                                                                    p.name.clone(),
-                                                                    Modifier::empty(),
-                                                                    text_style(14.0, text_primary, true),
-                                                                );
-                                                                let sub = if p.last_addr.is_empty() {
-                                                                    "paired peer".to_owned()
-                                                                } else {
-                                                                    p.last_addr.clone()
-                                                                };
-                                                                Text(
-                                                                    sub,
-                                                                    Modifier::empty(),
-                                                                    text_style(11.0, dim, false),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    let h_tog = h.clone();
-                                                    let pk_tog = tp.pubkey_hex.clone();
-                                                    let allowed = tp.allow_control;
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if allowed { green_soft } else { pill_bg })
-                                                            .border(
-                                                                1.0,
-                                                                if allowed { green_border } else { border_col },
-                                                                RoundedCornerShape::uniform(8.0),
-                                                            )
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(11.0, 6.0)
-                                                            .clickable(move |_pt| {
-                                                                h_tog.0.on_set_peer_control(
-                                                                    pk_tog.clone(),
-                                                                    !allowed,
-                                                                )
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                if allowed {
-                                                                    "Control: Allowed"
-                                                                } else {
-                                                                    "View Only"
-                                                                },
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    11.0,
-                                                                    if allowed { green } else { muted },
-                                                                    true,
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                    let h_rev = h.clone();
-                                                    let pk_rev = tp.pubkey_hex.clone();
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(red_soft)
-                                                            .border(
-                                                                1.0,
-                                                                red_border,
-                                                                RoundedCornerShape::uniform(8.0),
-                                                            )
-                                                            .rounded_corners(8.0)
-                                                            .padding_symmetric(10.0, 6.0)
-                                                            .clickable(move |_pt| {
-                                                                h_rev.0.on_revoke_peer(pk_rev.clone())
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text(
-                                                                "Forget",
-                                                                Modifier::empty(),
-                                                                text_style(
-                                                                    11.0,
-                                                                    Color::rgba(0.98, 0.62, 0.62, 1.0),
-                                                                    false,
-                                                                ),
-                                                            );
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                            },
-                        );
-
-                        // Right-edge draggable dark-theme scrollbar (auto-hides when content fits)
-                        Box(
-                            Modifier::empty()
-                                .fill_max_size()
-                                .padding_each(0.0, 6.0, 4.0, 6.0),
-                            BoxSpec::new().content_alignment(Alignment::CENTER_END),
-                            {
-                                let scroll_bar_state = scroll_state.clone();
-                                move || {
-                                    Scrollbar(
-                                        Modifier::empty().fill_max_height().width(8.0),
-                                        scroll_bar_state.clone(),
-                                        Axis::Vertical,
-                                        ScrollbarSpec::default()
-                                            .thickness(6.0)
-                                            .colors(ScrollbarColors {
-                                                track: Color::rgba(1.0, 1.0, 1.0, 0.04),
-                                                thumb: Color::rgba(0.65, 0.72, 0.85, 0.34),
-                                                dragged_thumb: Color::rgba(0.65, 0.78, 1.0, 0.68),
-                                            }),
-                                    );
-                                }
-                            },
-                        );
-                    }
-                },
-            );
-        },
-    );
-}
-
-#[composable]
-fn PeerRowCard(host: DeskHostHandle, peer: PeerCard) {
-    let card_bg = Color::rgba(0.088, 0.100, 0.132, 1.0);
-    let offline_bg = Color::rgba(0.068, 0.078, 0.104, 1.0);
-    let border_col = Color::rgba(0.18, 0.21, 0.28, 0.90);
-    let green = Color::rgba(0.16, 0.78, 0.45, 1.0);
-    let cyan = Color::rgba(0.26, 0.78, 0.96, 1.0);
-    let amber = Color::rgba(0.95, 0.68, 0.18, 1.0);
-    let text_primary = Color::rgba(0.96, 0.97, 1.0, 1.0);
-    let muted = Color::rgba(0.58, 0.64, 0.74, 1.0);
-    let dim = Color::rgba(0.42, 0.48, 0.58, 1.0);
-
-    let ep_click = peer.endpoint.clone();
-    Row(
-        Modifier::empty()
-            .fill_max_width()
-            .background(if peer.online { card_bg } else { offline_bg })
-            .border(1.0, border_col, RoundedCornerShape::uniform(12.0))
-            .rounded_corners(12.0)
-            .padding_symmetric(14.0, 12.0)
-            .clickable(move |_pt| host.0.on_connect(ep_click.clone())),
-        RowSpec::new()
-            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-            .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            Box(
-                Modifier::empty()
-                    .size(Size::new(8.0, 8.0))
-                    .background(if peer.online { green } else { dim })
-                    .rounded_corners(4.0),
-                BoxSpec::new().content_alignment(Alignment::CENTER),
-                || {},
-            );
-            Column(
-                Modifier::empty().weight(1.0),
-                ColumnSpec::new()
-                    .vertical_arrangement(LinearArrangement::spaced_by(2.0))
-                    .horizontal_alignment(HorizontalAlignment::Start),
-                {
-                    let p = peer.clone();
-                    move || {
-                        Text(
-                            p.name.clone(),
-                            Modifier::empty(),
-                            text_style(14.5, if p.online { text_primary } else { muted }, true),
-                        );
-                        Text(
-                            p.endpoint.clone(),
-                            Modifier::empty(),
-                            text_style(11.5, dim, false),
-                        );
-                    }
-                },
-            );
-            Row(
-                Modifier::empty(),
-                RowSpec::new()
-                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                {
-                    let p = peer.clone();
-                    move || {
-                        if let Some(kind) = p.path_kind {
-                            let (badge_bg, badge_fg, badge_bd) = match kind {
-                                PathKind::Thunderbolt | PathKind::Lan => (
-                                    Color::rgba(0.09, 0.23, 0.16, 1.0),
-                                    green,
-                                    Color::rgba(0.18, 0.65, 0.40, 0.45),
-                                ),
-                                PathKind::Wifi => (
-                                    Color::rgba(0.10, 0.20, 0.34, 1.0),
-                                    cyan,
-                                    Color::rgba(0.24, 0.64, 0.90, 0.45),
-                                ),
-                                PathKind::Tailscale => (
-                                    Color::rgba(0.20, 0.15, 0.34, 1.0),
-                                    Color::rgba(0.76, 0.64, 1.0, 1.0),
-                                    Color::rgba(0.58, 0.44, 0.90, 0.45),
-                                ),
-                                PathKind::Other => (
-                                    Color::rgba(0.15, 0.17, 0.22, 1.0),
-                                    muted,
-                                    border_col,
-                                ),
-                            };
-                            Box(
-                                Modifier::empty()
-                                    .background(badge_bg)
-                                    .border(1.0, badge_bd, RoundedCornerShape::uniform(6.0))
-                                    .rounded_corners(6.0)
-                                    .padding_symmetric(8.0, 3.0),
-                                BoxSpec::new().content_alignment(Alignment::CENTER),
-                                move || {
-                                    Text(
-                                        kind.label(),
-                                        Modifier::empty(),
-                                        text_style(11.0, badge_fg, true),
-                                    );
-                                },
-                            );
-                        }
-                        if let Some(rtt) = p.rtt_ms {
-                            let col = if rtt < 2.0 {
-                                green
-                            } else if rtt < 10.0 {
-                                cyan
-                            } else {
-                                amber
-                            };
-                            Text(
-                                format!("{rtt:.1} ms"),
-                                Modifier::empty(),
-                                text_style(12.0, col, true),
-                            );
-                        } else if !p.online {
-                            Text("saved", Modifier::empty(), text_style(11.0, dim, false));
-                        }
-                    }
-                },
-            );
-        },
-    );
-}
-
-#[composable]
-fn ApprovalBanner(host: DeskHostHandle, req: PendingApprovalUi) {
-    let bg = Color::rgba(0.11, 0.16, 0.27, 0.98);
-    let border = Color::rgba(0.26, 0.58, 0.98, 0.60);
-    let green = Color::rgba(0.16, 0.72, 0.42, 1.0);
-    let blue = Color::rgba(0.22, 0.54, 0.92, 1.0);
-    let red = Color::rgba(0.68, 0.20, 0.22, 1.0);
-    let muted = Color::rgba(0.76, 0.82, 0.90, 1.0);
-    Row(
-        Modifier::empty()
-            .fill_max_width()
-            .background(bg)
-            .border(1.0, border, RoundedCornerShape::uniform(12.0))
-            .rounded_corners(12.0)
-            .padding(14.0),
-        RowSpec::new()
-            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-            .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || {
-            Column(
-                Modifier::empty().weight(1.0),
-                ColumnSpec::new()
-                    .vertical_arrangement(LinearArrangement::spaced_by(3.0))
-                    .horizontal_alignment(HorizontalAlignment::Start),
-                {
-                    let r = req.clone();
-                    move || {
-                        Text(
-                            format!("Approve connection from {}?", r.name),
-                            Modifier::empty(),
-                            text_style(13.5, Color::WHITE, true),
-                        );
-                        Text(
-                            format!("{}  •  Code: {}", r.peer_addr, r.code_display),
-                            Modifier::empty(),
-                            text_style(11.5, muted, false),
-                        );
-                    }
-                },
-            );
-            let h1 = host.clone();
-            let id1 = req.id.clone();
-            Box(
-                Modifier::empty()
-                    .background(green)
-                    .rounded_corners(8.0)
-                    .padding_symmetric(11.0, 7.0)
-                    .clickable(move |_pt| h1.0.on_approve_peer(id1.clone(), true)),
-                BoxSpec::new().content_alignment(Alignment::CENTER),
-                || {
-                    Text(
-                        "Allow + Control",
-                        Modifier::empty(),
-                        text_style(11.5, Color::WHITE, true),
-                    );
-                },
-            );
-            let h2 = host.clone();
-            let id2 = req.id.clone();
-            Box(
-                Modifier::empty()
-                    .background(blue)
-                    .rounded_corners(8.0)
-                    .padding_symmetric(11.0, 7.0)
-                    .clickable(move |_pt| h2.0.on_approve_peer(id2.clone(), false)),
-                BoxSpec::new().content_alignment(Alignment::CENTER),
-                || {
-                    Text(
-                        "View Only",
-                        Modifier::empty(),
-                        text_style(11.5, Color::WHITE, true),
-                    );
-                },
-            );
-            let h3 = host.clone();
-            let id3 = req.id.clone();
-            Box(
-                Modifier::empty()
-                    .background(red)
-                    .rounded_corners(8.0)
-                    .padding_symmetric(11.0, 7.0)
-                    .clickable(move |_pt| h3.0.on_deny_peer(id3.clone())),
-                BoxSpec::new().content_alignment(Alignment::CENTER),
-                || {
-                    Text(
-                        "Deny",
-                        Modifier::empty(),
-                        text_style(11.5, Color::WHITE, true),
-                    );
-                },
-            );
-        },
-    );
+            },
+        );
+    });
 }
 
 /// `PartialEq`-compatible handle wrapping a video frame-presentation callback for `VideoSurfaceLayer`.
@@ -2248,7 +1068,7 @@ fn VideoSurfaceLayer(_frames: cranpose::DecodedFrames, _on_presented: FramePrese
 fn ViewerScreen(
     host: DeskHostHandle,
     state: DeskUiState,
-    hud_visible: cranpose_core::MutableState<bool>,
+    hud_mode: cranpose_core::MutableState<HudMode>,
 ) {
     let frame = if state.using_hw_video {
         None
@@ -2256,11 +1076,11 @@ fn ViewerScreen(
         host.0.current_frame()
     };
     let cursor = host.0.cursor_overlay();
-    let hud_bg = Color::rgba(0.05, 0.06, 0.08, 0.82);
-    let accent = Color::rgba(0.24, 0.62, 1.0, 1.0);
-    let green = Color::rgba(0.20, 0.86, 0.48, 1.0);
-    let cyan = Color::rgba(0.28, 0.78, 0.96, 1.0);
-    let warn = Color::rgba(0.96, 0.70, 0.20, 1.0);
+    let hud_more_open = rememberMutableStateOf(|| false);
+    let initial_mobile_hud = cfg!(any(target_os = "ios", target_os = "android"))
+        || state.is_ios
+        || state.android_control_ready.is_some();
+    let was_mobile_hud = remember(move || std::rc::Rc::new(std::cell::Cell::new(initial_mobile_hud)));
     let (fw, fh) = (state.frame_size.0.max(1) as f32, state.frame_size.1.max(1) as f32);
     let (dw, dh) = if state.display_size.0 > 1 && state.display_size.1 > 1 {
         (state.display_size.0 as f32, state.display_size.1 as f32)
@@ -2302,6 +1122,7 @@ fn ViewerScreen(
     density_cell.with(|c| c.set(density));
     let ime_bottom = local_ime_insets().current().bottom.max(0.0);
     let safe_top = local_safe_area_insets().current().top.max(state.safe_top_dp);
+    let safe_bottom_raw = local_safe_area_insets().current().bottom.max(0.0);
     frame_size_cell.with(|c| c.set((fw, fh)));
     disp_size_cell.with(|c| c.set((dw, dh)));
     if stream_frame_size_state.get().0 <= 1.0 {
@@ -2585,16 +1406,7 @@ fn ViewerScreen(
     let display_reg = preview_region.get().unwrap_or(initial_reg);
     let zoom_factor = (1.0 / display_reg.2.max(0.08)).max(1.0 / display_reg.3.max(0.08));
     let is_overscrolled = !regions_approx_eq(display_reg, clamp_region_to_display(display_reg));
-    let show_hud = hud_visible.get();
     let top_pad = 10.0 + safe_top;
-    // Clearance height of iPhone status bar + HUD bar so edge auto-pan automatically pulls the
-    // macOS top menu bar cleanly below system chrome and CranDesk buttons.
-    let top_clear_dp = if show_hud {
-        top_pad + if kbd_is_open { 120.0 } else { 88.0 }
-    } else {
-        top_pad + 26.0
-    };
-    top_clear_cell.with(|c| c.set(top_clear_dp));
 
     BoxWithConstraints(
         Modifier::empty().fill_max_size().background(Color::BLACK),
@@ -2658,12 +1470,40 @@ fn ViewerScreen(
             } else {
                 view_size.with(|c| c.get())
             };
-            let _ = (canvas_w, canvas_h);
+            let is_mobile_hud = is_mobile_hud_layout(
+                state.is_ios,
+                state.android_control_ready.is_some(),
+                canvas_w,
+                canvas_h,
+            );
+            let prev_mobile = was_mobile_hud.with(|c| c.get());
+            if prev_mobile != is_mobile_hud {
+                was_mobile_hud.with(|c| c.set(is_mobile_hud));
+                if is_mobile_hud && hud_mode.get() == HudMode::Expanded {
+                    hud_mode.set(HudMode::Orb);
+                } else if !is_mobile_hud && hud_mode.get() == HudMode::Orb {
+                    hud_mode.set(HudMode::Expanded);
+                }
+            }
+            let top_clear_dp = compute_hud_top_clearance(
+                is_mobile_hud,
+                hud_mode.get(),
+                hud_more_open.get(),
+                kbd_is_open,
+                safe_top,
+            );
+            top_clear_cell.with(|c| c.set(top_clear_dp));
+            let safe_bottom = if effective_ime_bottom > 1.0 {
+                0.0
+            } else {
+                safe_bottom_raw
+            };
             let frame = frame.clone();
             let cursor = cursor.clone();
             let state = state.clone();
             let host = host.clone();
-            let hud_visible = hud_visible.clone();
+            let hud_mode = hud_mode.clone();
+            let hud_more_open = hud_more_open.clone();
             let view_size = view_size.clone();
             let view_size_state = view_size_state.clone();
             let frame_size_cell = frame_size_cell.clone();
@@ -2704,7 +1544,8 @@ fn ViewerScreen(
                     let cursor = cursor.clone();
                     let state = state.clone();
                     let host = host.clone();
-                    let hud_visible = hud_visible.clone();
+                    let hud_mode = hud_mode.clone();
+                    let hud_more_open = hud_more_open.clone();
                     let view_size = view_size.clone();
                     let view_size_state = view_size_state.clone();
                     let frame_size_cell = frame_size_cell.clone();
@@ -3766,14 +2607,16 @@ fn ViewerScreen(
 
                     if !state.pending_approvals.is_empty() {
                         Box(
-                            Modifier::empty().fill_max_width().padding_symmetric(10.0, top_pad + 56.0),
-                            BoxSpec::new().content_alignment(Alignment::TOP_START),
+                            Modifier::empty()
+                                .fill_max_width()
+                                .padding_symmetric(12.0, top_pad + 56.0),
+                            BoxSpec::new().content_alignment(Alignment::TOP_CENTER),
                             {
                                 let h = host.clone();
                                 let reqs = state.pending_approvals.clone();
                                 move || {
                                     Column(
-                                        Modifier::empty().fill_max_width(),
+                                        Modifier::empty().width_in(0.0, 640.0).fill_max_width(),
                                         ColumnSpec::new()
                                             .vertical_arrangement(LinearArrangement::spaced_by(8.0))
                                             .horizontal_alignment(HorizontalAlignment::Start),
@@ -3782,7 +2625,11 @@ fn ViewerScreen(
                                             let reqs = reqs.clone();
                                             move || {
                                                 for req in reqs.iter().cloned() {
-                                                    ApprovalBanner(h.clone(), req);
+                                                    lobby::ApprovalBanner(
+                                                        h.clone(),
+                                                        req,
+                                                        is_mobile_hud,
+                                                    );
                                                 }
                                             }
                                         },
@@ -3792,704 +2639,38 @@ fn ViewerScreen(
                         );
                     }
 
-            // Compact live latency HUD bar
-            if show_hud {
-                let s = state.stats;
-                let path_lbl = state.active_path.map_or("—", PathKind::label);
-                let e2e_col = if s.total_e2e_ms <= 5.0 {
-                    green
-                } else if s.total_e2e_ms <= 15.0 {
-                    cyan
-                } else {
-                    warn
-                };
-                Box(
-                    Modifier::empty().padding_symmetric(10.0, top_pad),
-                    BoxSpec::new().content_alignment(Alignment::TOP_START),
-                    {
-                        let h = host.clone();
-                        let name = state.connected_name.clone().unwrap_or_default();
-                        let codec = state.active_codec;
-                        let hv = hud_visible.clone();
-                        let rc_outer = region_cell.with(Clone::clone);
-                        let pr_outer = preview_region.clone();
-                        let pf_outer = preview_fallback_gen.clone();
-                        let vs_outer = view_size.with(Clone::clone);
-                        let ds_outer = disp_size_cell.with(Clone::clone);
-                        let dens_outer = density_cell.with(Clone::clone);
-                        let cc_outer = cursor_cell.with(Clone::clone);
-                        let tool_outer = tool.clone();
-                        let kbd_outer = kbd_open.clone();
-                        let kbd_st_outer = kbd_state;
-                        let kf_outer = kbd_focus.clone();
-                        let kbd_act_outer = kbd_action_outer.clone();
-                        let vf_outer = viewer_focus.clone();
-                        move || {
-                            Column(
-                                Modifier::empty()
-                                    .background(hud_bg)
-                                    .border(
-                                        1.0,
-                                        Color::rgba(0.24, 0.28, 0.36, 0.72),
-                                        RoundedCornerShape::uniform(10.0),
-                                    )
-                                    .rounded_corners(10.0)
-                                    .padding_symmetric(10.0, 7.0),
-                                ColumnSpec::new()
-                                    .vertical_arrangement(LinearArrangement::spaced_by(5.0))
-                                    .horizontal_alignment(HorizontalAlignment::Start),
-                                {
-                                    let h = h.clone();
-                                    let name = name.clone();
-                                    let hv = hv.clone();
-                                    let rc_mid = rc_outer.clone();
-                                    let pr_mid = pr_outer.clone();
-                                    let pf_mid = pf_outer.clone();
-                                    let vs_mid = vs_outer.clone();
-                                    let ds_mid = ds_outer.clone();
-                                    let dens_mid = dens_outer.clone();
-                                    let cc_mid = cc_outer.clone();
-                                    let tool_mid = tool_outer.clone();
-                                    let kbd_mid = kbd_outer.clone();
-                                    let kbd_st_mid = kbd_st_outer;
-                                    let kf_mid = kf_outer.clone();
-                                    let kbd_act_mid = kbd_act_outer.clone();
-                                    let vf_mid = vf_outer.clone();
-                                    move || {
-                                        Row(
-                                            Modifier::empty(),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let name = name.clone();
-                                                move || {
-                                                    Text(
-                                                        format!("{name} [{path_lbl}]"),
-                                                        Modifier::empty(),
-                                                        text_style(11.0, Color::WHITE, true),
-                                                    );
-                                                    Text(
-                                                        format!(
-                                                            "pipe:{:.1}ms  e2e:{:.1} (p95:{:.1})  RTT:{:.1}  {:.0}fps  {:.1}Mb",
-                                                            s.pipeline_ms,
-                                                            s.total_e2e_ms,
-                                                            s.p95_e2e_ms,
-                                                            s.rtt_ms,
-                                                            s.fps,
-                                                            s.mbps
-                                                        ),
-                                                        Modifier::empty(),
-                                                        text_style(10.0, e2e_col, false),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                        Row(
-                                            Modifier::empty(),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let h = h.clone();
-                                                let rc_hud = rc_mid.clone();
-                                                let pr_hud = pr_mid.clone();
-                                                let pf_hud = pf_mid.clone();
-                                                let vs_hud = vs_mid.clone();
-                                                let ds_hud = ds_mid.clone();
-                                                let dens_hud = dens_mid.clone();
-                                                let cc_hud = cc_mid.clone();
-                                                let tool_hud = tool_mid.clone();
-                                                let kbd_hud = kbd_mid.clone();
-                                                move || {
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if kbd_is_open {
-                                                                accent
-                                                            } else {
-                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                            })
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let kb = kbd_hud.clone();
-                                                                move |_pt| kb.set(!kbd_is_open)
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                "Kbd",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, kbd_is_open),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let ht = h.clone();
-                                                                move |_pt| ht.0.on_take_clipboard()
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text("Take", Modifier::empty(), text_style(10.0, Color::WHITE, false));
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hp = h.clone();
-                                                                move |_pt| {
-                                                                    let txt = ClipboardManager::default()
-                                                                        .text()
-                                                                        .unwrap_or_default();
-                                                                    hp.0.on_paste_clipboard(txt);
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text("Paste", Modifier::empty(), text_style(10.0, Color::WHITE, false));
-                                                        },
-                                                    );
-                                                    // Zoom & gesture controls (true host-side ROI crop + mobile helpers)
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hz = h.clone();
-                                                                let rc = rc_hud.clone();
-                                                                let pr = pr_hud.clone();
-                                                                let pf = pf_hud.clone();
-                                                                let vs = vs_hud.clone();
-                                                                let ds = ds_hud.clone();
-                                                                let dens = dens_hud.clone();
-                                                                let cc = cc_hud.clone();
-                                                                move |_pt| {
-                                                                    let reg = rc.get();
-                                                                    let (vw, vh) = vs.get();
-                                                                    let (dw, dh) = ds.get();
-                                                                    let (cx, cy) = cc.get();
-                                                                    let ax = ((cx - reg.0) / reg.2.max(0.01)).clamp(0.1, 0.9);
-                                                                    let ay = ((cy - reg.1) / reg.3.max(0.01)).clamp(0.1, 0.9);
-                                                                    let next = zoom_region_fill(
-                                                                        reg,
-                                                                        ax,
-                                                                        ay,
-                                                                        0.6667,
-                                                                        dw / dh.max(1.0),
-                                                                        vw / vh.max(1.0),
-                                                                    );
-                                                                    rc.set(next);
-                                                                    pr.set(Some(next));
-                                                                    sync_cursor_to_zoom_center(&hz, &cc, next);
-                                                                    let _ = commit_visible_region_to_host(
-                                                                        &hz,
-                                                                        vw,
-                                                                        vh,
-                                                                        dw,
-                                                                        dh,
-                                                                        next,
-                                                                        dens.get(),
-                                                                    );
-                                                                    pf.set(pf.get().wrapping_add(1));
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text("-", Modifier::empty(), text_style(10.0, Color::WHITE, true));
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if zoom_factor > 1.02 || is_overscrolled {
-                                                                Color::rgba(0.18, 0.44, 0.66, 0.95)
-                                                            } else {
-                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                            })
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hz = h.clone();
-                                                                let rc = rc_hud.clone();
-                                                                let pr = pr_hud.clone();
-                                                                let pf = pf_hud.clone();
-                                                                let vs = vs_hud.clone();
-                                                                let ds = ds_hud.clone();
-                                                                let dens = dens_hud.clone();
-                                                                let cc = cc_hud.clone();
-                                                                let ts = tool_hud.clone();
-                                                                move |_pt| {
-                                                                    let reg = rc.get();
-                                                                    let zoomed_or_shifted = reg.2 < 0.99
-                                                                        || reg.3 < 0.99
-                                                                        || reg.0.abs() > 0.005
-                                                                        || reg.1.abs() > 0.005;
-                                                                    let (vw, vh) = vs.get();
-                                                                    let (dw, dh) = ds.get();
-                                                                    let disp_a = dw / dh.max(1.0);
-                                                                    let view_a = vw / vh.max(1.0);
-                                                                    let next = if !zoomed_or_shifted && view_a < disp_a * 0.85 {
-                                                                        // One-tap Fill: fill 100% of portrait phone screen height centered on cursor.
-                                                                        let (cx, cy) = cc.get();
-                                                                        let nw = (view_a / disp_a).clamp(0.08, 1.0);
-                                                                        sanitize_region(cx - nw * 0.5, cy - 0.5, nw, 1.0)
-                                                                    } else {
-                                                                        (0.0, 0.0, 1.0, 1.0)
-                                                                    };
-                                                                    rc.set(next);
-                                                                    pr.set(Some(next));
-                                                                    sync_cursor_to_zoom_center(&hz, &cc, next);
-                                                                    let _ = commit_visible_region_to_host(
-                                                                        &hz,
-                                                                        vw,
-                                                                        vh,
-                                                                        dw,
-                                                                        dh,
-                                                                        next,
-                                                                        dens.get(),
-                                                                    );
-                                                                    pf.set(pf.get().wrapping_add(1));
-                                                                    ts.set(ViewerTool::Pointer);
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        {
-                                                            let vs_lbl = vs_hud.clone();
-                                                            let ds_lbl = ds_hud.clone();
-                                                            move || {
-                                                                let (vw, vh) = vs_lbl.get();
-                                                                let (dw, dh) = ds_lbl.get();
-                                                                let lbl = if zoom_factor > 1.02 {
-                                                                    format!("{zoom_factor:.1}x")
-                                                                } else if is_overscrolled {
-                                                                    "Reset".to_owned()
-                                                                } else if (vw / vh.max(1.0)) < (dw / dh.max(1.0)) * 0.85 {
-                                                                    "Fill".to_owned()
-                                                                } else {
-                                                                    "1.0x".to_owned()
-                                                                };
-                                                                Text(
-                                                                    lbl,
-                                                                    Modifier::empty(),
-                                                                    text_style(10.0, Color::WHITE, zoom_factor > 1.02 || is_overscrolled),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hz = h.clone();
-                                                                let rc = rc_hud.clone();
-                                                                let pr = pr_hud.clone();
-                                                                let pf = pf_hud.clone();
-                                                                let vs = vs_hud.clone();
-                                                                let ds = ds_hud.clone();
-                                                                let dens = dens_hud.clone();
-                                                                let cc = cc_hud.clone();
-                                                                move |_pt| {
-                                                                    let reg = rc.get();
-                                                                    let (vw, vh) = vs.get();
-                                                                    let (dw, dh) = ds.get();
-                                                                    let (cx, cy) = cc.get();
-                                                                    let ax = ((cx - reg.0) / reg.2.max(0.01)).clamp(0.1, 0.9);
-                                                                    let ay = ((cy - reg.1) / reg.3.max(0.01)).clamp(0.1, 0.9);
-                                                                    let next = zoom_region_fill(
-                                                                        reg,
-                                                                        ax,
-                                                                        ay,
-                                                                        1.6,
-                                                                        dw / dh.max(1.0),
-                                                                        vw / vh.max(1.0),
-                                                                    );
-                                                                    rc.set(next);
-                                                                    pr.set(Some(next));
-                                                                    sync_cursor_to_zoom_center(&hz, &cc, next);
-                                                                    let _ = commit_visible_region_to_host(
-                                                                        &hz,
-                                                                        vw,
-                                                                        vh,
-                                                                        dw,
-                                                                        dh,
-                                                                        next,
-                                                                        dens.get(),
-                                                                    );
-                                                                    pf.set(pf.get().wrapping_add(1));
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text("+", Modifier::empty(), text_style(10.0, Color::WHITE, true));
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if active_tool == ViewerTool::ZoomArea {
-                                                                accent
-                                                            } else {
-                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                            })
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let ts = tool_hud.clone();
-                                                                move |_pt| {
-                                                                    ts.set(if active_tool == ViewerTool::ZoomArea {
-                                                                        ViewerTool::Pointer
-                                                                    } else {
-                                                                        ViewerTool::ZoomArea
-                                                                    });
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                "Area",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, active_tool == ViewerTool::ZoomArea),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(if active_tool == ViewerTool::Pan {
-                                                                accent
-                                                            } else {
-                                                                Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                            })
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let ts = tool_hud.clone();
-                                                                move |_pt| {
-                                                                    ts.set(if active_tool == ViewerTool::Pan {
-                                                                        ViewerTool::Pointer
-                                                                    } else {
-                                                                        ViewerTool::Pan
-                                                                    });
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        move || {
-                                                            Text(
-                                                                "Pan",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, active_tool == ViewerTool::Pan),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hr = h.clone();
-                                                                let cc = cc_hud.clone();
-                                                                move |_pt| {
-                                                                    let (rx, ry) = cc.get();
-                                                                    hr.0.on_input(InputAction::PointerButton {
-                                                                        button: MouseButton::Right,
-                                                                        pressed: true,
-                                                                        x: rx,
-                                                                        y: ry,
-                                                                    });
-                                                                    hr.0.on_input(InputAction::PointerButton {
-                                                                        button: MouseButton::Right,
-                                                                        pressed: false,
-                                                                        x: rx,
-                                                                        y: ry,
-                                                                    });
-                                                                }
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text("R-Clk", Modifier::empty(), text_style(10.0, Color::WHITE, false));
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                        Row(
-                                            Modifier::empty(),
-                                            RowSpec::new()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            {
-                                                let h = h.clone();
-                                                let hv = hv.clone();
-                                                let cc_row = cc_mid.clone();
-                                                move || {
-                                                    for mode in [
-                                                        CodecMode::Auto,
-                                                        CodecMode::Tiles,
-                                                        CodecMode::H264,
-                                                        CodecMode::Hevc,
-                                                    ] {
-                                                        let hc = h.clone();
-                                                        let active = mode == codec;
-                                                        Box(
-                                                            Modifier::empty()
-                                                                .background(if active {
-                                                                    accent
-                                                                } else {
-                                                                    Color::rgba(0.22, 0.24, 0.30, 0.9)
-                                                                })
-                                                                .rounded_corners(4.0)
-                                                                .padding_symmetric(6.0, 3.0)
-                                                                .clickable(move |_pt| hc.0.on_set_codec(mode)),
-                                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                            move || {
-                                                                Text(
-                                                                    mode.label(),
-                                                                    Modifier::empty(),
-                                                                    text_style(10.0, Color::WHITE, active),
-                                                                );
-                                                            },
-                                                        );
-                                                    }
-                                                    for (nav_lbl, nav_btn) in [
-                                                        ("Back", MouseButton::Back),
-                                                        ("Home", MouseButton::Middle),
-                                                        ("Apps", MouseButton::Forward),
-                                                    ] {
-                                                        let hn = h.clone();
-                                                        let cc = cc_row.clone();
-                                                        Box(
-                                                            Modifier::empty()
-                                                                .background(Color::rgba(0.16, 0.22, 0.32, 0.92))
-                                                                .rounded_corners(4.0)
-                                                                .padding_symmetric(6.0, 3.0)
-                                                                .clickable(move |_pt| {
-                                                                    let (cx, cy) = cc.get();
-                                                                    hn.0.on_input(InputAction::PointerButton {
-                                                                        button: nav_btn,
-                                                                        pressed: true,
-                                                                        x: cx,
-                                                                        y: cy,
-                                                                    });
-                                                                    hn.0.on_input(InputAction::PointerButton {
-                                                                        button: nav_btn,
-                                                                        pressed: false,
-                                                                        x: cx,
-                                                                        y: cy,
-                                                                    });
-                                                                }),
-                                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                            move || {
-                                                                Text(
-                                                                    nav_lbl,
-                                                                    Modifier::empty(),
-                                                                    text_style(10.0, cyan, false),
-                                                                );
-                                                            },
-                                                        );
-                                                    }
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hk = h.clone();
-                                                                move |_pt| hk.0.on_request_keyframe()
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text(
-                                                                "KF",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, false),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(6.0, 3.0)
-                                                            .clickable({
-                                                                let hv = hv.clone();
-                                                                move |_pt| hv.set(false)
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text(
-                                                                "Hide",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, false),
-                                                            );
-                                                        },
-                                                    );
-                                                    Box(
-                                                        Modifier::empty()
-                                                            .background(Color::rgba(0.65, 0.18, 0.18, 0.9))
-                                                            .rounded_corners(4.0)
-                                                            .padding_symmetric(8.0, 3.0)
-                                                            .clickable({
-                                                                let hd = h.clone();
-                                                                move |_pt| hd.0.on_disconnect()
-                                                            }),
-                                                        BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                        || {
-                                                            Text(
-                                                                "Disconnect",
-                                                                Modifier::empty(),
-                                                                text_style(10.0, Color::WHITE, true),
-                                                            );
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                        );
-                                        if kbd_is_open {
-                                            Row(
-                                                Modifier::empty(),
-                                                RowSpec::new()
-                                                    .horizontal_arrangement(LinearArrangement::spaced_by(4.0))
-                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                                {
-                                                    let h = h.clone();
-                                                    let kb_st = kbd_st_mid;
-                                                    let kf = kf_mid.clone();
-                                                    let kb_act = kbd_act_mid.clone();
-                                                    let kb_open = kbd_mid.clone();
-                                                    let vf = vf_mid.clone();
-                                                    move || {
-                                                        BasicTextFieldWithOptions(
-                                                            kb_st,
-                                                            Modifier::empty()
-                                                                .focus_requester(&kf)
-                                                                .size(Size::new(78.0, 26.0))
-                                                                .background(Color::rgba(0.10, 0.12, 0.16, 0.95))
-                                                                .rounded_corners(4.0)
-                                                                .padding_symmetric(5.0, 3.0),
-                                                            BasicTextFieldOptions {
-                                                                text_style: text_style(11.0, Color::WHITE, false),
-                                                                line_limits: TextFieldLineLimits::SingleLine,
-                                                                show_keyboard_on_focus: true,
-                                                                keyboard_options: KeyboardOptions {
-                                                                    keyboard_type: KeyboardType::Text,
-                                                                    capitalization: KeyboardCapitalization::None,
-                                                                    auto_correct: false,
-                                                                    ime_action: ImeAction::Send,
-                                                                    content_type: None,
-                                                                },
-                                                                on_keyboard_action: Some(kb_act.clone()),
-                                                                ..BasicTextFieldOptions::default()
-                                                            },
-                                                        );
-                                                        for (lbl, key, m) in [
-                                                            ("Esc", DeskKey::Escape, 0u8),
-                                                            ("Tab", DeskKey::Tab, 0u8),
-                                                            ("Ret", DeskKey::Enter, 0u8),
-                                                            ("Bksp", DeskKey::Backspace, 0u8),
-                                                            ("^C", DeskKey::Char(b'c'), mods::CTRL),
-                                                            ("CmdV", DeskKey::Char(b'v'), mods::META),
-                                                        ] {
-                                                            let hk = h.clone();
-                                                            Box(
-                                                                Modifier::empty()
-                                                                    .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
-                                                                    .rounded_corners(4.0)
-                                                                    .padding_symmetric(5.0, 3.0)
-                                                                    .clickable(move |_pt| {
-                                                                        hk.0.on_input(InputAction::Key {
-                                                                            key,
-                                                                            pressed: true,
-                                                                            modifiers: m,
-                                                                        });
-                                                                        hk.0.on_input(InputAction::Key {
-                                                                            key,
-                                                                            pressed: false,
-                                                                            modifiers: m,
-                                                                        });
-                                                                    }),
-                                                                BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                                move || {
-                                                                    Text(lbl, Modifier::empty(), text_style(10.0, Color::WHITE, false));
-                                                                },
-                                                            );
-                                                        }
-                                                        let ko = kb_open.clone();
-                                                        let vf2 = vf.clone();
-                                                        Box(
-                                                            Modifier::empty()
-                                                                .background(accent)
-                                                                .rounded_corners(4.0)
-                                                                .padding_symmetric(6.0, 3.0)
-                                                                .clickable(move |_pt| {
-                                                                    ko.set(false);
-                                                                    let _ = vf2.request_focus();
-                                                                }),
-                                                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                                                            || {
-                                                                Text("Done", Modifier::empty(), text_style(10.0, Color::WHITE, true));
-                                                            },
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        }
-                                    }
-                                },
-                            );
-                        }
-                    },
-                );
-            } else {
-                let e2e_ms = state.stats.total_e2e_ms;
-                let collapsed_col = if e2e_ms <= 0.05 {
-                    Color::WHITE
-                } else if e2e_ms < 8.0 {
-                    green
-                } else if e2e_ms < 20.0 {
-                    cyan
-                } else {
-                    warn
-                };
-                let collapsed_lbl = if e2e_ms > 0.05 {
-                    format!("HUD  •  {e2e_ms:.1} ms")
-                } else {
-                    "HUD".to_owned()
-                };
-                Box(
-                    Modifier::empty()
-                        .padding_symmetric(10.0, top_pad)
-                        .background(Color::rgba(0.05, 0.06, 0.08, 0.78))
-                        .border(
-                            1.0,
-                            Color::rgba(0.24, 0.28, 0.36, 0.72),
-                            RoundedCornerShape::uniform(8.0),
-                        )
-                        .rounded_corners(8.0)
-                        .padding_symmetric(10.0, 5.0)
-                        .clickable({
-                            let hv = hud_visible.clone();
-                            move |_pt| hv.set(true)
-                        }),
-                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                    move || {
-                        Text(
-                            collapsed_lbl.clone(),
-                            Modifier::empty(),
-                            text_style(10.5, collapsed_col, true),
-                        );
-                    },
-                );
-            }
-        },
+                    // Floating Liquid Glass controls (hideable desktop dock or mobile movable glass orb)
+                    ViewerFloatingOverlay(
+                        ViewerHudContext {
+                            host: host.clone(),
+                            state: state.clone(),
+                            hud_mode: hud_mode.clone(),
+                            more_open: hud_more_open.clone(),
+                            region_cell: region_cell.with(Clone::clone),
+                            preview_region: preview_region.clone(),
+                            preview_fallback_gen: preview_fallback_gen.clone(),
+                            view_size: view_size.with(Clone::clone),
+                            disp_size_cell: disp_size_cell.with(Clone::clone),
+                            density_cell: density_cell.with(Clone::clone),
+                            cursor_cell: cursor_cell.with(Clone::clone),
+                            tool: tool.clone(),
+                            kbd_open: kbd_open.clone(),
+                            kbd_state,
+                            kbd_focus: kbd_focus.clone(),
+                            kbd_action: kbd_action_outer.clone(),
+                            viewer_focus: viewer_focus.clone(),
+                            canvas_w,
+                            canvas_h,
+                            safe_top,
+                            safe_bottom,
+                            zoom_factor,
+                            is_overscrolled,
+                            active_tool,
+                            kbd_is_open,
+                        },
+                        is_mobile_hud,
+                    );
+                },
             );
                 },
             );
