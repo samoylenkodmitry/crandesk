@@ -18,10 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 static RUNNING_HOST: OnceLock<Mutex<Option<RunningHost>>> = OnceLock::new();
+static HID_TRANSLATOR: OnceLock<Mutex<crandesk_bt_hid::HidTranslator>> = OnceLock::new();
 static HOST_STATE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn running_host() -> &'static Mutex<Option<RunningHost>> {
     RUNNING_HOST.get_or_init(|| Mutex::new(None))
+}
+
+fn hid_translator() -> &'static Mutex<crandesk_bt_hid::HidTranslator> {
+    HID_TRANSLATOR.get_or_init(|| Mutex::new(crandesk_bt_hid::HidTranslator::default()))
 }
 
 pub fn is_running() -> bool {
@@ -250,4 +255,70 @@ pub unsafe extern "C" fn Java_dev_crandesk_app_CranDeskHostBridge_nativeOnRgbaFr
         buf,
         t_capture_ns.max(0) as u64,
     );
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_crandesk_app_CranDeskHostBridge_nativeNotifyStateChanged(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+) {
+    HOST_STATE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Translates one `CRHD` UDP input packet into a packed byte array of
+/// `[report_id, payload_len, ...payload]` entries for Android `BluetoothHidDevice.sendReport`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_crandesk_app_CranDeskHostBridge_nativeTranslateHidPacket(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    packet: jbyteArray,
+) -> jbyteArray {
+    if env.is_null() || packet.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(get_len) = (**env).GetArrayLength else {
+        return std::ptr::null_mut();
+    };
+    let Some(get_region) = (**env).GetByteArrayRegion else {
+        return std::ptr::null_mut();
+    };
+    let Some(new_arr) = (**env).NewByteArray else {
+        return std::ptr::null_mut();
+    };
+    let Some(set_region) = (**env).SetByteArrayRegion else {
+        return std::ptr::null_mut();
+    };
+    let len = get_len(env, packet);
+    if len <= 0 {
+        return std::ptr::null_mut();
+    }
+    let mut raw = vec![0u8; len as usize];
+    get_region(env, packet, 0, len, raw.as_mut_ptr() as *mut i8);
+    let Some(action) = crandesk_bt_hid::decode_hid_input(&raw) else {
+        return std::ptr::null_mut();
+    };
+    let reports = hid_translator().lock().translate(&action);
+    if reports.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let mut packed = Vec::with_capacity(reports.len() * 10);
+    for report in reports {
+        // `to_bt_interrupt_frame()` returns `[0xA1, report_id, ...payload]`.
+        let frame = report.to_bt_interrupt_frame();
+        if frame.len() >= 3 {
+            let report_id = frame[1];
+            let payload = &frame[2..];
+            packed.push(report_id);
+            packed.push(payload.len() as u8);
+            packed.extend_from_slice(payload);
+        }
+    }
+    if packed.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let out = new_arr(env, packed.len() as jint);
+    if !out.is_null() {
+        set_region(env, out, 0, packed.len() as jint, packed.as_ptr() as *const i8);
+    }
+    out
 }

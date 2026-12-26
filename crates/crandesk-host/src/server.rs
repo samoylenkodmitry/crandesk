@@ -608,6 +608,9 @@ fn serve_session(
     session_active.store(true, Ordering::Release);
     let _active_guard = ActiveFlagGuard(session_active.clone());
 
+    #[cfg(target_os = "ios")]
+    crate::ios::note_viewer_ip(peer_tcp.ip());
+
     let t_backend = Instant::now();
     let (mut capturer, mut injector, mut cursor) = open_native_backend(
         cfg.synthetic,
@@ -1401,6 +1404,24 @@ fn serve_session(
             sent_initial_sync = true;
             capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
             capturer.request_keyframe();
+        }
+
+        // Keep input/cursor display bounds and viewer display metadata synced across mobile
+        // portrait/landscape rotations or late ReplayKit aspect-ratio discovery.
+        let cur_displays = capturer.displays();
+        if let Some(first) = cur_displays.first() {
+            let changed = {
+                let mut ds = display_state.lock();
+                if ds.width != first.width || ds.height != first.height {
+                    *ds = first.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let _ = ctrl_tx.lock().send(&ControlMsg::Displays(cur_displays));
+            }
         }
 
         // 1. Apply any codec / bitrate / ROI updates immediately.
