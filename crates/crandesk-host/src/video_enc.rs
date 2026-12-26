@@ -3,9 +3,13 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::CapturedFrame;
 #[cfg(target_os = "macos")]
-use crate::{EncodedVideoMeta, EncodedVideoUnit};
+use crate::{EncodedVideoMeta, EncodedVideoUnit, LtrTracker, RecoveryRequest};
 use crate::{VideoEncoder, VideoOutputSink};
 use crandesk_proto::message::WireVideoCodec;
+#[cfg(target_os = "macos")]
+use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
 /// Attempts to create a hardware low-latency encoder for `codec`.
 /// When `sink` is provided, macOS `VtEncoder` delivers finished frames directly from VideoToolbox's
@@ -18,12 +22,25 @@ pub fn open_video_encoder(
     fps: u32,
     bitrate_bps: u64,
     sink: Option<VideoOutputSink>,
+    #[cfg(target_os = "macos")] ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
+    #[cfg(not(target_os = "macos"))] _ltr_tracker: Option<()>,
 ) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
-        return match macos_vt::VtEncoder::open(codec, width, height, fps, bitrate_bps, sink) {
+        return match macos_vt::VtEncoder::open(
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            sink,
+            ltr_tracker,
+        ) {
             Ok(e) => {
-                log::info!("VideoToolbox {codec:?} encoder opened ({width}x{height}@{fps})");
+                log::info!(
+                    "VideoToolbox {codec:?} encoder opened ({width}x{height}@{fps}, ltr={})",
+                    e.ltr_enabled()
+                );
                 Some(Box::new(e) as Box<dyn VideoEncoder>)
             }
             Err(err) => {
@@ -55,7 +72,8 @@ mod macos_vt {
     use super::*;
     use crandesk_proto::now_ns;
     use cranvr_vt::{
-        BitDepth, ChromaLocation, EncodedFrame, Encoder, EncoderConfig, PixelBuffer, Scaler,
+        BitDepth, ChromaLocation, EncodeOptions, EncodedFrame, Encoder, EncoderConfig, PixelBuffer,
+        Scaler,
     };
     use parking_lot::Mutex;
     use std::collections::VecDeque;
@@ -105,10 +123,12 @@ mod macos_vt {
         bitrate_bps: u64,
         max_qp_value: Option<u8>,
         ten_bit: bool,
+        strict_rate: bool,
         capped: bool,
         cap_changed: Option<Instant>,
         enc: Encoder,
         scaler: Option<Scaler>,
+        ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
         shared: Arc<CallbackShared>,
         sync_rx: Option<Receiver<EncodedFrame>>,
         staging: Vec<u8>,
@@ -124,6 +144,7 @@ mod macos_vt {
         bitrate_bps: u64,
         max_qp: Option<u8>,
         ten_bit: bool,
+        strict_rate: bool,
         shared: Arc<CallbackShared>,
     ) -> Result<Encoder, String> {
         let cfg = EncoderConfig {
@@ -132,9 +153,9 @@ mod macos_vt {
             fps: fps.clamp(1, 240) as f32,
             bitrate_bps: bitrate_bps.clamp(500_000, 120_000_000),
             full_range: true,
-            strict_rate: false,
+            strict_rate,
             // Pure on-demand IDR: zero periodic 2 s bitrate/latency spikes.
-            // Receivers request an IDR immediately on packet loss or session start.
+            // Receivers request an IDR (or LTR refresh) immediately on packet loss or session start.
             key_every: None,
             max_qp,
             real_time: true,
@@ -145,7 +166,7 @@ mod macos_vt {
                 BitDepth::Eight
             },
         };
-        Encoder::with_output(&cfg, move |encoded| {
+        Encoder::with_ltr_output(&cfg, move |encoded| {
             let now = Instant::now();
             if !encoded.is_idr {
                 let mut rw = shared.rate_window.lock();
@@ -179,6 +200,8 @@ mod macos_vt {
                     sink(EncodedVideoUnit {
                         au,
                         is_key: encoded.is_idr,
+                        is_ltr_refresh: encoded.is_ltr_refresh,
+                        ltr_token: encoded.ltr_token,
                         t_encode_ns,
                         meta,
                     });
@@ -191,6 +214,10 @@ mod macos_vt {
     }
 
     impl VtEncoder {
+        pub fn ltr_enabled(&self) -> bool {
+            self.enc.ltr_enabled()
+        }
+
         pub fn open(
             codec: WireVideoCodec,
             width: u32,
@@ -198,10 +225,14 @@ mod macos_vt {
             fps: u32,
             bitrate_bps: u64,
             sink: Option<VideoOutputSink>,
+            ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
         ) -> Result<Self, String> {
             // `cranvr-vt` encodes HEVC Main/Main10 with VideoToolbox low-latency tuning.
             if codec != WireVideoCodec::Hevc {
                 return Err("macOS cranvr-vt encoder is HEVC-only".into());
+            }
+            if let Some(ref ltr) = ltr_tracker {
+                ltr.lock().reset();
             }
             let max_qp_value = match std::env::var("CRANDESK_MAX_QP")
                 .ok()
@@ -212,6 +243,10 @@ mod macos_vt {
                 None => Some(DEFAULT_MAX_QP),
             };
             let ten_bit = std::env::var("CRANDESK_HEVC_10BIT").is_ok_and(|v| v == "1");
+            // Default `strict_rate = false`: benchmarked 6.2 ms faster at 4K (10.5 vs 16.7 ms) and
+            // 1.6 ms faster at 1080p (3.0 vs 4.6 ms) on Apple Silicon. Opt-in via
+            // `CRANDESK_VT_STRICT_RATE=1` to enable hardware LTR on lossy links.
+            let strict_rate = std::env::var("CRANDESK_VT_STRICT_RATE").is_ok_and(|v| v == "1");
             let (sync_tx, sync_rx) = if sink.is_none() {
                 let (tx, rx) = mpsc::channel();
                 (Some(tx), Some(rx))
@@ -232,6 +267,7 @@ mod macos_vt {
                 bitrate_bps,
                 max_qp_value,
                 ten_bit,
+                strict_rate,
                 shared.clone(),
             )?;
             Ok(Self {
@@ -242,10 +278,12 @@ mod macos_vt {
                 bitrate_bps,
                 max_qp_value,
                 ten_bit,
+                strict_rate,
                 capped,
                 cap_changed: None,
                 enc,
                 scaler: None,
+                ltr_tracker,
                 shared,
                 sync_rx,
                 staging: Vec::new(),
@@ -293,6 +331,7 @@ mod macos_vt {
                 self.bitrate_bps,
                 next_qp,
                 self.ten_bit,
+                self.strict_rate,
                 self.shared.clone(),
             ) {
                 Ok(new_enc) => {
@@ -305,6 +344,9 @@ mod macos_vt {
                     self.capped = want_cap;
                     self.cap_changed = Some(now);
                     self.shared.meta_queue.lock().clear();
+                    if let Some(ref ltr) = self.ltr_tracker {
+                        ltr.lock().reset();
+                    }
                     true
                 }
                 Err(e) => {
@@ -388,7 +430,7 @@ mod macos_vt {
         fn submit_async(
             &mut self,
             frame: &CapturedFrame,
-            force_keyframe: bool,
+            recovery: RecoveryRequest,
             meta: EncodedVideoMeta,
             _sink: &VideoOutputSink,
         ) -> Result<bool, String> {
@@ -396,13 +438,31 @@ mod macos_vt {
             if tw != self.width || th != self.height {
                 return Err("frame size changed".into());
             }
+            let is_recovery = !matches!(recovery, RecoveryRequest::None);
             // Allow up to 2 frames overlapping in VideoToolbox for lower per-frame encode time
             // without ever letting an encoder queue build up.
-            if !force_keyframe && self.enc.in_flight() >= 2 {
+            if !is_recovery && self.enc.in_flight() >= 2 {
                 return Ok(false);
             }
             let swapped = self.maybe_adapt_qp_cap();
-            let key = force_keyframe || swapped;
+            let (ack_tokens, use_ltr_refresh) = if let Some(ref ltr) = self.ltr_tracker {
+                let mut guard = ltr.lock();
+                if swapped || matches!(recovery, RecoveryRequest::ForceIdr) {
+                    guard.reset();
+                    (Vec::new(), false)
+                } else {
+                    let acks = guard.take_pending_acks();
+                    let refresh = self.enc.ltr_enabled()
+                        && matches!(recovery, RecoveryRequest::LtrOrIdr)
+                        && guard.try_use_ltr_refresh();
+                    (acks, refresh)
+                }
+            } else {
+                (Vec::new(), false)
+            };
+            let force_idr = swapped
+                || matches!(recovery, RecoveryRequest::ForceIdr)
+                || (matches!(recovery, RecoveryRequest::LtrOrIdr) && !use_ltr_refresh);
             let pb = self.prepare_pixel_buffer(frame)?;
             let pres = self.next_presentation();
             let submit_id = self.next_submit_id;
@@ -414,7 +474,12 @@ mod macos_vt {
                 }
                 q.push_back((submit_id, meta));
             }
-            if let Err(e) = self.enc.encode(&pb, pres, submit_id, key) {
+            let opts = EncodeOptions {
+                force_idr,
+                force_ltr_refresh: use_ltr_refresh,
+                acknowledged_ltr_tokens: &ack_tokens,
+            };
+            if let Err(e) = self.enc.encode_with(&pb, pres, submit_id, opts) {
                 let mut q = self.shared.meta_queue.lock();
                 if let Some(pos) = q.iter().position(|(id, _)| *id == submit_id) {
                     q.remove(pos);
@@ -466,6 +531,7 @@ mod macos_vt {
 mod linux_ffmpeg {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::io::AsRawFd;
     use std::path::Path;
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
@@ -641,6 +707,12 @@ mod linux_ffmpeg {
             .map_err(|e| format!("spawn ffmpeg: {e}"))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        // Best-effort enlarge pipe buffers (1 MiB in, 256 KiB out) to slash raw-frame write
+        // context switches and prevent large IDR packets from splitting across tiny pipe reads.
+        unsafe {
+            let _ = libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+            let _ = libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 256 * 1024);
+        }
         if let Some(stderr) = child.stderr.take() {
             let _ = thread::Builder::new()
                 .name("crandesk-ffmpeg-err".into())
@@ -758,9 +830,9 @@ mod linux_ffmpeg {
             // pipe chunks arrive so large desktop IDRs are never split mid-NALU.
             loop {
                 let gap = if last_len >= 16 * 1024 || self.frames_sent == 0 {
-                    Duration::from_millis(12)
+                    Duration::from_millis(6)
                 } else {
-                    Duration::from_micros(1500)
+                    Duration::from_micros(250)
                 };
                 match self.rx.recv_timeout(gap) {
                     Ok(more) => {

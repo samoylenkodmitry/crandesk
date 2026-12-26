@@ -106,6 +106,87 @@ impl CapturedFrame {
     }
 }
 
+/// Tracks VideoToolbox Long-Term Reference (LTR) tokens across async encode callbacks,
+/// UDP feedback ACKs, and frame submission so packet loss recovers via a ~15 KB LTR P-frame
+/// instead of a 250 KB IDR spike. If a second loss happens within 500 ms before post-refresh
+/// confirmation, automatically escalates to a full IDR so the decoder can never stay stuck.
+#[derive(Default)]
+pub struct LtrTracker {
+    sent: std::collections::VecDeque<(u32, i64, u64)>,
+    pending_acks: Vec<i64>,
+    has_confirmed: bool,
+    last_refresh_ns: Option<u64>,
+}
+
+const LTR_IDR_ESCALATION_NS: u64 = 500_000_000;
+
+impl LtrTracker {
+    pub fn record_sent(&mut self, frame_seq: u32, token: i64) {
+        if self.sent.len() >= 24 {
+            self.sent.pop_front();
+        }
+        self.sent
+            .push_back((frame_seq, token, crandesk_proto::now_ns()));
+    }
+
+    /// Marks any LTR frame with `seq <= frame_seq` as received by the client.
+    pub fn ack_frame(&mut self, frame_seq: u32) {
+        while let Some(&(seq, tok, sent_ns)) = self.sent.front() {
+            if seq <= frame_seq {
+                self.sent.pop_front();
+                if !self.pending_acks.contains(&tok) {
+                    self.pending_acks.push(tok);
+                }
+                self.has_confirmed = true;
+                if self.last_refresh_ns.is_some_and(|at| sent_ns >= at) {
+                    self.last_refresh_ns = None;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn take_pending_acks(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.pending_acks)
+    }
+
+    /// Returns `true` if a lightweight LTR refresh P-frame can be used for this loss event;
+    /// returns `false` (and resets state) when escalating to a full IDR.
+    pub fn try_use_ltr_refresh(&mut self) -> bool {
+        let now = crandesk_proto::now_ns();
+        let ok = self.has_confirmed
+            && self
+                .last_refresh_ns
+                .is_none_or(|at| now.saturating_sub(at) >= LTR_IDR_ESCALATION_NS);
+        if ok {
+            self.last_refresh_ns = Some(now);
+            true
+        } else {
+            self.reset();
+            false
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sent.clear();
+        self.pending_acks.clear();
+        self.has_confirmed = false;
+        self.last_refresh_ns = None;
+    }
+}
+
+/// Recovery hint passed into [`VideoEncoder::submit_async`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryRequest {
+    None,
+    /// Packet loss recovery: use a tiny LTR-referenced P-frame when an acknowledged LTR
+    /// exists, otherwise fall back to a full IDR keyframe.
+    LtrOrIdr,
+    /// Hard decoder reset / session start / resolution change: must emit a full IDR + VPS/SPS/PPS.
+    ForceIdr,
+}
+
 /// Metadata carried through an asynchronous hardware video encoder for each submitted frame.
 #[derive(Clone, Copy, Debug)]
 pub struct EncodedVideoMeta {
@@ -121,6 +202,8 @@ pub struct EncodedVideoMeta {
 pub struct EncodedVideoUnit {
     pub au: Vec<u8>,
     pub is_key: bool,
+    pub is_ltr_refresh: bool,
+    pub ltr_token: Option<i64>,
     pub t_encode_ns: u64,
     pub meta: EncodedVideoMeta,
 }
@@ -146,6 +229,9 @@ pub trait ScreenCapturer: Send {
     fn set_prefer_yuv(&mut self, _yuv: bool) {}
     /// Crops capture & encoding to a normalized region `[0.0, 1.0]` in full-display space.
     fn set_region(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    /// Informs the capturer of the viewer's physical viewport pixels so zoomed crops stay sharp
+    /// at 1:1 native viewer resolution without wasting encoder/decoder budget.
+    fn set_client_viewport(&mut self, _width_px: u32, _height_px: u32) {}
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 
@@ -174,14 +260,17 @@ pub trait VideoEncoder: Send {
     fn submit_async(
         &mut self,
         frame: &CapturedFrame,
-        force_keyframe: bool,
+        recovery: RecoveryRequest,
         meta: EncodedVideoMeta,
         sink: &VideoOutputSink,
     ) -> Result<bool, String> {
+        let force_keyframe = !matches!(recovery, RecoveryRequest::None);
         if let Some((au, is_key)) = self.encode(frame, force_keyframe)? {
             sink(EncodedVideoUnit {
                 au,
                 is_key,
+                is_ltr_refresh: false,
+                ltr_token: None,
                 t_encode_ns: crandesk_proto::now_ns(),
                 meta,
             });

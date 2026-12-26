@@ -7,10 +7,13 @@ use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
 use cranpose_core::{LaunchedEffect, delay, remember, rememberMutableStateOf};
 use cranpose_ui::{
-    Alignment, BitmapPainter, BoxSpec, BoxWithConstraints, Color, ColumnSpec, ContentScale,
-    FocusRequester, HorizontalAlignment, ImageBitmap, Key as UiKey, KeyEvent, KeyEventType,
+    Alignment, BasicTextFieldOptions, BasicTextFieldWithOptions, BitmapPainter, BoxSpec,
+    BoxWithConstraints, Color, ColumnSpec, ContentScale, FocusRequester, GraphicsLayer,
+    HorizontalAlignment, ImageBitmap, ImeAction, Key as UiKey, KeyEvent, KeyEventType,
+    KeyboardActionHandler, KeyboardCapitalization, KeyboardOptions, KeyboardType,
     LinearArrangement, Modifier, PointerButton, PointerEventKind, PointerId, PointerSource,
-    RowSpec, Size, TextFieldState, VerticalAlignment, clipboard_session::ClipboardManager,
+    RowSpec, Size, TextFieldLineLimits, TextFieldState, TransformOrigin, VerticalAlignment,
+    clipboard_session::ClipboardManager, local_density,
 };
 use crandesk_core::LatencySnapshot;
 use crandesk_proto::message::{CodecMode, InputAction, Key as DeskKey, MouseButton, PathKind, mods};
@@ -91,6 +94,7 @@ pub trait DeskUiHost {
     fn on_set_codec(&self, codec: CodecMode);
     fn on_request_keyframe(&self);
     fn on_set_region(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    fn on_viewport_size(&self, _width_px: u32, _height_px: u32) {}
     fn on_take_clipboard(&self) {}
     fn on_paste_clipboard(&self, _text: String) {}
     fn take_received_clipboard(&self) -> Option<String> {
@@ -230,6 +234,40 @@ fn expand_box_to_viewport(
     sanitize_region(cx - nw * 0.5, cy - nh * 0.5, nw, nh)
 }
 
+/// Computes a zero-reopen GPU [`GraphicsLayer`] transform that smoothly previews `preview_reg`
+/// over the host's currently streaming `host_reg` video frame during an active pinch or trackpad
+/// zoom gesture — eliminating the 7-10×/sec `VTCompressionSession` + `VideoDecoder` reopen storm.
+fn compute_zoom_preview_layer(
+    vw: f32,
+    vh: f32,
+    fw: f32,
+    fh: f32,
+    host_reg: (f32, f32, f32, f32),
+    preview_reg: (f32, f32, f32, f32),
+) -> GraphicsLayer {
+    let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
+    let hw = host_reg.2.max(0.001);
+    let hh = host_reg.3.max(0.001);
+    let u0 = (preview_reg.0 - host_reg.0) / hw;
+    let v0 = (preview_reg.1 - host_reg.1) / hh;
+    let uw = (preview_reg.2 / hw).max(0.01);
+    let vh_n = (preview_reg.3 / hh).max(0.01);
+    let sx = vw / (uw * rw).max(1.0);
+    let sy = vh / (vh_n * rh).max(1.0);
+    let scale = sx.min(sy).clamp(0.25, 16.0);
+    let src_cx = ox + (u0 + uw * 0.5) * rw;
+    let src_cy = oy + (v0 + vh_n * 0.5) * rh;
+    let tx = (vw * 0.5 - src_cx) * scale;
+    let ty = (vh * 0.5 - src_cy) * scale;
+    GraphicsLayer {
+        scale,
+        translation_x: tx,
+        translation_y: ty,
+        transform_origin: TransformOrigin::CENTER,
+        ..GraphicsLayer::default()
+    }
+}
+
 /// Pans `region` so content follows a drag delta `(dvx, dvy)` in normalized viewport units.
 fn pan_region(reg: (f32, f32, f32, f32), dvx: f32, dvy: f32) -> (f32, f32, f32, f32) {
     let (rx, ry, rw, rh) = reg;
@@ -317,6 +355,8 @@ struct GestureState {
     last_tap_up: Option<std::time::Instant>,
     pending_drag: bool,
     dragging_left: bool,
+    /// Pending final ROI from an active 2-finger pinch (committed to host once fingers lift).
+    pinch_pending_region: Option<(f32, f32, f32, f32)>,
 }
 
 fn ui_mods_to_desk(m: cranpose_ui::Modifiers) -> u8 {
@@ -476,6 +516,111 @@ fn map_key(event: &KeyEvent) -> Option<(DeskKey, u8)> {
         _ => return None,
     };
     Some((k, m))
+}
+
+const SOFT_KBD_SENTINEL_COUNT: usize = 16;
+
+fn soft_kbd_seed() -> String {
+    "\u{200B}".repeat(SOFT_KBD_SENTINEL_COUNT)
+}
+
+/// Computes `(backspaces, inserted)` between two snapshots of the mobile software keyboard
+/// bridge field using a longest-common-prefix Unicode scalar diff.
+///
+/// Keeping a rolling sentinel prefix instead of resetting the text field on every keystroke
+/// avoids triggering Android's `InputMethodManager.restartInput()` and iOS `textDidChange`
+/// resets on every tap, while still supporting consecutive Backspaces, glide/swipe typing,
+/// voice dictation, and IME word replacements.
+fn diff_soft_kbd(prev: &str, next: &str) -> (usize, String) {
+    let prev_chars: Vec<char> = prev.chars().collect();
+    let next_chars: Vec<char> = next.chars().collect();
+    let lcp = prev_chars
+        .iter()
+        .zip(next_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let backspaces = prev_chars.len().saturating_sub(lcp);
+    let inserted: String = next_chars[lcp..]
+        .iter()
+        .copied()
+        .filter(|&c| c != '\u{200B}')
+        .collect();
+    (backspaces, inserted)
+}
+
+fn emit_soft_kbd_delta(host: &DeskHostHandle, backspaces: usize, inserted: &str) {
+    for _ in 0..backspaces {
+        host.0.on_input(InputAction::Key {
+            key: DeskKey::Backspace,
+            pressed: true,
+            modifiers: 0,
+        });
+        host.0.on_input(InputAction::Key {
+            key: DeskKey::Backspace,
+            pressed: false,
+            modifiers: 0,
+        });
+    }
+    if inserted.is_empty() {
+        return;
+    }
+    let mut run = String::new();
+    let mut chars = inserted.chars().peekable();
+    let flush_run = |buf: &mut String| {
+        if !buf.is_empty() {
+            host.0.on_input(InputAction::Text {
+                text: std::mem::take(buf),
+            });
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flush_run(&mut run);
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
+                    pressed: true,
+                    modifiers: 0,
+                });
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
+                    pressed: false,
+                    modifiers: 0,
+                });
+            }
+            '\n' => {
+                flush_run(&mut run);
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
+                    pressed: true,
+                    modifiers: 0,
+                });
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
+                    pressed: false,
+                    modifiers: 0,
+                });
+            }
+            '\t' => {
+                flush_run(&mut run);
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Tab,
+                    pressed: true,
+                    modifiers: 0,
+                });
+                host.0.on_input(InputAction::Key {
+                    key: DeskKey::Tab,
+                    pressed: false,
+                    modifiers: 0,
+                });
+            }
+            other => run.push(other),
+        }
+    }
+    flush_run(&mut run);
 }
 
 #[composable]
@@ -1036,7 +1181,11 @@ fn ViewerScreen(
     state: DeskUiState,
     hud_visible: cranpose_core::MutableState<bool>,
 ) {
-    let frame = host.0.current_frame();
+    let frame = if state.using_hw_video {
+        None
+    } else {
+        host.0.current_frame()
+    };
     let cursor = host.0.cursor_overlay();
     let hud_bg = Color::rgba(0.05, 0.06, 0.08, 0.82);
     let accent = Color::rgba(0.24, 0.62, 1.0, 1.0);
@@ -1063,11 +1212,26 @@ fn ViewerScreen(
         remember(|| std::rc::Rc::new(std::cell::Cell::new((1920.0f32, 1080.0f32))));
     let region_cell =
         remember(|| std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32))));
+    let host_region_cell =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32, 1.0f32, 1.0f32))));
     let cursor_cell = remember(|| std::rc::Rc::new(std::cell::Cell::new((0.5f32, 0.5f32))));
     let sent_mods = remember(|| std::rc::Rc::new(std::cell::Cell::new(0u8)));
+    let preview_region = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
+    let trackpad_zoom_gen = rememberMutableStateOf(|| 0u64);
+    let prev_frame_size = remember(|| std::rc::Rc::new(std::cell::Cell::new((0u32, 0u32))));
+    let density = local_density().current().density().max(1.0);
     frame_size_cell.with(|c| c.set((fw, fh)));
     disp_size_cell.with(|c| c.set((dw, dh)));
-    region_cell.with(|c| c.set(initial_reg));
+    host_region_cell.with(|c| c.set(initial_reg));
+    // Keep `region_cell` synced with host's active region unless a local pinch/zoom preview is live.
+    if preview_region.get().is_none() {
+        region_cell.with(|c| c.set(initial_reg));
+    } else if prev_frame_size.with(|c| c.get()) != state.frame_size {
+        // Host's new cropped stream arrived: drop the local GPU preview seamlessly.
+        preview_region.set(None);
+        region_cell.with(|c| c.set(initial_reg));
+    }
+    prev_frame_size.with(|c| c.set(state.frame_size));
     let tool = rememberMutableStateOf(|| ViewerTool::Pointer);
     let drag_rect = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
     let gestures = remember(|| std::rc::Rc::new(std::cell::RefCell::new(GestureState::default())));
@@ -1075,70 +1239,147 @@ fn ViewerScreen(
         cursor_cell.with(|c| c.set(state.cursor_disp));
     }
     let kbd_open = rememberMutableStateOf(|| false);
-    let kbd_state = remember(|| TextFieldState::new("\u{200B}")).with(Clone::clone);
-    let viewer_focus = remember(FocusRequester::new).with(Clone::clone);
-    let kbd_focus = remember(FocusRequester::new).with(Clone::clone);
+    let kbd_reseed = rememberMutableStateOf(|| 0u64);
     let kbd_is_open = kbd_open.get();
+    let kbd_prev =
+        remember(|| std::rc::Rc::new(std::cell::RefCell::new(soft_kbd_seed()))).with(Clone::clone);
+    let kbd_suppress =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new(false))).with(Clone::clone);
+    let kbd_open_flag =
+        remember(|| std::rc::Rc::new(std::cell::Cell::new(false))).with(Clone::clone);
+    let kbd_host_slot =
+        remember(|| std::rc::Rc::new(std::cell::RefCell::new(host.clone()))).with(Clone::clone);
+    kbd_open_flag.set(kbd_is_open);
+    *kbd_host_slot.borrow_mut() = host.clone();
 
-    // Forward typed text or Backspace from the mobile software keyboard bridge field.
-    if kbd_is_open {
-        let cur_text = kbd_state.text();
-        if cur_text != "\u{200B}" {
-            if cur_text.is_empty() {
-                host.0.on_input(InputAction::Key {
-                    key: DeskKey::Backspace,
+    // Synchronous TextFieldState listener forwards IME commits, Backspace, glide/swipe typing,
+    // and voice dictation directly to the guest WITHOUT resetting the field on every keystroke
+    // (zero Android imm.restartInput() storms and zero iOS delegate thrash).
+    let kbd_state = remember({
+        let prev = kbd_prev.clone();
+        let suppress = kbd_suppress.clone();
+        let open_flag = kbd_open_flag.clone();
+        let host_slot = kbd_host_slot.clone();
+        let reseed = kbd_reseed.clone();
+        move || {
+            let st = TextFieldState::new(soft_kbd_seed());
+            let _ = st.add_listener(move |val| {
+                if suppress.get() || !open_flag.get() {
+                    *prev.borrow_mut() = val.text.clone();
+                    return;
+                }
+                let (backspaces, inserted) = {
+                    let mut p = prev.borrow_mut();
+                    let delta = diff_soft_kbd(&p, &val.text);
+                    *p = val.text.clone();
+                    delta
+                };
+                if backspaces > 0 || !inserted.is_empty() {
+                    let h = host_slot.borrow().clone();
+                    emit_soft_kbd_delta(&h, backspaces, &inserted);
+                }
+                let char_len = val.text.chars().count();
+                if char_len <= 2 || char_len >= 180 {
+                    reseed.set(reseed.get().wrapping_add(1));
+                }
+            });
+            st
+        }
+    })
+    .with(Clone::clone);
+
+    let kbd_action_handler = remember({
+        let host_slot = kbd_host_slot.clone();
+        move || {
+            KeyboardActionHandler::new(move |_scope| {
+                // Intentionally omit perform_default_action() so the software keyboard stays
+                // open while pressing Return/Send continuously.
+                let h = host_slot.borrow().clone();
+                h.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
                     pressed: true,
                     modifiers: 0,
                 });
-                host.0.on_input(InputAction::Key {
-                    key: DeskKey::Backspace,
+                h.0.on_input(InputAction::Key {
+                    key: DeskKey::Enter,
                     pressed: false,
                     modifiers: 0,
                 });
-            } else {
-                let cleaned = cur_text.replace('\u{200B}', "");
-                for ch in cleaned.split_inclusive('\n') {
-                    if let Some(prefix) = ch.strip_suffix('\n') {
-                        if !prefix.is_empty() {
-                            host.0.on_input(InputAction::Text {
-                                text: prefix.to_owned(),
-                            });
-                        }
-                        host.0.on_input(InputAction::Key {
-                            key: DeskKey::Enter,
-                            pressed: true,
-                            modifiers: 0,
-                        });
-                        host.0.on_input(InputAction::Key {
-                            key: DeskKey::Enter,
-                            pressed: false,
-                            modifiers: 0,
-                        });
-                    } else if !ch.is_empty() {
-                        host.0.on_input(InputAction::Text {
-                            text: ch.to_owned(),
-                        });
-                    }
-                }
-            }
-            kbd_state.set_text("\u{200B}");
+            })
         }
-    }
+    })
+    .with(Clone::clone);
+
+    let viewer_focus = remember(FocusRequester::new).with(Clone::clone);
+    let kbd_focus = remember(FocusRequester::new).with(Clone::clone);
+
+    // Gently re-seed the sentinel prefix only when the rolling buffer runs low (after 14+
+    // consecutive Backspaces) or grows past 180 characters.
+    let reseed_gen = kbd_reseed.get();
+    LaunchedEffect(reseed_gen, {
+        let st = kbd_state;
+        let prev = kbd_prev.clone();
+        let suppress = kbd_suppress.clone();
+        move |_| async move {
+            if reseed_gen == 0 {
+                return;
+            }
+            let seed = soft_kbd_seed();
+            suppress.set(true);
+            *prev.borrow_mut() = seed.clone();
+            let _ = st.set_text(seed);
+            suppress.set(false);
+        }
+    });
 
     // Keep hardware keyboard focus on the viewer canvas (or shift focus to soft-keyboard field when opened).
     let vf_eff = viewer_focus.clone();
     let kf_eff = kbd_focus.clone();
+    let st_eff = kbd_state;
+    let prev_eff = kbd_prev.clone();
+    let sup_eff = kbd_suppress.clone();
     LaunchedEffect(kbd_is_open, move |_| async move {
-        delay(Duration::from_millis(30)).await;
         if kbd_is_open {
+            let seed = soft_kbd_seed();
+            sup_eff.set(true);
+            *prev_eff.borrow_mut() = seed.clone();
+            let _ = st_eff.set_text(seed);
+            sup_eff.set(false);
+            delay(Duration::from_millis(25)).await;
             let _ = kf_eff.request_focus();
         } else {
+            delay(Duration::from_millis(25)).await;
             let _ = vf_eff.request_focus();
         }
     });
 
+    // Debounced single commit for desktop trackpad/wheel smooth zoom (silky local GPU preview
+    // during gesture, ONE clean host SetRegion 140ms after zoom settles).
+    let zoom_gen = trackpad_zoom_gen.get();
+    LaunchedEffect(zoom_gen, {
+        let h_zoom = host.clone();
+        let pr_zoom = preview_region.clone();
+        let rc_zoom = region_cell.with(Clone::clone);
+        move |_| async move {
+            if zoom_gen == 0 {
+                return;
+            }
+            delay(Duration::from_millis(140)).await;
+            if let Some(target) = pr_zoom.get() {
+                rc_zoom.set(target);
+                h_zoom.0.on_set_region(target.0, target.1, target.2, target.3);
+                // Fallback clear if desktop is static or host kept identical encoded dimensions.
+                delay(Duration::from_millis(240)).await;
+                if pr_zoom.get() == Some(target) {
+                    pr_zoom.set(None);
+                }
+            }
+        }
+    });
+
     let active_tool = tool.get();
-    let zoom_factor = (1.0 / initial_reg.2.max(0.08)).max(1.0 / initial_reg.3.max(0.08));
+    let display_reg = preview_region.get().unwrap_or(initial_reg);
+    let zoom_factor = (1.0 / display_reg.2.max(0.08)).max(1.0 / display_reg.3.max(0.08));
     let show_hud = hud_visible.get();
     let top_pad = 10.0 + state.safe_top_dp;
 
@@ -1148,6 +1389,10 @@ fn ViewerScreen(
             let cs = bwc.constraints();
             if cs.max_width.is_finite() && cs.max_height.is_finite() && cs.max_width > 1.0 && cs.max_height > 1.0 {
                 view_size.with(|c| c.set((cs.max_width, cs.max_height)));
+                host.0.on_viewport_size(
+                    (cs.max_width * density).round() as u32,
+                    (cs.max_height * density).round() as u32,
+                );
             }
             let frame = frame.clone();
             let cursor = cursor.clone();
@@ -1158,6 +1403,9 @@ fn ViewerScreen(
             let frame_size_cell = frame_size_cell.clone();
             let disp_size_cell = disp_size_cell.clone();
             let region_cell = region_cell.clone();
+            let host_region_cell = host_region_cell.clone();
+            let preview_region = preview_region.clone();
+            let trackpad_zoom_gen = trackpad_zoom_gen.clone();
             let cursor_cell = cursor_cell.clone();
             let sent_mods_key = sent_mods.with(Clone::clone);
             let sent_mods_ptr = sent_mods.with(Clone::clone);
@@ -1165,8 +1413,11 @@ fn ViewerScreen(
             let drag_rect = drag_rect.clone();
             let gestures = gestures.clone();
             let kbd_open = kbd_open.clone();
-            let kbd_state = kbd_state.clone();
+            let kbd_state = kbd_state;
             let kbd_focus = kbd_focus.clone();
+            let kbd_open_key = kbd_open_flag.clone();
+            let kbd_open_ptr = kbd_open_flag.clone();
+            let kbd_action_outer = kbd_action_handler.clone();
             let viewer_focus = viewer_focus.clone();
             let vf_ptr = viewer_focus.clone();
             Box(
@@ -1179,6 +1430,30 @@ fn ViewerScreen(
                         let sm = sent_mods_key.clone();
                         move |event| {
                             let pressed = matches!(event.type_(), KeyEventType::KeyDown);
+                            // While the mobile soft-keyboard bridge is open, let unmodified
+                            // printable characters flow into BasicTextField so its synchronous
+                            // TextFieldState listener emits Unicode InputAction::Text once.
+                            if kbd_open_key.get()
+                                && event.has_text()
+                                && !event.is_ctrl_pressed()
+                                && !event.is_alt_pressed()
+                                && !event.is_meta_pressed()
+                                && !matches!(
+                                    event.key(),
+                                    UiKey::Enter
+                                        | UiKey::NumPadEnter
+                                        | UiKey::Backspace
+                                        | UiKey::Tab
+                                        | UiKey::Escape
+                                        | UiKey::Delete
+                                        | UiKey::DirectionLeft
+                                        | UiKey::DirectionRight
+                                        | UiKey::DirectionUp
+                                        | UiKey::DirectionDown
+                                )
+                            {
+                                return false;
+                            }
                             if let Some((key, modifiers)) = map_key(event) {
                                 if let Some(bit) = desk_mod_bit(key) {
                                     let next = if pressed {
@@ -1223,6 +1498,9 @@ fn ViewerScreen(
                         let gs = gestures.with(Clone::clone);
                         let vf_ptr = vf_ptr.clone();
                         let sm_ptr = sent_mods_ptr.clone();
+                        let kbd_open_ptr = kbd_open_ptr.clone();
+                        let pr_ptr = preview_region.clone();
+                        let zg_ptr = trackpad_zoom_gen.clone();
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -1235,6 +1513,9 @@ fn ViewerScreen(
                             let gs = gs.clone();
                             let vf_ptr = vf_ptr.clone();
                             let sm_ptr = sm_ptr.clone();
+                            let kbd_open_ptr = kbd_open_ptr.clone();
+                            let pr_ptr = pr_ptr.clone();
+                            let zg_ptr = zg_ptr.clone();
                             async move {
                                 scope
                                     .await_pointer_event_scope(|ev_scope| async move {
@@ -1271,7 +1552,8 @@ fn ViewerScreen(
                                             let (dx, dy) = (reg.0 + vx * reg.2, reg.1 + vy * reg.3);
                                             let cur_tool = tool_st.get();
 
-                                            // Trackpad pinch / Ctrl+wheel smooth zoom anchored under cursor.
+                                            // Trackpad pinch / Ctrl+wheel smooth zoom anchored under cursor:
+                                            // instant local GPU preview + ONE debounced host SetRegion.
                                             if event.kind == PointerEventKind::Zoom {
                                                 let next = zoom_region_fill(
                                                     reg,
@@ -1282,7 +1564,8 @@ fn ViewerScreen(
                                                     view_aspect,
                                                 );
                                                 rc.set(next);
-                                                h.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                pr_ptr.set(Some(next));
+                                                zg_ptr.set(zg_ptr.get().wrapping_add(1));
                                                 continue;
                                             }
 
@@ -1496,9 +1779,10 @@ fn ViewerScreen(
                                                                         }
                                                                         g.multi_prev_mid = Some(mid);
                                                                         rc.set(next);
-                                                                        h.0.on_set_region(
-                                                                            next.0, next.1, next.2, next.3,
-                                                                        );
+                                                                        // Smooth 120fps local GPU preview during active pinch;
+                                                                        // commit ONE crisp native SetRegion when fingers lift!
+                                                                        g.pinch_pending_region = Some(next);
+                                                                        pr_ptr.set(Some(next));
                                                                     }
                                                                     TwoFingerMode::Scroll => {
                                                                         if let Some(pm) = g.multi_prev_mid {
@@ -1603,6 +1887,17 @@ fn ViewerScreen(
                                                             g.pinch_prev_dist = None;
                                                             g.two_init_mid = None;
                                                             g.multi_prev_mid = None;
+                                                            if let Some(final_reg) = g.pinch_pending_region.take() {
+                                                                rc.set(final_reg);
+                                                                h.0.on_set_region(
+                                                                    final_reg.0,
+                                                                    final_reg.1,
+                                                                    final_reg.2,
+                                                                    final_reg.3,
+                                                                );
+                                                                // Trigger fallback preview clear if host dims stay identical.
+                                                                zg_ptr.set(zg_ptr.get().wrapping_add(1));
+                                                            }
                                                         }
                                                         if g.touches.is_empty() {
                                                             let (cx, cy) = cc.get();
@@ -1766,7 +2061,9 @@ fn ViewerScreen(
                                                     }
                                                 }
                                                 PointerEventKind::Down => {
-                                                    let _ = vf_ptr.request_focus();
+                                                    if !kbd_open_ptr.get() {
+                                                        let _ = vf_ptr.request_focus();
+                                                    }
                                                     let mut g = gs.borrow_mut();
                                                     if cur_tool == ViewerTool::ZoomArea {
                                                         g.drag_start = Some(event.position);
@@ -1822,7 +2119,9 @@ fn ViewerScreen(
                                                     }
                                                 }
                                                 PointerEventKind::ButtonDown(btn) => {
-                                                    let _ = vf_ptr.request_focus();
+                                                    if !kbd_open_ptr.get() {
+                                                        let _ = vf_ptr.request_focus();
+                                                    }
                                                     if btn == PointerButton::Middle
                                                         && (reg.2 < 0.99 || reg.3 < 0.99)
                                                     {
@@ -1870,36 +2169,50 @@ fn ViewerScreen(
                     }),
                 BoxSpec::new().content_alignment(Alignment::TOP_START),
                 move || {
+                    let preview_reg = preview_region.get();
+                    let host_reg = host_region_cell.with(|c| c.get());
+                    let (vw_now, vh_now) = view_size.with(|c| c.get());
+                    let video_mod = if let Some(pr) = preview_reg {
+                        let layer = compute_zoom_preview_layer(
+                            vw_now, vh_now, fw, fh, host_reg, pr,
+                        );
+                        Modifier::empty()
+                            .fill_max_size()
+                            .graphics_layer(move || layer.clone())
+                    } else {
+                        Modifier::empty().fill_max_size()
+                    };
                     let hw_frames = if state.using_hw_video {
                         host.0.video_frames()
                     } else {
                         None
                     };
-                    if let Some(frames) = hw_frames {
-                        VideoSurfaceLayer(frames);
-                    } else if let Some(bmp) = frame.clone() {
-                        Image(
-                            BitmapPainter(bmp),
-                            Some("Remote desktop".into()),
-                            Modifier::empty().fill_max_size(),
-                            Alignment::CENTER,
-                            ContentScale::Fit,
-                            1.0,
-                            None,
-                        );
-                    } else {
-                        Box(
-                            Modifier::empty().fill_max_size(),
-                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                            || {
+                    let frame_vid = frame.clone();
+                    Box(
+                        video_mod,
+                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                        move || {
+                            if let Some(frames) = hw_frames.clone() {
+                                VideoSurfaceLayer(frames);
+                            } else if let Some(bmp) = frame_vid.clone() {
+                                Image(
+                                    BitmapPainter(bmp),
+                                    Some("Remote desktop".into()),
+                                    Modifier::empty().fill_max_size(),
+                                    Alignment::CENTER,
+                                    ContentScale::Fit,
+                                    1.0,
+                                    None,
+                                );
+                            } else {
                                 Text(
                                     "Waiting for first frame...",
                                     Modifier::empty(),
                                     text_style(14.0, Color::WHITE, false),
                                 );
-                            },
-                        );
-                    }
+                            }
+                        },
+                    );
 
                     // Drag-to-zoom selection rectangle overlay.
                     if let Some((x0, y0, x1, y1)) = drag_rect.get() {
@@ -2006,8 +2319,9 @@ fn ViewerScreen(
                         let tool_outer = tool.clone();
                         let cur_outer = cursor.clone();
                         let kbd_outer = kbd_open.clone();
-                        let kbd_st_outer = kbd_state.clone();
+                        let kbd_st_outer = kbd_state;
                         let kf_outer = kbd_focus.clone();
+                        let kbd_act_outer = kbd_action_outer.clone();
                         let vf_outer = viewer_focus.clone();
                         move || {
                             Column(
@@ -2029,8 +2343,9 @@ fn ViewerScreen(
                                     let tool_mid = tool_outer.clone();
                                     let cur_mid = cur_outer.clone();
                                     let kbd_mid = kbd_outer.clone();
-                                    let kbd_st_mid = kbd_st_outer.clone();
+                                    let kbd_st_mid = kbd_st_outer;
                                     let kf_mid = kf_outer.clone();
+                                    let kbd_act_mid = kbd_act_outer.clone();
                                     let vf_mid = vf_outer.clone();
                                     move || {
                                         Row(
@@ -2454,20 +2769,34 @@ fn ViewerScreen(
                                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                                 {
                                                     let h = h.clone();
-                                                    let kb_st = kbd_st_mid.clone();
+                                                    let kb_st = kbd_st_mid;
                                                     let kf = kf_mid.clone();
+                                                    let kb_act = kbd_act_mid.clone();
                                                     let kb_open = kbd_mid.clone();
                                                     let vf = vf_mid.clone();
                                                     move || {
-                                                        BasicTextField(
-                                                            kb_st.clone(),
+                                                        BasicTextFieldWithOptions(
+                                                            kb_st,
                                                             Modifier::empty()
                                                                 .focus_requester(&kf)
-                                                                .size(Size::new(110.0, 24.0))
+                                                                .size(Size::new(110.0, 26.0))
                                                                 .background(Color::rgba(0.10, 0.12, 0.16, 0.95))
                                                                 .rounded_corners(4.0)
                                                                 .padding_symmetric(6.0, 3.0),
-                                                            text_style(11.0, Color::WHITE, false),
+                                                            BasicTextFieldOptions {
+                                                                text_style: text_style(11.0, Color::WHITE, false),
+                                                                line_limits: TextFieldLineLimits::SingleLine,
+                                                                show_keyboard_on_focus: true,
+                                                                keyboard_options: KeyboardOptions {
+                                                                    keyboard_type: KeyboardType::Text,
+                                                                    capitalization: KeyboardCapitalization::None,
+                                                                    auto_correct: false,
+                                                                    ime_action: ImeAction::Send,
+                                                                    content_type: None,
+                                                                },
+                                                                on_keyboard_action: Some(kb_act.clone()),
+                                                                ..BasicTextFieldOptions::default()
+                                                            },
                                                         );
                                                         for (lbl, key, m) in [
                                                             ("Esc", DeskKey::Escape, 0u8),
@@ -2618,5 +2947,58 @@ mod tests {
         assert!(trackpad_gain(1.0) < 0.80);
         assert!((trackpad_gain(12.0) - 1.0).abs() < 0.001);
         assert!(trackpad_gain(100.0) <= 1.351);
+    }
+
+    #[test]
+    fn soft_kbd_diff_handles_typing_backspace_replacements_and_unicode() {
+        let seed = soft_kbd_seed();
+        // Normal incremental typing without resetting the buffer.
+        let s1 = format!("{seed}h");
+        assert_eq!(diff_soft_kbd(&seed, &s1), (0, "h".into()));
+        let s2 = format!("{seed}hi");
+        assert_eq!(diff_soft_kbd(&s1, &s2), (0, "i".into()));
+        // Backspace deletes typed char.
+        assert_eq!(diff_soft_kbd(&s2, &s1), (1, String::new()));
+        // Backspace past typed text into sentinel buffer still emits Backspace with zero reset.
+        let shorter_seed = "\u{200B}".repeat(SOFT_KBD_SENTINEL_COUNT - 1);
+        assert_eq!(diff_soft_kbd(&seed, &shorter_seed), (1, String::new()));
+        // Autocorrect / glide replacement ("teh" -> "the") emits 2 Backspaces + "he".
+        let teh = format!("{seed}teh");
+        let the = format!("{seed}the");
+        assert_eq!(diff_soft_kbd(&teh, &the), (2, "he".into()));
+        // Cyrillic + emoji multi-byte insert.
+        let ru = format!("{seed}Привет 🚀");
+        assert_eq!(diff_soft_kbd(&seed, &ru), (0, "Привет 🚀".into()));
+        assert_eq!(diff_soft_kbd(&ru, &format!("{seed}Привет ")), (1, String::new()));
+    }
+
+    #[test]
+    fn zoom_preview_layer_centers_subregion_and_matches_2x_scale() {
+        // 16:9 viewport (1600x900) viewing 16:9 full host frame (1920x1080), zooming 2x into center.
+        let layer_center = compute_zoom_preview_layer(
+            1600.0,
+            900.0,
+            1920.0,
+            1080.0,
+            (0.0, 0.0, 1.0, 1.0),
+            (0.25, 0.25, 0.5, 0.5),
+        );
+        assert!((layer_center.scale - 2.0).abs() < 0.001);
+        assert!(layer_center.translation_x.abs() < 0.01);
+        assert!(layer_center.translation_y.abs() < 0.01);
+
+        // Zooming 2x into top-left quadrant (0, 0, 0.5, 0.5): source center is (400, 225),
+        // viewport center is (800, 450), so translation = (400*2, 225*2) = (800, 450).
+        let layer_tl = compute_zoom_preview_layer(
+            1600.0,
+            900.0,
+            1920.0,
+            1080.0,
+            (0.0, 0.0, 1.0, 1.0),
+            (0.0, 0.0, 0.5, 0.5),
+        );
+        assert!((layer_tl.scale - 2.0).abs() < 0.001);
+        assert!((layer_tl.translation_x - 800.0).abs() < 0.1);
+        assert!((layer_tl.translation_y - 450.0).abs() < 0.1);
     }
 }

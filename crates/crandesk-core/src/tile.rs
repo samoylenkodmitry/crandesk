@@ -202,12 +202,14 @@ impl TileEncoder {
                 }
 
                 // Compress with LZ4 block; fall back to raw when incompressible.
-                self.comp_scratch.clear();
+                // Ensure `comp_scratch` has capacity once without zero-filling 16 KB per tile.
                 let max_comp = lz4_flex::block::get_maximum_output_size(tile_len);
-                self.comp_scratch.resize(max_comp, 0);
+                if self.comp_scratch.len() < max_comp {
+                    self.comp_scratch.resize(max_comp, 0);
+                }
                 let (encoding, payload) = match lz4_flex::block::compress_into(
                     &self.tile_scratch,
-                    &mut self.comp_scratch,
+                    &mut self.comp_scratch[..max_comp],
                 ) {
                     Ok(n) if n + 32 < tile_len * 15 / 16 => {
                         let enc = if is_bgra {

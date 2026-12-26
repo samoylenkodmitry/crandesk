@@ -33,7 +33,15 @@ pub mod tile_flags {
 pub mod video_flags {
     pub const KEYFRAME: u8 = 1 << 0;
     pub const CURSOR_BAKED: u8 = 1 << 1;
+    /// Frame carries a Long-Term Reference (LTR) candidate; client should ACK its `frame_seq`.
+    pub const LTR_FRAME: u8 = 1 << 2;
+    /// Frame is an LTR recovery P-frame referencing a previously acknowledged LTR frame.
+    pub const LTR_REFRESH: u8 = 1 << 3;
 }
+
+/// Sentinel value for `Feedback::lost_packets` requesting a hard IDR (VPS/SPS/PPS reset)
+/// rather than a lightweight LTR P-frame recovery.
+pub const FEEDBACK_FORCE_IDR_SENTINEL: u16 = u16::MAX;
 
 /// Direct path RTT probe packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
