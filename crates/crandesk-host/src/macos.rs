@@ -8,23 +8,32 @@ use block2::RcBlock;
 use crandesk_proto::message::{DisplayInfo, InputAction, Key, MouseButton, mods};
 use crandesk_proto::now_ns;
 use crandesk_proto::wire::CursorPos;
+use cranvr_mac_desktop::capture::{
+    StreamConfigSpec, extract_dirty_rects, find_display as find_sc_display,
+    make_stream_configuration, start_stream,
+};
+use cranvr_mac_desktop::display::{
+    CGPoint, DEFAULT_BOUNDS_TTL, DisplayBoundsCache, display_bounds, display_mode, mouse_location,
+};
+use cranvr_mac_desktop::keyboard::{
+    self as mac_kb, FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT, PlannedText, VK_RETURN,
+    VK_TAB,
+};
+pub use cranvr_mac_desktop::keyboard::reset_stuck_modifiers;
 use cranvr_vt::PixelBuffer;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_graphics::kCGColorSpaceSRGB;
-use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
-use objc2_core_video::kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamFrameInfoContentScale, SCStreamFrameInfoDirtyRects, SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType,
 };
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
@@ -32,39 +41,9 @@ const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
-const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
-const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
-const K_CV_PIXEL_FORMAT_420_10BIT_FULL: u32 = 0x7866_3230; // 'xf20'
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CGPoint {
-    x: f64,
-    y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CGRect {
-    origin: CGPoint,
-    size: CGPoint,
-}
-
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     fn CMSampleBufferGetImageBuffer(sample: *const c_void) -> *mut c_void;
-    fn CMSampleBufferGetSampleAttachmentsArray(
-        sample: *const c_void,
-        create_if_necessary: u8,
-    ) -> *const c_void;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFArrayGetCount(array: *const c_void) -> isize;
-    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
-    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-    fn CFNumberGetValue(num: *const c_void, num_type: isize, value_ptr: *mut c_void) -> u8;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -77,16 +56,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGMainDisplayID() -> u32;
-    fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
-    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
-    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
-    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
-    fn CGEventCreate(source: *const c_void) -> *mut c_void;
-    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventCreateMouseEvent(
         source: *const c_void,
         kind: u32,
@@ -101,21 +70,9 @@ unsafe extern "C" {
         w2: i32,
         w3: i32,
     ) -> *mut c_void;
-    fn CGEventCreateKeyboardEvent(
-        source: *const c_void,
-        virtual_key: u16,
-        key_down: bool,
-    ) -> *mut c_void;
-    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, chars: *const u16);
-    fn CGEventSetType(event: *mut c_void, kind: u32);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-    fn CGEventPost(tap: u32, event: *mut c_void);
-    fn CFRelease(cf: *const c_void);
 }
-
-struct SendBox<T>(T);
-unsafe impl<T> Send for SendBox<T> {}
 
 #[derive(Default)]
 struct FrameSlot {
@@ -126,67 +83,6 @@ struct FrameSlot {
 struct OutputState {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     want_dirty_rects: Arc<AtomicBool>,
-}
-
-/// Extracts OS-reported `SCStreamFrameInfoDirtyRects` from a ScreenCaptureKit `CMSampleBuffer`
-/// (in pixel coordinates of the captured buffer) so lossless `TileEncoder` only scans changed
-/// regions (~0.15 ms instead of scanning 33 MB on 4K displays).
-unsafe fn extract_dirty_rects(
-    sample: *const c_void,
-    w: u32,
-    h: u32,
-) -> Option<Vec<(u32, u32, u32, u32)>> {
-    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
-    let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample, 0) };
-    if attachments.is_null() || unsafe { CFArrayGetCount(attachments) } <= 0 {
-        return None;
-    }
-    let dict = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
-    if dict.is_null() {
-        return None;
-    }
-    let dirty_key = unsafe { SCStreamFrameInfoDirtyRects } as *const _ as *const c_void;
-    let dirty_arr = unsafe { CFDictionaryGetValue(dict, dirty_key) };
-    if dirty_arr.is_null() {
-        return None;
-    }
-    let count = unsafe { CFArrayGetCount(dirty_arr) };
-    if count <= 0 || count > 256 {
-        return None;
-    }
-    let mut scale = 1.0f64;
-    let scale_key = unsafe { SCStreamFrameInfoContentScale } as *const _ as *const c_void;
-    let scale_num = unsafe { CFDictionaryGetValue(dict, scale_key) };
-    if !scale_num.is_null() {
-        let mut s = 1.0f64;
-        if unsafe { CFNumberGetValue(scale_num, K_CF_NUMBER_FLOAT64_TYPE, &mut s as *mut _ as *mut c_void) } != 0
-            && s.is_finite()
-            && s > 0.1
-        {
-            scale = s;
-        }
-    }
-    let mut rects = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let rdict = unsafe { CFArrayGetValueAtIndex(dirty_arr, i) };
-        if rdict.is_null() {
-            continue;
-        }
-        let mut r = CGRect::default();
-        if unsafe { CGRectMakeWithDictionaryRepresentation(rdict, &mut r) }
-            && r.size.x > 0.0
-            && r.size.y > 0.0
-        {
-            let x0 = (r.origin.x * scale).floor().clamp(0.0, w as f64) as u32;
-            let y0 = (r.origin.y * scale).floor().clamp(0.0, h as f64) as u32;
-            let x1 = ((r.origin.x + r.size.x) * scale).ceil().clamp(0.0, w as f64) as u32;
-            let y1 = ((r.origin.y + r.size.y) * scale).ceil().clamp(0.0, h as f64) as u32;
-            if x1 > x0 && y1 > y0 {
-                rects.push((x0, y0, x1 - x0, y1 - y0));
-            }
-        }
-    }
-    (!rects.is_empty()).then_some(rects)
 }
 
 define_class!(
@@ -249,45 +145,6 @@ impl Output {
     }
 }
 
-fn describe_error(err: *mut NSError) -> String {
-    unsafe {
-        err.as_ref()
-            .map(|e| e.localizedDescription().to_string())
-            .unwrap_or_else(|| "unknown ScreenCaptureKit error".into())
-    }
-}
-
-fn find_display(id: Option<u32>) -> Result<(Retained<SCDisplay>, u32), String> {
-    let (tx, rx) = mpsc::channel();
-    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        let res = match unsafe { Retained::retain(content) } {
-            Some(c) => Ok(SendBox(c)),
-            None => Err(describe_error(error)),
-        };
-        let _ = tx.send(res);
-    });
-    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
-    let content = rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "ScreenCaptureKit timed out".to_string())?
-        .map_err(|e| format!("Screen Recording permission needed ({e})"))?
-        .0;
-    let displays = unsafe { content.displays() };
-    let chosen = match id {
-        Some(target) => displays.iter().find(|d| unsafe { d.displayID() } == target),
-        None => {
-            let main_id = unsafe { CGMainDisplayID() };
-            displays
-                .iter()
-                .find(|d| unsafe { d.displayID() } == main_id)
-                .or_else(|| displays.firstObject())
-        }
-    }
-    .ok_or_else(|| "no capturable display found".to_string())?;
-    let disp_id = unsafe { chosen.displayID() };
-    Ok((chosen, disp_id))
-}
-
 pub struct MacCapturer {
     display_info: DisplayInfo,
     disp_pts_w: f64,
@@ -317,23 +174,18 @@ pub struct MacCapturer {
 unsafe impl Send for MacCapturer {}
 
 fn display_mode_metrics(disp_id: u32, pts_w: u32, pts_h: u32) -> (u32, u32, u32) {
-    unsafe {
-        let mode = CGDisplayCopyDisplayMode(disp_id);
-        if !mode.is_null() {
-            let pw = CGDisplayModeGetPixelWidth(mode) as u32;
-            let ph = CGDisplayModeGetPixelHeight(mode) as u32;
-            let hz = CGDisplayModeGetRefreshRate(mode);
-            CFRelease(mode);
-            let refresh = if hz.is_finite() && hz >= 24.0 {
-                (hz.round() as u32).clamp(30, 240)
-            } else {
-                60
-            };
-            if pw >= pts_w && ph >= pts_h {
-                return (pw, ph, refresh);
-            }
-            return (pts_w.max(1), pts_h.max(1), refresh);
+    if let Some(mode) = display_mode(disp_id) {
+        let pw = mode.pixel_width as u32;
+        let ph = mode.pixel_height as u32;
+        let refresh = if mode.refresh_hz.is_finite() && mode.refresh_hz >= 24.0 {
+            (mode.refresh_hz.round() as u32).clamp(30, 240)
+        } else {
+            60
+        };
+        if pw >= pts_w && ph >= pts_h {
+            return (pw, ph, refresh);
         }
+        return (pts_w.max(1), pts_h.max(1), refresh);
     }
     (pts_w.max(1), pts_h.max(1), 60)
 }
@@ -462,49 +314,27 @@ impl MacCapturer {
         prefer_yuv: bool,
         ten_bit: bool,
     ) -> Retained<SCStreamConfiguration> {
-        let cfg = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            cfg.setWidth(cap_w as usize);
-            cfg.setHeight(cap_h as usize);
+        let source_rect =
             if region.2 < 0.999 || region.3 < 0.999 || region.0 > 0.001 || region.1 > 0.001 {
-                let rect = objc2_core_foundation::CGRect::new(
-                    objc2_core_foundation::CGPoint::new(
-                        region.0 as f64 * disp_pts_w,
-                        region.1 as f64 * disp_pts_h,
-                    ),
-                    objc2_core_foundation::CGSize::new(
-                        region.2 as f64 * disp_pts_w,
-                        region.3 as f64 * disp_pts_h,
-                    ),
-                );
-                cfg.setSourceRect(rect);
-            }
-            cfg.setPixelFormat(if prefer_yuv {
-                if ten_bit {
-                    K_CV_PIXEL_FORMAT_420_10BIT_FULL
-                } else {
-                    K_CV_PIXEL_FORMAT_420_FULL
-                }
+                Some((
+                    region.0 as f64 * disp_pts_w,
+                    region.1 as f64 * disp_pts_h,
+                    region.2 as f64 * disp_pts_w,
+                    region.3 as f64 * disp_pts_h,
+                ))
             } else {
-                K_CV_PIXEL_FORMAT_32BGRA
-            });
-            // Match VideoToolbox's BT.709 VUI + sRGB primaries so SCStream produces exact
-            // full-range BT.709 YCbCr with zero implicit color-matrix conversion inside VT.
-            cfg.setColorSpaceName(kCGColorSpaceSRGB);
-            if prefer_yuv {
-                cfg.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-            }
-            cfg.setQueueDepth(3);
-            cfg.setShowsCursor(false);
-            let frame_time = CMTime {
-                value: 1,
-                timescale: fps.clamp(1, 240) as i32,
-                flags: CMTimeFlags::Valid,
-                epoch: 0,
+                None
             };
-            cfg.setMinimumFrameInterval(frame_time);
-        }
-        cfg
+        make_stream_configuration(StreamConfigSpec {
+            width: cap_w as usize,
+            height: cap_h as usize,
+            fps: fps.clamp(1, 240) as i32,
+            yuv: prefer_yuv,
+            ten_bit,
+            shows_cursor: false,
+            queue_depth: 3,
+            source_rect,
+        })
     }
 
     fn apply_config(&mut self) {
@@ -543,10 +373,12 @@ impl MacCapturer {
     }
 
     pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
-        let (sc_disp, disp_id) = find_display(display_id)?;
+        let sc_disp = find_sc_display(display_id)?
+            .ok_or_else(|| "no capturable display found".to_string())?;
+        let disp_id = unsafe { sc_disp.displayID() };
         let sc_w = unsafe { sc_disp.width() } as u32;
         let sc_h = unsafe { sc_disp.height() } as u32;
-        let bounds = unsafe { CGDisplayBounds(disp_id) };
+        let bounds = display_bounds(disp_id);
         let disp_pts_w = bounds.size.x.max(sc_w as f64);
         let disp_pts_h = bounds.size.y.max(sc_h as f64);
         let (phys_w, phys_h, real_refresh_hz) = display_mode_metrics(
@@ -632,19 +464,7 @@ impl MacCapturer {
                 )
                 .map_err(|e| format!("addStreamOutput: {}", e.localizedDescription()))?;
         }
-        let (tx, rx) = mpsc::channel();
-        let started = RcBlock::new(move |err: *mut NSError| {
-            let res = if err.is_null() {
-                Ok(())
-            } else {
-                Err(describe_error(err))
-            };
-            let _ = tx.send(res);
-        });
-        unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "capture start timed out".to_string())?
-            .map_err(|e| format!("capture start failed: {e}"))?;
+        start_stream(&stream)?;
 
         Ok(Self {
             display_info: DisplayInfo {
@@ -853,81 +673,19 @@ impl ScreenCapturer for MacCapturer {
     }
 }
 
-const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
-const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
-/// Apple's documented maximum UTF-16 code units for one `CGEventKeyboardSetUnicodeString` call.
-const MAX_CG_UNICODE_UNITS: usize = 20;
-const MAX_TEXT_BYTES: usize = 4096;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PlannedMacText {
-    Unicode(Vec<u16>),
-    VirtualKey(u16),
-}
-
-/// Splits UTF-8 text into `CGEvent`-safe chunks (`<= 20` UTF-16 code units, never splitting a
-/// surrogate pair) and converts line breaks / tabs into explicit macOS Return (`36`) / Tab (`48`)
-/// virtual key events.
-fn plan_macos_text(text: &str) -> Vec<PlannedMacText> {
-    let mut end = text.len().min(MAX_TEXT_BYTES);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = Vec::new();
-    let mut units = Vec::new();
-    let mut chars = text[..end].chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                if !units.is_empty() {
-                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
-                }
-                out.push(PlannedMacText::VirtualKey(36)); // Return
-            }
-            '\n' => {
-                if !units.is_empty() {
-                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
-                }
-                out.push(PlannedMacText::VirtualKey(36)); // Return
-            }
-            '\t' => {
-                if !units.is_empty() {
-                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
-                }
-                out.push(PlannedMacText::VirtualKey(48)); // Tab
-            }
-            other => {
-                let mut enc = [0u16; 2];
-                let slice = other.encode_utf16(&mut enc);
-                if units.len() + slice.len() > MAX_CG_UNICODE_UNITS {
-                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
-                }
-                units.extend_from_slice(slice);
-            }
-        }
-    }
-    if !units.is_empty() {
-        out.push(PlannedMacText::Unicode(units));
-    }
-    out
-}
-
 fn cg_flags(mask: u8) -> u64 {
     let mut flags = 0u64;
     if mask & mods::SHIFT != 0 {
-        flags |= 1 << 17;
+        flags |= FLAG_SHIFT;
     }
     if mask & mods::CTRL != 0 {
-        flags |= 1 << 18;
+        flags |= FLAG_CONTROL;
     }
     if mask & mods::ALT != 0 {
-        flags |= 1 << 19;
+        flags |= FLAG_OPTION;
     }
     if mask & mods::META != 0 {
-        flags |= 1 << 20;
+        flags |= FLAG_COMMAND;
     }
     flags
 }
@@ -942,28 +700,6 @@ fn modifier_bit(key: Key) -> Option<u8> {
     })
 }
 
-/// Clears any latched global modifier state in macOS WindowServer so Command/Option/Shift/Ctrl
-/// cannot remain stuck across restarts or disconnects.
-pub fn reset_stuck_modifiers() {
-    unsafe {
-        for vk in [54u16, 55, 56, 58, 59, 60, 61, 62] {
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), vk, false);
-            if !up.is_null() {
-                CGEventSetFlags(up, 0);
-                CGEventPost(0, up);
-                CFRelease(up);
-            }
-            let fc = CGEventCreateKeyboardEvent(std::ptr::null(), vk, false);
-            if !fc.is_null() {
-                CGEventSetType(fc, K_CG_EVENT_FLAGS_CHANGED);
-                CGEventSetFlags(fc, 0);
-                CGEventPost(0, fc);
-                CFRelease(fc);
-            }
-        }
-    }
-}
-
 pub struct MacInput {
     source: *mut c_void,
     pressed_mask: u8,
@@ -971,7 +707,7 @@ pub struct MacInput {
     click_state: i64,
     last_pt: Option<CGPoint>,
     last_click: Option<(MouseButton, CGPoint, Instant)>,
-    cached_bounds: (CGRect, Instant),
+    bounds_cache: DisplayBoundsCache,
 }
 
 // SAFETY: `source` is an opaque CoreFoundation `CGEventSourceRef` created once and owned
@@ -980,8 +716,7 @@ unsafe impl Send for MacInput {}
 
 impl MacInput {
     pub fn new() -> Self {
-        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
-        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let source = unsafe { mac_kb::create_private_event_source() };
         let mut inp = Self {
             source,
             pressed_mask: 0,
@@ -989,17 +724,10 @@ impl MacInput {
             click_state: 1,
             last_pt: None,
             last_click: None,
-            cached_bounds: (bounds, Instant::now()),
+            bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
         };
         inp.reset_all_modifiers();
         inp
-    }
-
-    fn display_bounds(&mut self) -> CGRect {
-        if self.cached_bounds.1.elapsed() >= Duration::from_millis(250) {
-            self.cached_bounds = (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now());
-        }
-        self.cached_bounds.0
     }
 
     fn reset_all_modifiers(&mut self) {
@@ -1009,13 +737,7 @@ impl MacInput {
 
     fn post_modifier_flags_changed(&self, vk: u16, pressed: bool) {
         unsafe {
-            let ev = CGEventCreateKeyboardEvent(self.source, vk, pressed);
-            if !ev.is_null() {
-                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
-                CGEventSetFlags(ev, cg_flags(self.held_mods));
-                CGEventPost(0, ev);
-                CFRelease(ev);
-            }
+            mac_kb::post_modifier_flags_changed(self.source, vk, cg_flags(self.held_mods), pressed);
         }
     }
 
@@ -1054,15 +776,14 @@ impl Drop for MacInput {
     fn drop(&mut self) {
         self.reset_all_modifiers();
         if self.pressed_mask != 0 {
-            let pt = current_cursor_pt();
+            let pt = mouse_location().unwrap_or_default();
             unsafe {
                 for (bit, kind, btn) in [(1u8, 2u32, 0u32), (2, 4, 1), (4, 26, 2)] {
                     if self.pressed_mask & bit != 0 {
                         let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                         if !ev.is_null() {
                             CGEventSetFlags(ev, 0);
-                            CGEventPost(0, ev);
-                            CFRelease(ev);
+                            mac_kb::post_event_and_release(ev);
                         }
                     }
                 }
@@ -1071,7 +792,7 @@ impl Drop for MacInput {
         }
         if !self.source.is_null() {
             unsafe {
-                CFRelease(self.source);
+                mac_kb::release_cf(self.source);
             }
             self.source = std::ptr::null_mut();
         }
@@ -1086,7 +807,7 @@ impl Default for MacInput {
 
 impl InputInjector for MacInput {
     fn inject(&mut self, action: &InputAction, _display: &DisplayInfo) {
-        let bounds = self.display_bounds();
+        let bounds = self.bounds_cache.get_main();
         let w = (bounds.size.x - 1.0).max(0.0);
         let h = (bounds.size.y - 1.0).max(0.0);
         let to_pt = |nx: f32, ny: f32| CGPoint {
@@ -1120,13 +841,12 @@ impl InputInjector for MacInput {
                                 self.click_state.max(1),
                             );
                         }
-                        CGEventPost(0, ev);
-                        CFRelease(ev);
+                        mac_kb::post_event_and_release(ev);
                     }
                 }
                 InputAction::PointerMoveRel { dx, dy } => {
                     let (kind, btn) = self.move_event_kind();
-                    let cur = current_cursor_pt();
+                    let cur = mouse_location().unwrap_or_default();
                     let pt = CGPoint {
                         x: (cur.x + *dx as f64).clamp(bounds.origin.x, bounds.origin.x + w),
                         y: (cur.y + *dy as f64).clamp(bounds.origin.y, bounds.origin.y + h),
@@ -1149,8 +869,7 @@ impl InputInjector for MacInput {
                                 self.click_state.max(1),
                             );
                         }
-                        CGEventPost(0, ev);
-                        CFRelease(ev);
+                        mac_kb::post_event_and_release(ev);
                     }
                 }
                 InputAction::PointerButton {
@@ -1193,8 +912,7 @@ impl InputInjector for MacInput {
                         CGEventSetFlags(ev, active_flags);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-                        CGEventPost(0, ev);
-                        CFRelease(ev);
+                        mac_kb::post_event_and_release(ev);
                     }
                 }
                 InputAction::PointerDragStart { button, x, y } => {
@@ -1222,8 +940,7 @@ impl InputInjector for MacInput {
                         CGEventSetFlags(ev, active_flags);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
-                        CGEventPost(0, ev);
-                        CFRelease(ev);
+                        mac_kb::post_event_and_release(ev);
                     }
                 }
                 InputAction::Scroll { dx, dy } => {
@@ -1238,8 +955,7 @@ impl InputInjector for MacInput {
                     );
                     if !ev.is_null() {
                         CGEventSetFlags(ev, active_flags);
-                        CGEventPost(0, ev);
-                        CFRelease(ev);
+                        mac_kb::post_event_and_release(ev);
                     }
                 }
                 InputAction::Key {
@@ -1271,73 +987,27 @@ impl InputInjector for MacInput {
                                     }
                                 }
                             }
-                            let ev = CGEventCreateKeyboardEvent(self.source, vk, *pressed);
-                            if !ev.is_null() {
-                                CGEventSetFlags(ev, cg_flags(*modifiers));
-                                CGEventPost(0, ev);
-                                CFRelease(ev);
-                            }
+                            mac_kb::post_virtual_key(self.source, vk, cg_flags(*modifiers), *pressed);
                         }
                     }
                 }
                 InputAction::Text { text } => {
-                    for step in plan_macos_text(text) {
+                    for step in mac_kb::plan_text(text) {
                         match step {
-                            PlannedMacText::Unicode(chunk) => {
-                                let down = CGEventCreateKeyboardEvent(self.source, 0, true);
-                                if !down.is_null() {
-                                    CGEventSetFlags(down, 0);
-                                    CGEventKeyboardSetUnicodeString(
-                                        down,
-                                        chunk.len(),
-                                        chunk.as_ptr(),
-                                    );
-                                    CGEventPost(0, down);
-                                    CFRelease(down);
-                                }
-                                let up = CGEventCreateKeyboardEvent(self.source, 0, false);
-                                if !up.is_null() {
-                                    CGEventSetFlags(up, 0);
-                                    CGEventKeyboardSetUnicodeString(
-                                        up,
-                                        chunk.len(),
-                                        chunk.as_ptr(),
-                                    );
-                                    CGEventPost(0, up);
-                                    CFRelease(up);
-                                }
+                            PlannedText::Unicode(chunk) => {
+                                mac_kb::post_unicode_tap(self.source, &chunk);
                             }
-                            PlannedMacText::VirtualKey(vk) => {
-                                let down = CGEventCreateKeyboardEvent(self.source, vk, true);
-                                if !down.is_null() {
-                                    CGEventSetFlags(down, 0);
-                                    CGEventPost(0, down);
-                                    CFRelease(down);
-                                }
-                                let up = CGEventCreateKeyboardEvent(self.source, vk, false);
-                                if !up.is_null() {
-                                    CGEventSetFlags(up, 0);
-                                    CGEventPost(0, up);
-                                    CFRelease(up);
-                                }
+                            PlannedText::Return => {
+                                mac_kb::post_virtual_key_tap(self.source, VK_RETURN, 0);
+                            }
+                            PlannedText::Tab => {
+                                mac_kb::post_virtual_key_tap(self.source, VK_TAB, 0);
                             }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-fn current_cursor_pt() -> CGPoint {
-    unsafe {
-        let ev = CGEventCreate(std::ptr::null());
-        if ev.is_null() {
-            return CGPoint::default();
-        }
-        let pt = CGEventGetLocation(ev);
-        CFRelease(ev);
-        pt
     }
 }
 
@@ -1434,7 +1104,7 @@ pub struct MacCursor {
     last_x: i32,
     last_y: i32,
     seq: u32,
-    cached_bounds: (CGRect, Instant),
+    bounds_cache: DisplayBoundsCache,
 }
 
 impl MacCursor {
@@ -1443,7 +1113,7 @@ impl MacCursor {
             last_x: -1,
             last_y: -1,
             seq: 0,
-            cached_bounds: (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now()),
+            bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
         }
     }
 }
@@ -1456,11 +1126,8 @@ impl Default for MacCursor {
 
 impl CursorCapturer for MacCursor {
     fn poll(&mut self, display: &DisplayInfo) -> Option<(CursorPos, Option<CursorBitmapData>)> {
-        if self.cached_bounds.1.elapsed() >= Duration::from_millis(250) {
-            self.cached_bounds = (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now());
-        }
-        let bounds = self.cached_bounds.0;
-        let pt = current_cursor_pt();
+        let bounds = self.bounds_cache.get_main();
+        let pt = mouse_location().unwrap_or_default();
         let nx = ((pt.x - bounds.origin.x) / bounds.size.x.max(1.0)).clamp(0.0, 1.0);
         let ny = ((pt.y - bounds.origin.y) / bounds.size.y.max(1.0)).clamp(0.0, 1.0);
         let x = (nx * display.width as f64).round() as i32;
@@ -1621,19 +1288,19 @@ mod tests {
 
     #[test]
     fn plan_macos_text_chunks_utf16_without_splitting_surrogates_and_maps_newlines() {
-        use super::{PlannedMacText, plan_macos_text};
+        use cranvr_mac_desktop::keyboard::{PlannedText, plan_text};
         // 19 ASCII chars + 1 emoji (2 UTF-16 units) must split before the emoji so surrogate pairs stay intact.
         let s = format!("{}🚀\r\nab\tc", "a".repeat(19));
-        let planned = plan_macos_text(&s);
+        let planned = plan_text(&s);
         assert_eq!(
             planned,
             vec![
-                PlannedMacText::Unicode("a".repeat(19).encode_utf16().collect()),
-                PlannedMacText::Unicode("🚀".encode_utf16().collect()),
-                PlannedMacText::VirtualKey(36),
-                PlannedMacText::Unicode("ab".encode_utf16().collect()),
-                PlannedMacText::VirtualKey(48),
-                PlannedMacText::Unicode("c".encode_utf16().collect()),
+                PlannedText::Unicode("a".repeat(19).encode_utf16().collect()),
+                PlannedText::Unicode("🚀".encode_utf16().collect()),
+                PlannedText::Return,
+                PlannedText::Unicode("ab".encode_utf16().collect()),
+                PlannedText::Tab,
+                PlannedText::Unicode("c".encode_utf16().collect()),
             ]
         );
     }

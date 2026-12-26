@@ -11,6 +11,7 @@ std = ["crandesk-proto/std"]
 
 [dependencies]
 crandesk-proto.workspace = true
+cranvr-proto.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

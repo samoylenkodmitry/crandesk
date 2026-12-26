@@ -37,6 +37,9 @@ pub mod video_flags {
     pub const LTR_FRAME: u8 = 1 << 2;
     /// Frame is an LTR recovery P-frame referencing a previously acknowledged LTR frame.
     pub const LTR_REFRESH: u8 = 1 << 3;
+    /// Datagram carries a Reed-Solomon SIMD FEC parity shard (`frag_index` in `0..parity_count`,
+    /// `frag_offset` holds the uniform even `shard_len`).
+    pub const FEC_PARITY: u8 = 1 << 4;
 }
 
 /// Sentinel value for `Feedback::lost_packets` requesting a hard IDR (VPS/SPS/PPS reset)
@@ -212,20 +215,27 @@ impl TileHeader {
     }
 }
 
-/// Header for one Annex-B H.264/HEVC access unit fragment carried inside a sealed UDP datagram.
+/// Header for one Annex-B H.264/HEVC access unit fragment (or RS-SIMD parity shard) carried
+/// inside a sealed UDP datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoHeader {
     pub flags: u8,
     pub codec: WireVideoCodec,
+    /// Number of RS-SIMD parity shards accompanying this frame (`0` when FEC is disabled).
+    pub parity_count: u8,
     pub frame_seq: u32,
     pub width: u16,
     pub height: u16,
     pub total_len: u32,
+    /// Data packet: byte offset of this fragment inside the access unit.
+    /// Parity packet (`FEC_PARITY` set): uniform even `shard_len` in bytes.
     pub frag_offset: u32,
     pub ack_input_seq: u32,
     pub t_capture_ns: u64,
     pub t_encode_ns: u64,
+    /// Data packet: `0..frag_count`. Parity packet: `0..parity_count`.
     pub frag_index: u16,
+    /// Total data shards for this frame (`1..=u16::MAX`).
     pub frag_count: u16,
 }
 
@@ -234,7 +244,7 @@ impl VideoHeader {
         out[0] = KIND_VIDEO;
         out[1] = self.flags;
         out[2] = self.codec as u8;
-        out[3] = 0;
+        out[3] = self.parity_count;
         out[4..8].copy_from_slice(&self.frame_seq.to_le_bytes());
         out[8..10].copy_from_slice(&self.width.to_le_bytes());
         out[10..12].copy_from_slice(&self.height.to_le_bytes());
@@ -255,6 +265,7 @@ impl VideoHeader {
         Some(Self {
             flags: buf[1],
             codec,
+            parity_count: buf[3],
             frame_seq: u32::from_le_bytes(buf[4..8].try_into().ok()?),
             width: u16::from_le_bytes([buf[8], buf[9]]),
             height: u16::from_le_bytes([buf[10], buf[11]]),

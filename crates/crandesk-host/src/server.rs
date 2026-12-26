@@ -4,8 +4,8 @@
 use crate::{open_native_backend, video_enc};
 use crandesk_core::{
     AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE, PendingApprovalRecord, StreamChoice,
-    TileEncoder, TrustStore, clear_pending_approval, packetize_tiles, poll_approval_decision,
-    write_pending_approval,
+    TileEncoder, TrustStore, choose_video_parity_count, clear_pending_approval,
+    encode_video_parity_shards, packetize_tiles, poll_approval_decision, write_pending_approval,
 };
 use crandesk_proto::{
     Identity, MAGIC, MAX_LAN_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
@@ -21,7 +21,12 @@ use crandesk_proto::{
         decode_input_datagram, video_flags,
     },
 };
-use cranvr_proto::wire::PacketBuf;
+use cranvr_proto::{
+    fec::{Fec, ParityController},
+    message::LossReport,
+    udp_pace::{UdpBurstPacer, send_with_backpressure},
+    wire::PacketBuf,
+};
 use parking_lot::{Condvar, Mutex};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
@@ -457,6 +462,8 @@ fn serve_session(
     ));
     #[cfg(target_os = "macos")]
     let ltr_tracker = Arc::new(Mutex::new(crate::LtrTracker::default()));
+    let parity_ctrl = Arc::new(Mutex::new(ParityController::new(0.0, 0.30)));
+    let packets_sent_window = Arc::new(AtomicU32::new(0));
 
     // Dedicated input injection queue & thread so OS event posting (`CGEventPost` / `XTest`)
     // NEVER blocks `crandesk-host-udp` from replying to RTT probes or processing feedback ACKs!
@@ -527,6 +534,8 @@ fn serve_session(
     let in_q_udp = input_queue.clone();
     #[cfg(target_os = "macos")]
     let ltr_udp = ltr_tracker.clone();
+    let parity_udp = parity_ctrl.clone();
+    let packets_sent_udp = packets_sent_window.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
@@ -665,7 +674,38 @@ fn serve_session(
                                 if let Some(fb) = Feedback::decode(plain) {
                                     #[cfg(target_os = "macos")]
                                     if fb.last_complete_frame > 0 {
-                                        ltr_udp.lock().ack_frame(fb.last_complete_frame);
+                                        ltr_udp
+                                            .lock()
+                                            .on_frames_confirmed_through(fb.last_complete_frame);
+                                    }
+                                    if !fb.request_keyframe
+                                        || fb.lost_packets != FEEDBACK_FORCE_IDR_SENTINEL
+                                    {
+                                        let sent = packets_sent_udp.swap(0, Ordering::AcqRel);
+                                        if sent > 0 || fb.request_keyframe {
+                                            let expected = sent.max(1);
+                                            let (lost_pkts, units_lost) = if fb.request_keyframe {
+                                                let u = u32::from(fb.lost_packets).max(1);
+                                                (u.min(expected), u)
+                                            } else {
+                                                (u32::from(fb.lost_packets).min(expected), 0)
+                                            };
+                                            parity_udp.lock().on_report(&LossReport {
+                                                packets_expected: expected,
+                                                packets_received: expected
+                                                    .saturating_sub(lost_pkts),
+                                                packets_recovered: if fb.request_keyframe {
+                                                    0
+                                                } else {
+                                                    lost_pkts
+                                                },
+                                                units_complete: u32::from(!fb.request_keyframe),
+                                                units_recovered: u32::from(
+                                                    !fb.request_keyframe && lost_pkts > 0,
+                                                ),
+                                                units_lost,
+                                            });
+                                        }
                                     }
                                     if fb.request_keyframe {
                                         let kind = if fb.lost_packets == FEEDBACK_FORCE_IDR_SENTINEL
@@ -912,64 +952,24 @@ fn serve_session(
         })
         .map_err(|e| format!("spawn cursor: {e}"))?;
 
-    // Main session thread: capture + adaptive tile/video encode + async zero-alloc UDP send.
+    // Main session thread: capture + adaptive tile/video encode + RS-SIMD FEC + paced UDP send.
     struct VideoSenderState {
         pkt: Vec<u8>,
         pbuf: PacketBuf,
+        fec: Fec,
+        parity_pad: Vec<u8>,
         frame_seq: u32,
         last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)>,
         last_idr_sent: Instant,
     }
 
-    fn spin_pause(dur: Duration) {
-        let end = Instant::now() + dur;
-        while Instant::now() < end {
-            std::hint::spin_loop();
-        }
-    }
-
-    fn is_tx_queue_full(err: &std::io::Error) -> bool {
-        err.kind() == std::io::ErrorKind::WouldBlock
-            || matches!(err.raw_os_error(), Some(55) | Some(105))
-    }
-
-    /// Sends one UDP datagram, backing off briefly on local kernel TX-ring congestion
-    /// (`ENOBUFS` on macOS/BSD=55 and Linux=105, or `WouldBlock`) instead of dropping a fragment
-    /// of a large IDR or full-frame tile burst. Returns `(ok, hit_backpressure)`.
-    fn send_udp_with_backpressure(
-        udp: &UdpSocket,
-        data: &[u8],
-        dst: SocketAddr,
-    ) -> (Result<(), std::io::Error>, bool) {
-        let mut congested = false;
-        for attempt in 0..32u32 {
-            match udp.send_to(data, dst) {
-                Ok(_) => return (Ok(()), congested),
-                Err(e) if is_tx_queue_full(&e) && attempt + 1 < 32 => {
-                    congested = true;
-                    // Short spin on first retries, then yield so the kernel Wi-Fi driver drains.
-                    if attempt < 4 {
-                        spin_pause(Duration::from_micros(200));
-                    } else {
-                        thread::sleep(Duration::from_micros(400));
-                    }
-                }
-                Err(e) => return (Err(e), congested),
-            }
-        }
-        (
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "udp tx queue full after retries",
-            )),
-            congested,
-        )
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn send_video_au(
         st: &mut VideoSenderState,
         udp: &UdpSocket,
         udp_tx: &crandesk_proto::session::DatagramTx,
+        parity_ctrl: &Mutex<ParityController>,
+        packets_sent_window: &AtomicU32,
         au: &[u8],
         is_key: bool,
         is_ltr_frame: bool,
@@ -986,39 +986,35 @@ fn serve_session(
         st.frame_seq = st.frame_seq.wrapping_add(1);
         let fseq = st.frame_seq;
         let max_payload = max_udp_payload_for(udp_dst.ip());
-        let max_chunk = max_payload - VIDEO_HEADER_LEN;
+        // Always even so Reed-Solomon SIMD GF(2^16) shards require zero extra padding on data packets.
+        let max_chunk = (max_payload - VIDEO_HEADER_LEN) & !1;
         let frag_count = au.len().div_ceil(max_chunk).max(1);
-        // Zero pacing for loopback and normal P-frames (<= 24 packets ~33 KB).
-        // Smooth sub-millisecond pacing on large multi-packet IDRs over LAN/Wi-Fi, escalating
-        // automatically if the sender NIC reports ENOBUFS (e.g. 600 KB 6K/Retina IDRs over Wi-Fi).
-        let mut pace_us: u64 = if udp_dst.ip().is_loopback() || frag_count <= 24 {
-            0
-        } else if frag_count > 160 {
-            240
-        } else if frag_count > 72 {
-            140
-        } else {
-            75
-        };
+        let parity_count =
+            choose_video_parity_count(udp_dst.ip(), frag_count, is_key, &parity_ctrl.lock());
+        let total_packets = frag_count + parity_count as usize;
+        let mut pacer = UdpBurstPacer::for_burst(udp_dst.ip(), total_packets);
+
+        let mut base_flags = 0u8;
+        if is_key {
+            base_flags |= video_flags::KEYFRAME;
+        }
+        if cursor_baked {
+            base_flags |= video_flags::CURSOR_BAKED;
+        }
+        if is_ltr_frame {
+            base_flags |= video_flags::LTR_FRAME;
+        }
+        if is_ltr_refresh {
+            base_flags |= video_flags::LTR_REFRESH;
+        }
+
         for idx in 0..frag_count {
             let off = idx * max_chunk;
             let end = (off + max_chunk).min(au.len());
-            let mut flags = 0;
-            if is_key {
-                flags |= video_flags::KEYFRAME;
-            }
-            if cursor_baked {
-                flags |= video_flags::CURSOR_BAKED;
-            }
-            if is_ltr_frame {
-                flags |= video_flags::LTR_FRAME;
-            }
-            if is_ltr_refresh {
-                flags |= video_flags::LTR_REFRESH;
-            }
             let hdr = VideoHeader {
-                flags,
+                flags: base_flags,
                 codec: wc,
+                parity_count,
                 frame_seq: fseq,
                 width,
                 height,
@@ -1038,17 +1034,69 @@ fn serve_session(
             st.pkt.extend_from_slice(&au[off..end]);
             if udp_tx.seal(&st.pkt, &mut st.pbuf).is_ok() {
                 let (res, congested) =
-                    send_udp_with_backpressure(udp, st.pbuf.datagram(), udp_dst);
+                    send_with_backpressure(|| udp.send_to(st.pbuf.datagram(), udp_dst));
                 if let Err(e) = res {
                     log::warn!("video udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
                 } else if congested {
-                    pace_us = (pace_us.max(150) * 2).min(900);
+                    pacer.on_congestion();
                 }
             }
-            if pace_us > 0 && idx % 8 == 7 && idx + 1 < frag_count {
-                spin_pause(Duration::from_micros(pace_us));
-            }
+            pacer.after_packet(idx, total_packets);
         }
+
+        if parity_count > 0 {
+            let VideoSenderState {
+                pkt,
+                pbuf,
+                fec,
+                parity_pad,
+                ..
+            } = st;
+            let _ = encode_video_parity_shards(
+                fec,
+                au,
+                max_chunk,
+                parity_count as usize,
+                parity_pad,
+                |p_idx, shard| {
+                    let hdr = VideoHeader {
+                        flags: base_flags | video_flags::FEC_PARITY,
+                        codec: wc,
+                        parity_count,
+                        frame_seq: fseq,
+                        width,
+                        height,
+                        total_len: au.len() as u32,
+                        frag_offset: max_chunk as u32,
+                        ack_input_seq: ack_seq,
+                        t_capture_ns: t_cap,
+                        t_encode_ns: t_enc,
+                        frag_index: p_idx,
+                        frag_count: frag_count as u16,
+                    };
+                    pkt.clear();
+                    pkt.resize(VIDEO_HEADER_LEN, 0);
+                    let hslice: &mut [u8; VIDEO_HEADER_LEN] =
+                        (&mut pkt[..VIDEO_HEADER_LEN]).try_into().unwrap();
+                    hdr.encode(hslice);
+                    pkt.extend_from_slice(shard);
+                    if udp_tx.seal(pkt, pbuf).is_ok() {
+                        let (res, congested) =
+                            send_with_backpressure(|| udp.send_to(pbuf.datagram(), udp_dst));
+                        if let Err(e) = res {
+                            log::warn!(
+                                "video fec udp.send_to failed (len={}): {e}",
+                                pbuf.datagram().len()
+                            );
+                        } else if congested {
+                            pacer.on_congestion();
+                        }
+                    }
+                    pacer.after_packet(frag_count + p_idx as usize, total_packets);
+                },
+            );
+        }
+        packets_sent_window.fetch_add(total_packets as u32, Ordering::Relaxed);
         if is_key {
             st.last_idr_sent = Instant::now();
         }
@@ -1058,6 +1106,8 @@ fn serve_session(
     let sender_state = Arc::new(Mutex::new(VideoSenderState {
         pkt: Vec::with_capacity(MAX_LAN_UDP_PAYLOAD),
         pbuf: PacketBuf::new(),
+        fec: Fec::new(),
+        parity_pad: Vec::with_capacity(MAX_LAN_UDP_PAYLOAD),
         frame_seq: 0,
         last_idr: None,
         last_idr_sent: Instant::now() - Duration::from_secs(1),
@@ -1069,6 +1119,8 @@ fn serve_session(
         let udp_tx_cb = udp_tx.clone();
         let peer_cb = peer_udp.clone();
         let done_cb = session_done.clone();
+        let parity_cb = parity_ctrl.clone();
+        let pkts_sent_cb = packets_sent_window.clone();
         #[cfg(target_os = "macos")]
         let ltr_cb = ltr_tracker.clone();
         Arc::new(move |unit: crate::EncodedVideoUnit| {
@@ -1083,6 +1135,8 @@ fn serve_session(
                 &mut st,
                 &udp_cb,
                 &udp_tx_cb,
+                &parity_cb,
+                &pkts_sent_cb,
                 &unit.au,
                 unit.is_key,
                 unit.ltr_token.is_some(),
@@ -1098,7 +1152,7 @@ fn serve_session(
             );
             #[cfg(target_os = "macos")]
             if let Some(tok) = unit.ltr_token {
-                ltr_cb.lock().record_sent(fseq, tok);
+                ltr_cb.lock().note_sent_ns(fseq, tok, now_ns());
             }
             let _ = fseq;
             if unit.is_key {
@@ -1159,8 +1213,23 @@ fn serve_session(
                     let now = now_ns();
                     let ack_seq = last_input_seq.load(Ordering::Acquire);
                     let _ = send_video_au(
-                        &mut st, &udp, &udp_tx, &au, true, false, false, baked, wc, w, h, ack_seq,
-                        now, now, udp_dst,
+                        &mut st,
+                        &udp,
+                        &udp_tx,
+                        &parity_ctrl,
+                        &packets_sent_window,
+                        &au,
+                        true,
+                        false,
+                        false,
+                        baked,
+                        wc,
+                        w,
+                        h,
+                        ack_seq,
+                        now,
+                        now,
+                        udp_dst,
                     );
                     last_send = Instant::now();
                     continue;
@@ -1366,28 +1435,20 @@ fn serve_session(
                 max_udp_payload_for(udp_dst.ip()),
             );
             let pkt_count = pkts.len();
-            let mut tile_pace_us: u64 = if udp_dst.ip().is_loopback() || pkt_count <= 24 {
-                0
-            } else if pkt_count > 160 {
-                240
-            } else {
-                100
-            };
+            let mut tile_pacer = UdpBurstPacer::for_burst(udp_dst.ip(), pkt_count);
             for (idx, pkt) in pkts.into_iter().enumerate() {
                 if let Err(e) = udp_tx.seal(&pkt, &mut st.pbuf) {
                     log::warn!("udp_tx.seal failed: {e}");
                     continue;
                 }
                 let (res, congested) =
-                    send_udp_with_backpressure(&udp, st.pbuf.datagram(), udp_dst);
+                    send_with_backpressure(|| udp.send_to(st.pbuf.datagram(), udp_dst));
                 if let Err(e) = res {
                     log::warn!("udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
                 } else if congested {
-                    tile_pace_us = (tile_pace_us.max(150) * 2).min(900);
+                    tile_pacer.on_congestion();
                 }
-                if tile_pace_us > 0 && idx % 8 == 7 && idx + 1 < pkt_count {
-                    spin_pause(Duration::from_micros(tile_pace_us));
-                }
+                tile_pacer.after_packet(idx, pkt_count);
             }
             last_send = Instant::now();
         }

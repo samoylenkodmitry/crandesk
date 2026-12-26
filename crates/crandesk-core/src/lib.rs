@@ -3,12 +3,16 @@
 //! latency percentile histograms, and trusted peer store.
 
 pub mod adaptive;
+pub mod fec_video;
 pub mod pairing;
 pub mod path_select;
 pub mod stats;
 pub mod tile;
 
 pub use adaptive::{AdaptiveController, StreamChoice};
+pub use fec_video::{
+    CompletedVideo, FecVideoReassembler, choose_video_parity_count, encode_video_parity_shards,
+};
 pub use pairing::{
     ApprovalDecision, PendingApprovalRecord, TrustStore, TrustedPeer, clear_pending_approval,
     default_config_dir, load_or_create_identity, poll_approval_decision, read_pending_approvals,

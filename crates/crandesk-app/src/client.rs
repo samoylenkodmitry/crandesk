@@ -3,8 +3,8 @@
 //! independent cursor overlay, and truthful stage-by-stage latency telemetry.
 
 use crandesk_core::{
-    FrameBuffer, LatencyHistogram, LatencySnapshot, PathSample, PathSelector, TileDecoder,
-    TilePacketAssembler,
+    FecVideoReassembler, FrameBuffer, LatencyHistogram, LatencySnapshot, PathSample, PathSelector,
+    TileDecoder, TilePacketAssembler,
 };
 use crandesk_proto::{
     ClockSync, DEFAULT_PORT, Identity, caps,
@@ -18,7 +18,7 @@ use crandesk_proto::{
         VideoHeader, encode_input_datagram, tile_flags, video_flags,
     },
 };
-use cranvr_proto::wire::PacketBuf;
+use cranvr_proto::{sequence_gate::VideoSequenceGate, wire::PacketBuf};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -439,46 +439,6 @@ impl ViewerSession {
             })
             .map_err(|e| format!("spawn vdec: {e}"))?;
 
-        // Zero-allocation per-frame video reassembler: allocates ONE Vec<u8> of total_len
-        // per frame and writes incoming UDP fragments directly to their byte offset.
-        struct PartialVideo {
-            buf: Vec<u8>,
-            seen: Vec<u64>,
-            received: u16,
-            frag_count: u16,
-            created: Instant,
-        }
-
-        impl PartialVideo {
-            fn new(total_len: usize, frag_count: u16) -> Self {
-                let words = (frag_count as usize).div_ceil(64).max(1);
-                Self {
-                    buf: vec![0u8; total_len],
-                    seen: vec![0u64; words],
-                    received: 0,
-                    frag_count,
-                    created: Instant::now(),
-                }
-            }
-
-            fn insert(&mut self, idx: u16, off: usize, data: &[u8]) -> bool {
-                let i = idx as usize;
-                let word = i >> 6;
-                let bit = 1u64 << (i & 63);
-                if word >= self.seen.len() || self.seen[word] & bit != 0 {
-                    return self.received == self.frag_count;
-                }
-                if let Some(end) = off.checked_add(data.len())
-                    && end <= self.buf.len()
-                {
-                    self.buf[off..end].copy_from_slice(data);
-                    self.seen[word] |= bit;
-                    self.received += 1;
-                }
-                self.received == self.frag_count
-            }
-        }
-
         // Thread 2: UDP media/probe/cursor receive loop (spawned BEFORE probes so ProbeAck
         // experiences zero thread-startup delay on loopback/LAN!).
         let udp_r = udp.clone();
@@ -500,12 +460,14 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut asm = TilePacketAssembler::new();
                 let mut dec = TileDecoder::new();
-                let mut video_asm: HashMap<u32, PartialVideo> = HashMap::new();
+                let mut video_asm = FecVideoReassembler::new();
                 let mut video_gate = VideoSequenceGate::<VideoJob>::new();
                 let mut ready_jobs: Vec<VideoJob> = Vec::with_capacity(4);
                 let mut latest_rtt_ns = 0u64;
                 let connected_at = Instant::now();
                 let mut last_fb = Instant::now() - Duration::from_secs(1);
+                let mut last_health_fb = Instant::now();
+                let mut fec_recovered_since_fb = 0u16;
                 let mut max_video_seq = 0u32;
                 let mut last_complete_seq = 0u32;
                 let mut any_frame_received = false;
@@ -663,56 +625,40 @@ impl ViewerSession {
                                 KIND_VIDEO => {
                                     if let Some(hdr) = VideoHeader::decode(plain)
                                         && hdr.frag_count > 0
-                                        && (hdr.frag_index as usize) < hdr.frag_count as usize
-                                        && hdr.total_len > 0
-                                        && hdr.total_len <= 16 * 1024 * 1024
                                     {
                                         let frag = &plain[VIDEO_HEADER_LEN..];
                                         let is_key = hdr.flags & video_flags::KEYFRAME != 0;
                                         let is_ltr = hdr.flags & video_flags::LTR_FRAME != 0;
                                         let is_ltr_refresh =
                                             hdr.flags & video_flags::LTR_REFRESH != 0;
-                                        if hdr.frame_seq > max_video_seq {
+                                        if hdr.frame_seq.wrapping_sub(max_video_seq) < 10_000 {
                                             max_video_seq = hdr.frame_seq;
                                         }
-                                        // Fast path for single-packet P-frames (zero HashMap lookup/insert!).
-                                        let completed_au = if hdr.frag_count == 1
-                                            && hdr.frag_offset == 0
-                                            && frag.len() == hdr.total_len as usize
-                                        {
-                                            Some(frag.to_vec())
-                                        } else {
-                                            let entry = video_asm
-                                                .entry(hdr.frame_seq)
-                                                .or_insert_with(|| {
-                                                    PartialVideo::new(
-                                                        hdr.total_len as usize,
-                                                        hdr.frag_count,
-                                                    )
-                                                });
-                                            if entry.insert(
-                                                hdr.frag_index,
-                                                hdr.frag_offset as usize,
-                                                frag,
-                                            ) {
-                                                video_asm.remove(&hdr.frame_seq).map(|p| p.buf)
-                                            } else {
-                                                None
-                                            }
-                                        };
+                                        let completed = video_asm.push(&hdr, frag);
                                         let mut trigger_recovery = false;
-                                        if let Some(au) = completed_au {
+                                        if let Some(done) = completed {
                                             any_frame_received = true;
-                                            if hdr.frame_seq > last_complete_seq {
+                                            if hdr.frame_seq.wrapping_sub(last_complete_seq) < 10_000
+                                            {
                                                 last_complete_seq = hdr.frame_seq;
                                             }
-                                            // Immediately ACK Long-Term Reference frames so packet
-                                            // loss heals via a ~15 KB LTR P-frame instead of an IDR!
-                                            if is_ltr {
+                                            fec_recovered_since_fb = fec_recovered_since_fb
+                                                .saturating_add(done.recovered_shards);
+                                            // Report LTR confirmations immediately and periodically
+                                            // report FEC-recovered shard counts so the host's
+                                            // ParityController adapts proactively to Wi-Fi loss.
+                                            let report_health = is_ltr
+                                                || (fec_recovered_since_fb > 0
+                                                    && last_health_fb.elapsed()
+                                                        >= Duration::from_millis(150))
+                                                || last_health_fb.elapsed()
+                                                    >= Duration::from_millis(500);
+                                            if report_health {
                                                 let fb = Feedback {
-                                                    last_complete_frame: hdr.frame_seq,
+                                                    last_complete_frame: last_complete_seq,
                                                     request_keyframe: false,
-                                                    lost_packets: 0,
+                                                    lost_packets: fec_recovered_since_fb
+                                                        .min(FEEDBACK_FORCE_IDR_SENTINEL - 1),
                                                 };
                                                 let mut raw = [0u8; FEEDBACK_LEN];
                                                 fb.encode(&mut raw);
@@ -720,6 +666,8 @@ impl ViewerSession {
                                                     let _ = udp_r
                                                         .send_to(pbuf.datagram(), *target_rx.lock());
                                                 }
+                                                fec_recovered_since_fb = 0;
+                                                last_health_fb = Instant::now();
                                             }
                                             ready_jobs.clear();
                                             let job = VideoJob {
@@ -728,7 +676,7 @@ impl ViewerSession {
                                                 height: hdr.height as u32,
                                                 is_key,
                                                 is_ltr_refresh,
-                                                au,
+                                                au: done.au,
                                                 frame_seq: hdr.frame_seq,
                                                 ack_input_seq: hdr.ack_input_seq,
                                                 t_capture_ns: hdr.t_capture_ns,
@@ -747,13 +695,10 @@ impl ViewerSession {
                                                 let _ = vdec_tx.send(ready);
                                             }
                                         }
-                                        // Fast packet-loss detection: prune any incomplete frame >= 2
+                                        // Fast packet-loss detection: prune any incomplete frame > 2
                                         // behind the newest arrived frame and immediately gate
                                         // orphaned P-frames until a clean recovery IDR/LTR arrives.
-                                        let min_keep = max_video_seq.saturating_sub(2);
-                                        let before = video_asm.len();
-                                        video_asm.retain(|&s, _| s >= min_keep);
-                                        let lost = before.saturating_sub(video_asm.len());
+                                        let lost = video_asm.prune_older_than_seq(max_video_seq, 2);
                                         if lost > 0 {
                                             hist_rx.lock().record_dropped(lost as u64);
                                             video_gate.on_lost_incomplete();
@@ -792,13 +737,7 @@ impl ViewerSession {
                             //     subsequent frame arriving and request a clean recovery IDR.
                             // (b) If no first frame arrived within 250 ms of connecting, ask
                             //     the host to retransmit its cached IDR immediately.
-                            let before = video_asm.len();
-                            if before > 0 {
-                                video_asm.retain(|_, p| {
-                                    p.created.elapsed() < Duration::from_millis(150)
-                                });
-                            }
-                            let expired = before.saturating_sub(video_asm.len());
+                            let expired = video_asm.prune_expired(Duration::from_millis(150));
                             let stalled_startup = !any_frame_received
                                 && connected_at.elapsed() > Duration::from_millis(250);
                             if expired > 0 {
@@ -1144,71 +1083,6 @@ impl Drop for ViewerSession {
     }
 }
 
-/// Enforces strict HEVC/H.264 reference continuity over lossy UDP/Wi-Fi links:
-/// - In-order frames pass through immediately with zero latency.
-/// - Tiny 1-2 frame Wi-Fi packet reorderings are reordered cleanly without triggering an IDR.
-/// - Once any frame is lost, orphaned P-frames are suppressed (preventing green/red/black smear
-///   corruption in hardware decoders) until a clean IDR or LTR-refresh frame arrives.
-struct VideoSequenceGate<T> {
-    expected_seq: Option<u32>,
-    awaiting_recovery: bool,
-    held: std::collections::BTreeMap<u32, T>,
-}
-
-impl<T> VideoSequenceGate<T> {
-    fn new() -> Self {
-        Self {
-            expected_seq: None,
-            awaiting_recovery: false,
-            held: std::collections::BTreeMap::new(),
-        }
-    }
-
-    fn on_lost_incomplete(&mut self) {
-        self.held.clear();
-        self.awaiting_recovery = true;
-    }
-
-    /// Processes a completed video frame and pushes ready in-order frames into `out`.
-    /// Returns `true` if a missing sequence gap requires requesting a recovery frame.
-    fn on_complete(&mut self, seq: u32, is_recovery: bool, item: T, out: &mut Vec<T>) -> bool {
-        if is_recovery {
-            self.awaiting_recovery = false;
-            self.held.clear();
-            self.expected_seq = Some(seq.wrapping_add(1));
-            out.push(item);
-            return false;
-        }
-        if self.awaiting_recovery {
-            return false;
-        }
-        let Some(exp) = self.expected_seq else {
-            return false;
-        };
-        if seq == exp {
-            out.push(item);
-            let mut next = seq.wrapping_add(1);
-            while let Some(queued) = self.held.remove(&next) {
-                out.push(queued);
-                next = next.wrapping_add(1);
-            }
-            self.expected_seq = Some(next);
-            return false;
-        }
-        let delta = seq.wrapping_sub(exp) as i32;
-        if delta < 0 {
-            return false;
-        }
-        if delta <= 2 && self.held.len() < 2 {
-            self.held.insert(seq, item);
-            return false;
-        }
-        self.held.clear();
-        self.awaiting_recovery = true;
-        true
-    }
-}
-
 pub(crate) fn parse_endpoint(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
@@ -1258,7 +1132,7 @@ mod tests {
 
     #[test]
     fn video_sequence_gate_reorders_minor_jitter_and_blocks_orphaned_pframes() {
-        use super::VideoSequenceGate;
+        use cranvr_proto::sequence_gate::VideoSequenceGate;
         let mut gate = VideoSequenceGate::<u32>::new();
         let mut out = Vec::new();
         // Before first IDR, P-frames are ignored.
