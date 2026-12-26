@@ -928,6 +928,44 @@ fn serve_session(
         }
     }
 
+    fn is_tx_queue_full(err: &std::io::Error) -> bool {
+        err.kind() == std::io::ErrorKind::WouldBlock
+            || matches!(err.raw_os_error(), Some(55) | Some(105))
+    }
+
+    /// Sends one UDP datagram, backing off briefly on local kernel TX-ring congestion
+    /// (`ENOBUFS` on macOS/BSD=55 and Linux=105, or `WouldBlock`) instead of dropping a fragment
+    /// of a large IDR or full-frame tile burst. Returns `(ok, hit_backpressure)`.
+    fn send_udp_with_backpressure(
+        udp: &UdpSocket,
+        data: &[u8],
+        dst: SocketAddr,
+    ) -> (Result<(), std::io::Error>, bool) {
+        let mut congested = false;
+        for attempt in 0..32u32 {
+            match udp.send_to(data, dst) {
+                Ok(_) => return (Ok(()), congested),
+                Err(e) if is_tx_queue_full(&e) && attempt + 1 < 32 => {
+                    congested = true;
+                    // Short spin on first retries, then yield so the kernel Wi-Fi driver drains.
+                    if attempt < 4 {
+                        spin_pause(Duration::from_micros(200));
+                    } else {
+                        thread::sleep(Duration::from_micros(400));
+                    }
+                }
+                Err(e) => return (Err(e), congested),
+            }
+        }
+        (
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "udp tx queue full after retries",
+            )),
+            congested,
+        )
+    }
+
     fn send_video_au(
         st: &mut VideoSenderState,
         udp: &UdpSocket,
@@ -951,12 +989,14 @@ fn serve_session(
         let max_chunk = max_payload - VIDEO_HEADER_LEN;
         let frag_count = au.len().div_ceil(max_chunk).max(1);
         // Zero pacing for loopback and normal P-frames (<= 24 packets ~33 KB).
-        // Smooth sub-millisecond spin pacing on large multi-packet IDRs over LAN/Wi-Fi so AP TX
-        // queues and mobile kernel SO_RCVBUF (often 212 KB on Android) never tail-drop packets.
-        let pace_us: u64 = if udp_dst.ip().is_loopback() || frag_count <= 24 {
+        // Smooth sub-millisecond pacing on large multi-packet IDRs over LAN/Wi-Fi, escalating
+        // automatically if the sender NIC reports ENOBUFS (e.g. 600 KB 6K/Retina IDRs over Wi-Fi).
+        let mut pace_us: u64 = if udp_dst.ip().is_loopback() || frag_count <= 24 {
             0
+        } else if frag_count > 160 {
+            240
         } else if frag_count > 72 {
-            130
+            140
         } else {
             75
         };
@@ -997,7 +1037,13 @@ fn serve_session(
             hdr.encode(hslice);
             st.pkt.extend_from_slice(&au[off..end]);
             if udp_tx.seal(&st.pkt, &mut st.pbuf).is_ok() {
-                let _ = udp.send_to(st.pbuf.datagram(), udp_dst);
+                let (res, congested) =
+                    send_udp_with_backpressure(udp, st.pbuf.datagram(), udp_dst);
+                if let Err(e) = res {
+                    log::warn!("video udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
+                } else if congested {
+                    pace_us = (pace_us.max(150) * 2).min(900);
+                }
             }
             if pace_us > 0 && idx % 8 == 7 && idx + 1 < frag_count {
                 spin_pause(Duration::from_micros(pace_us));
@@ -1319,13 +1365,28 @@ fn serve_session(
                 t_enc,
                 max_udp_payload_for(udp_dst.ip()),
             );
-            for pkt in pkts {
+            let pkt_count = pkts.len();
+            let mut tile_pace_us: u64 = if udp_dst.ip().is_loopback() || pkt_count <= 24 {
+                0
+            } else if pkt_count > 160 {
+                240
+            } else {
+                100
+            };
+            for (idx, pkt) in pkts.into_iter().enumerate() {
                 if let Err(e) = udp_tx.seal(&pkt, &mut st.pbuf) {
                     log::warn!("udp_tx.seal failed: {e}");
                     continue;
                 }
-                if let Err(e) = udp.send_to(st.pbuf.datagram(), udp_dst) {
+                let (res, congested) =
+                    send_udp_with_backpressure(&udp, st.pbuf.datagram(), udp_dst);
+                if let Err(e) = res {
                     log::warn!("udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
+                } else if congested {
+                    tile_pace_us = (tile_pace_us.max(150) * 2).min(900);
+                }
+                if tile_pace_us > 0 && idx % 8 == 7 && idx + 1 < pkt_count {
+                    spin_pause(Duration::from_micros(tile_pace_us));
                 }
             }
             last_send = Instant::now();
