@@ -1374,6 +1374,7 @@ fn serve_session(
     let mut adaptive = AdaptiveController::new();
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
     let mut video_dims = (0u32, 0u32, 0u32, 0u32, WireVideoCodec::H264);
+    let mut hw_video_available = true;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     #[cfg(target_os = "macos")]
     let mut still_frame: Option<(crate::CapturedFrame, Instant, bool)> = None;
@@ -1607,11 +1608,18 @@ fn serve_session(
         let ack_seq = last_input_seq.load(Ordering::Acquire);
 
         let want_video = cfg.allow_video && pref_codec != CodecMode::Tiles;
-        let zero_copy_hevc = want_video
-            && frame.has_native_pb()
+        let (stream_w, stream_h) = frame.stream_size();
+        let needs_hw_scale = stream_w != frame.width || stream_h != frame.height;
+        // Bypass CPU tile encoding when hardware video is preferred:
+        // - macOS zero-copy CVPixelBuffer (`frame.has_native_pb()`)
+        // - Linux GPU-scaled sessions (`needs_hw_scale`, e.g. ultrawide 5760x2160 or phone viewports),
+        //   preventing 200ms CPU tile encodes and 145 Mbps raw tile bursts over Wi-Fi.
+        let direct_hevc = want_video
+            && hw_video_available
+            && (frame.has_native_pb() || needs_hw_scale)
             && matches!(pref_codec, CodecMode::Hevc | CodecMode::Auto);
 
-        let (choice, tiles) = if zero_copy_hevc {
+        let (choice, mut tiles) = if direct_hevc {
             (StreamChoice::VideoHevc, Vec::new())
         } else if want_video && matches!(pref_codec, CodecMode::H264 | CodecMode::Hevc) {
             (
@@ -1706,6 +1714,9 @@ fn serve_session(
                     Some(video_sink.clone()),
                     ltr_arg,
                 );
+                if video_encoder.is_none() {
+                    hw_video_available = false;
+                }
                 video_dims = desired_dims;
                 recovery = crate::RecoveryRequest::ForceIdr;
             }
@@ -1768,7 +1779,24 @@ fn serve_session(
             }
         }
 
-        if !sent_video && !tiles.is_empty() && matches!(choice, StreamChoice::Tiles) {
+        if !sent_video && tiles.is_empty() && !hw_video_available {
+            frame.ensure_pixels();
+            let (fallback_tiles, _) = tile_enc.encode(
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.is_bgra,
+                &frame.pixels,
+                force,
+                frame.damage_rects.as_deref(),
+            );
+            tiles = fallback_tiles;
+        }
+
+        if !sent_video
+            && !tiles.is_empty()
+            && (matches!(choice, StreamChoice::Tiles) || !hw_video_available)
+        {
             let t_enc = now_ns();
             let mut st = sender_state.lock();
             st.frame_seq = st.frame_seq.wrapping_add(1);
