@@ -148,13 +148,20 @@ struct PartialFrame {
     data_count: u16,
     parity_count: u8,
     shard_len: usize,
+    is_key: bool,
     parity_seen: Vec<u64>,
     parity_shards: Vec<(u16, Vec<u8>)>,
     created: Instant,
 }
 
 impl PartialFrame {
-    fn new(total_len: usize, data_count: u16, parity_count: u8, shard_len: usize) -> Self {
+    fn new(
+        total_len: usize,
+        data_count: u16,
+        parity_count: u8,
+        shard_len: usize,
+        is_key: bool,
+    ) -> Self {
         let data_words = (data_count as usize).div_ceil(64).max(1);
         let parity_words = (parity_count as usize).div_ceil(64);
         Self {
@@ -164,6 +171,7 @@ impl PartialFrame {
             data_count,
             parity_count,
             shard_len,
+            is_key,
             parity_seen: vec![0u64; parity_words],
             parity_shards: Vec::new(),
             created: Instant::now(),
@@ -262,6 +270,9 @@ impl FecVideoReassembler {
         {
             self.partials.remove(&hdr.frame_seq);
             self.completed.insert(hdr.frame_seq);
+            if (hdr.flags & video_flags::KEYFRAME) != 0 {
+                self.drop_older_partials(hdr.frame_seq);
+            }
             return Some(CompletedVideo {
                 au: payload.to_vec(),
                 recovered_shards: 0,
@@ -269,9 +280,17 @@ impl FecVideoReassembler {
         }
 
         let shard_len = infer_shard_len(hdr, payload.len(), is_parity)?;
+        let is_key = (hdr.flags & video_flags::KEYFRAME) != 0;
         let entry = self.partials.entry(hdr.frame_seq).or_insert_with(|| {
-            PartialFrame::new(total_len, hdr.frag_count, hdr.parity_count, shard_len)
+            PartialFrame::new(
+                total_len,
+                hdr.frag_count,
+                hdr.parity_count,
+                shard_len,
+                is_key,
+            )
         });
+        entry.is_key |= is_key;
         if entry.buf.len() != total_len
             || entry.data_count != hdr.frag_count
             || entry.parity_count != hdr.parity_count
@@ -287,6 +306,9 @@ impl FecVideoReassembler {
         if entry.data_received == entry.data_count {
             let partial = self.partials.remove(&hdr.frame_seq)?;
             self.completed.insert(hdr.frame_seq);
+            if partial.is_key {
+                self.drop_older_partials(hdr.frame_seq);
+            }
             return Some(CompletedVideo {
                 au: partial.buf,
                 recovered_shards: 0,
@@ -298,6 +320,9 @@ impl FecVideoReassembler {
             if reconstruct_frame(&mut self.fec, &mut self.pad_buf, &mut partial) {
                 let recovered = partial.data_count - partial.data_received;
                 self.completed.insert(hdr.frame_seq);
+                if partial.is_key {
+                    self.drop_older_partials(hdr.frame_seq);
+                }
                 return Some(CompletedVideo {
                     au: partial.buf,
                     recovered_shards: recovered,
@@ -310,13 +335,29 @@ impl FecVideoReassembler {
         None
     }
 
+    fn drop_older_partials(&mut self, key_seq: u32) {
+        self.partials.retain(|&seq, _| {
+            let behind = key_seq.wrapping_sub(seq);
+            behind == 0 || behind >= 10_000
+        });
+    }
+
     /// Drops incomplete frames more than `max_behind` sequence numbers behind `max_seq`
     /// (wrapping-safe) and returns how many frames were lost.
+    ///
+    /// Multi-packet keyframes get extra slack (`max_behind.max(6)`) so smaller subsequent
+    /// P-frames overtaking trailing RS-SIMD parity shards over Wi-Fi do not discard an
+    /// in-progress IDR right before FEC reconstruction finishes.
     pub fn prune_older_than_seq(&mut self, max_seq: u32, max_behind: u32) -> usize {
         let before = self.partials.len();
-        self.partials.retain(|&seq, _| {
+        self.partials.retain(|&seq, p| {
             let behind = max_seq.wrapping_sub(seq);
-            behind <= max_behind || behind >= 10_000
+            let limit = if p.is_key {
+                max_behind.max(6)
+            } else {
+                max_behind
+            };
+            behind <= limit || behind >= 10_000
         });
         before.saturating_sub(self.partials.len())
     }
@@ -545,7 +586,8 @@ mod tests {
         }
         assert_eq!(asm.pending_len(), 1);
 
-        // Next frames wrap across u32::MAX -> 0 -> 1 -> 2 and prune the lost frame cleanly.
+        // Next frames wrap across u32::MAX -> 0 -> 1 -> 2; completing newer keyframe 2 also
+        // retires obsolete older incomplete frames immediately.
         let au2: Vec<u8> = (0..12_000).map(|i| ((i * 37) & 0xff) as u8).collect();
         let packets2 = make_packets(&mut enc_fec, 2, &au2, shard_len, 2);
         let mut got = None;
@@ -560,8 +602,42 @@ mod tests {
         let res = got.expect("frame 2 recovers 2 dropped shards");
         assert_eq!(res.recovered_shards, 2);
         assert_eq!(res.au, au2);
-        assert_eq!(asm.prune_older_than_seq(2, 2), 1);
         assert_eq!(asm.pending_len(), 0);
+    }
+
+    #[test]
+    fn in_progress_idr_survives_overtaking_pframes_until_fec_parity_arrives() {
+        let mut enc_fec = Fec::new();
+        let mut asm = FecVideoReassembler::new();
+        let shard_len = 1316;
+        let idr_au: Vec<u8> = (0..64_000).map(|i| ((i * 23 + 7) & 0xff) as u8).collect();
+        let idr_pkts = make_packets(&mut enc_fec, 10, &idr_au, shard_len, 4);
+        let data_count = idr_au.len().div_ceil(shard_len);
+
+        // Deliver all IDR data shards except #0 and #3 (still waiting on trailing parity shards).
+        for (i, (hdr, payload)) in idr_pkts[..data_count].iter().enumerate() {
+            if i == 0 || i == 3 {
+                continue;
+            }
+            assert!(asm.push(hdr, payload).is_none());
+        }
+        assert_eq!(asm.pending_len(), 1);
+
+        // 3 tiny subsequent P-frames (seq 11, 12, 13) overtake the IDR's parity shards over Wi-Fi.
+        // Pruning with max_behind = 2 MUST keep the in-progress IDR alive!
+        assert_eq!(asm.prune_older_than_seq(13, 2), 0);
+        assert_eq!(asm.pending_len(), 1);
+
+        // Trailing IDR parity shards arrive and reconstruct the IDR in 0 RTT.
+        let mut recovered = None;
+        for (hdr, payload) in &idr_pkts[data_count..] {
+            if let Some(res) = asm.push(hdr, payload) {
+                recovered = Some(res);
+            }
+        }
+        let res = recovered.expect("IDR must survive 3 overtaking P-frames and finish RS-FEC");
+        assert_eq!(res.recovered_shards, 2);
+        assert_eq!(res.au, idr_au);
     }
 
     #[test]

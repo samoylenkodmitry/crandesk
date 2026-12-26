@@ -40,6 +40,29 @@ pub mod video_flags {
     /// Datagram carries a Reed-Solomon SIMD FEC parity shard (`frag_index` in `0..parity_count`,
     /// `frag_offset` holds the uniform even `shard_len`).
     pub const FEC_PARITY: u8 = 1 << 4;
+    /// Top 3 bits (`5..=7`) carry a rolling `1..=7` region generation tag (`0` = legacy/unset)
+    /// so viewers synchronize GPU zoom-preview handoff on the exact VSync frame presenting the
+    /// host's newly cropped stream (backward compatible with older peers that ignore high bits).
+    pub const REGION_TAG_SHIFT: u8 = 5;
+    pub const REGION_TAG_MASK: u8 = 0b111 << REGION_TAG_SHIFT;
+
+    /// Advances a rolling `1..=7` region tag (never returning `0`, which marks legacy hosts).
+    pub const fn next_region_tag(tag: u8) -> u8 {
+        match tag & 0x07 {
+            1..=6 => (tag & 0x07) + 1,
+            _ => 1,
+        }
+    }
+
+    /// Encodes a `0..=7` region tag into the high 3 bits of `VideoHeader::flags`.
+    pub const fn pack_region_tag(tag: u8) -> u8 {
+        (tag & 0x07) << REGION_TAG_SHIFT
+    }
+
+    /// Extracts the `0..=7` region tag from `VideoHeader::flags` (`0` = legacy/unset).
+    pub const fn unpack_region_tag(flags: u8) -> u8 {
+        (flags & REGION_TAG_MASK) >> REGION_TAG_SHIFT
+    }
 }
 
 /// Sentinel value for `Feedback::lost_packets` requesting a hard IDR (VPS/SPS/PPS reset)
@@ -327,5 +350,33 @@ impl Feedback {
             lost_packets: u16::from_le_bytes([buf[2], buf[3]]),
             last_complete_frame: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_tag_cycles_1_through_7_and_preserves_video_flags() {
+        let mut tag = 1u8;
+        let mut seen = Vec::new();
+        for _ in 0..14 {
+            seen.push(tag);
+            tag = video_flags::next_region_tag(tag);
+        }
+        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(video_flags::next_region_tag(0), 1);
+
+        let lower = video_flags::KEYFRAME
+            | video_flags::CURSOR_BAKED
+            | video_flags::LTR_FRAME
+            | video_flags::LTR_REFRESH
+            | video_flags::FEC_PARITY;
+        for t in 0u8..=7 {
+            let flags = lower | video_flags::pack_region_tag(t);
+            assert_eq!(video_flags::unpack_region_tag(flags), t);
+            assert_eq!(flags & !video_flags::REGION_TAG_MASK, lower);
+        }
     }
 }

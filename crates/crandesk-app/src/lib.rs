@@ -400,6 +400,7 @@ impl DeskUiHost for AppController {
             display_size: sh.display_size,
             cursor_disp: sh.cursor_disp,
             region: sh.region,
+            stream_region: sh.stream_region,
             stats: sh.stats,
             status_line: sh.status_line.clone(),
             show_hud: true,
@@ -442,6 +443,16 @@ impl DeskUiHost for AppController {
             return None;
         }
         sh.video_frames.clone()
+    }
+
+    fn on_video_frame_presented(
+        &self,
+        metadata: u64,
+        _width: u32,
+        _height: u32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let tag = ((metadata >> 32) & 0xFF) as u8;
+        self.shared.lock().note_presented_region_tag(tag)
     }
 
     fn on_refresh_peers(&self) {

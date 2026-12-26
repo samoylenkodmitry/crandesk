@@ -47,7 +47,16 @@ pub struct ViewerShared {
     pub active_codec: CodecMode,
     pub frame_size: (u32, u32),
     pub display_size: (u32, u32),
+    /// Desired / requested normalized region of interest (used for HUD and cursor mapping).
     pub region: (f32, f32, f32, f32),
+    /// Region of interest of the video frame CURRENTLY presented on the GPU (updated only when
+    /// the host's matching region-tagged frame actually arrives/presents — never overwritten
+    /// prematurely by `set_region`, preventing zoom snap-back).
+    pub stream_region: (f32, f32, f32, f32),
+    /// Rolling `1..=7` map from wire `region_tag` -> requested normalized region.
+    pub region_tags: [(f32, f32, f32, f32); 8],
+    pub last_sent_region_tag: u8,
+    pub presented_region_tag: u8,
     pub stats: LatencySnapshot,
     pub status_line: String,
     pub latest_frame: FrameBuffer,
@@ -69,10 +78,34 @@ impl ViewerShared {
     pub fn bump_ui(&mut self) {
         self.ui_epoch = self.ui_epoch.wrapping_add(1).max(1);
     }
+
+    /// Records that a video frame stamped with `region_tag` (`1..=7`, `0` = legacy host) just
+    /// presented on screen, promoting `stream_region` to the matching requested crop.
+    pub fn note_presented_region_tag(&mut self, tag: u8) -> Option<(f32, f32, f32, f32)> {
+        let t = tag & 0x07;
+        if t == 0 {
+            return None;
+        }
+        let reg = self.region_tags[t as usize];
+        self.stream_region = reg;
+        self.presented_region_tag = t;
+        Some(reg)
+    }
+
+    /// Resets region-tag tracking for a fresh session at full-screen `(0, 0, 1, 1)`.
+    pub fn reset_region_tracking(&mut self) {
+        let full = (0.0, 0.0, 1.0, 1.0);
+        self.region = full;
+        self.stream_region = full;
+        self.region_tags = [full; 8];
+        self.last_sent_region_tag = 1;
+        self.presented_region_tag = 1;
+    }
 }
 
 impl Default for ViewerShared {
     fn default() -> Self {
+        let full = (0.0, 0.0, 1.0, 1.0);
         Self {
             connected_name: None,
             active_path: None,
@@ -80,7 +113,11 @@ impl Default for ViewerShared {
             active_codec: CodecMode::Auto,
             frame_size: (1920, 1080),
             display_size: (1920, 1080),
-            region: (0.0, 0.0, 1.0, 1.0),
+            region: full,
+            stream_region: full,
+            region_tags: [full; 8],
+            last_sent_region_tag: 1,
+            presented_region_tag: 1,
             stats: LatencySnapshot::default(),
             status_line: String::new(),
             latest_frame: FrameBuffer::new(1, 1, false),
@@ -235,7 +272,7 @@ impl ViewerSession {
             sh.active_codec = preferred_codec;
             sh.frame_size = disp_size;
             sh.display_size = disp_size;
-            sh.region = (0.0, 0.0, 1.0, 1.0);
+            sh.reset_region_tracking();
             sh.status_line.clear();
             sh.bump_ui();
         }
@@ -258,6 +295,7 @@ impl ViewerSession {
             height: u32,
             is_key: bool,
             is_ltr_refresh: bool,
+            region_tag: u8,
             au: Vec<u8>,
             frame_seq: u32,
             ack_input_seq: u32,
@@ -282,6 +320,8 @@ impl ViewerSession {
                 let mut pbuf = PacketBuf::new();
                 let mut last_fb = Instant::now();
                 let mut need_idr = false;
+                let mut need_full_idr = false;
+                let mut last_seen_seq = 0u32;
                 let mut last_dec_dropped = 0u64;
                 let mut last_dec_decoded = 0u64;
                 let mut consec_dec_drops = 0u64;
@@ -290,7 +330,28 @@ impl ViewerSession {
                     if queued.is_empty() {
                         match vdec_rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(j) => queued.push_back(j),
-                            Err(_) => continue,
+                            Err(_) => {
+                                // Keep retrying hard IDR recovery while decoder is stalled waiting
+                                // for a keyframe (prevents permanent freeze if one Feedback/IDR is
+                                // lost over Wi-Fi on a static desktop).
+                                if (need_idr || need_full_idr)
+                                    && last_fb.elapsed() > Duration::from_millis(220)
+                                {
+                                    let fb = Feedback {
+                                        last_complete_frame: last_seen_seq,
+                                        request_keyframe: true,
+                                        lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                                    };
+                                    let mut raw = [0u8; FEEDBACK_LEN];
+                                    fb.encode(&mut raw);
+                                    if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                        let _ =
+                                            vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
+                                    }
+                                    last_fb = Instant::now();
+                                }
+                                continue;
+                            }
                         }
                     }
                     // Drain any extra queued frames in strict FIFO order; if a newer IDR is already
@@ -308,27 +369,37 @@ impl ViewerSession {
                     let Some(job) = queued.pop_front() else {
                         continue;
                     };
+                    last_seen_seq = job.frame_seq;
+                    if need_full_idr && !job.is_key {
+                        continue;
+                    }
                     if need_idr && !job.is_key && !job.is_ltr_refresh {
                         continue;
                     }
-                    if job.is_key || job.is_ltr_refresh {
+                    if job.is_key {
+                        need_idr = false;
+                        need_full_idr = false;
+                        consec_dec_drops = 0;
+                    } else if job.is_ltr_refresh && !need_full_idr {
                         need_idr = false;
                         consec_dec_drops = 0;
                     }
                     let au_len = job.au.len();
                     let t_dec0 = now_ns();
+                    let frame_meta = ((job.region_tag as u64) << 32) | (job.frame_seq as u64);
                     let maybe_new_queue = match vdec.submit(
                         job.codec,
                         job.width,
                         job.height,
                         job.is_key,
                         &job.au,
-                        job.frame_seq as u64,
+                        frame_meta,
                     ) {
                         Ok(q) => q,
                         Err(e) => {
                             log::warn!("hardware video decode error: {e}");
                             need_idr = true;
+                            need_full_idr = true;
                             if last_fb.elapsed() > Duration::from_millis(100) {
                                 let fb = Feedback {
                                     last_complete_frame: job.frame_seq,
@@ -363,6 +434,7 @@ impl ViewerSession {
                             // increment `dropped` without failing `submit()`: self-heal with an IDR.
                             if consec_dec_drops >= 3 && last_fb.elapsed() > Duration::from_millis(150) {
                                 need_idr = true;
+                                need_full_idr = true;
                                 consec_dec_drops = 0;
                                 let fb = Feedback {
                                     last_complete_frame: job.frame_seq,
@@ -471,6 +543,7 @@ impl ViewerSession {
                 let mut max_video_seq = 0u32;
                 let mut last_complete_seq = 0u32;
                 let mut any_frame_received = false;
+                let mut awaiting_recovery = false;
                 ready_udp.store(true, Ordering::Release);
 
                 while !stop_rx.load(Ordering::Acquire) {
@@ -557,6 +630,9 @@ impl ViewerSession {
                                                 any_frame_received = true;
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
+                                                if hdr.flags & tile_flags::KEYFRAME != 0 {
+                                                    sh.stream_region = sh.region;
+                                                }
                                                 if hdr.flags & tile_flags::FRAME_END != 0 {
                                                     sh.frame_gen += 1;
                                                     sh.bump_ui();
@@ -631,6 +707,7 @@ impl ViewerSession {
                                         let is_ltr = hdr.flags & video_flags::LTR_FRAME != 0;
                                         let is_ltr_refresh =
                                             hdr.flags & video_flags::LTR_REFRESH != 0;
+                                        let region_tag = video_flags::unpack_region_tag(hdr.flags);
                                         if hdr.frame_seq.wrapping_sub(max_video_seq) < 10_000 {
                                             max_video_seq = hdr.frame_seq;
                                         }
@@ -676,6 +753,7 @@ impl ViewerSession {
                                                 height: hdr.height as u32,
                                                 is_key,
                                                 is_ltr_refresh,
+                                                region_tag,
                                                 au: done.au,
                                                 frame_seq: hdr.frame_seq,
                                                 ack_input_seq: hdr.ack_input_seq,
@@ -690,8 +768,12 @@ impl ViewerSession {
                                                 &mut ready_jobs,
                                             ) {
                                                 trigger_recovery = true;
+                                                awaiting_recovery = true;
                                             }
                                             for ready in ready_jobs.drain(..) {
+                                                if ready.is_key || ready.is_ltr_refresh {
+                                                    awaiting_recovery = false;
+                                                }
                                                 let _ = vdec_tx.send(ready);
                                             }
                                         }
@@ -702,6 +784,7 @@ impl ViewerSession {
                                         if lost > 0 {
                                             hist_rx.lock().record_dropped(lost as u64);
                                             video_gate.on_lost_incomplete();
+                                            awaiting_recovery = true;
                                             trigger_recovery = true;
                                         }
                                         if trigger_recovery
@@ -737,24 +820,30 @@ impl ViewerSession {
                             //     subsequent frame arriving and request a clean recovery IDR.
                             // (b) If no first frame arrived within 250 ms of connecting, ask
                             //     the host to retransmit its cached IDR immediately.
+                            // (c) While `awaiting_recovery` is active (e.g. a recovery Feedback
+                            //     or IDR was dropped over Wi-Fi), keep retrying every 220 ms so
+                            //     the viewer can NEVER permanently freeze on a static desktop.
                             let expired = video_asm.prune_expired(Duration::from_millis(150));
                             let stalled_startup = !any_frame_received
                                 && connected_at.elapsed() > Duration::from_millis(250);
                             if expired > 0 {
                                 hist_rx.lock().record_dropped(expired as u64);
                                 video_gate.on_lost_incomplete();
+                                awaiting_recovery = true;
                             }
-                            if (expired > 0 || stalled_startup)
-                                && last_fb.elapsed() > Duration::from_millis(250)
+                            if (expired > 0 || stalled_startup || awaiting_recovery)
+                                && last_fb.elapsed() > Duration::from_millis(220)
                             {
                                 let fb = Feedback {
                                     last_complete_frame: last_complete_seq,
                                     request_keyframe: true,
-                                    lost_packets: if expired > 0 {
+                                    lost_packets: if stalled_startup
+                                        || (awaiting_recovery && expired == 0)
+                                    {
+                                        FEEDBACK_FORCE_IDR_SENTINEL
+                                    } else {
                                         (expired as u16)
                                             .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1)
-                                    } else {
-                                        FEEDBACK_FORCE_IDR_SENTINEL
                                     },
                                 };
                                 let mut raw = [0u8; FEEDBACK_LEN];
@@ -1060,6 +1149,11 @@ impl ViewerSession {
             {
                 return;
             }
+            let next_tag = video_flags::next_region_tag(sh.last_sent_region_tag);
+            sh.last_sent_region_tag = next_tag;
+            sh.region_tags[next_tag as usize] = (x, y, w, h);
+            // Update requested `region` only — keep `stream_region` on the actually presented
+            // GPU frame's crop until the host's matching `next_tag` frame presents on screen!
             sh.region = (x, y, w, h);
             sh.bump_ui();
         }
@@ -1157,5 +1251,36 @@ mod tests {
         assert!(!gate.on_complete(8, true, 8, &mut out));
         assert!(!gate.on_complete(9, false, 9, &mut out));
         assert_eq!(out, vec![8, 9]);
+    }
+
+    #[test]
+    fn region_tag_handoff_holds_stream_region_until_matching_frame_presents() {
+        use super::ViewerShared;
+        use crandesk_proto::wire::video_flags;
+
+        let mut sh = ViewerShared::default();
+        assert_eq!(sh.region, (0.0, 0.0, 1.0, 1.0));
+        assert_eq!(sh.stream_region, (0.0, 0.0, 1.0, 1.0));
+
+        // Simulate SetRegion(target) from UI: requested region updates immediately, while
+        // `stream_region` MUST remain at full-screen (preventing snap-back to 1.0x).
+        let target = (0.25, 0.25, 0.5, 0.5);
+        let tag2 = video_flags::next_region_tag(sh.last_sent_region_tag);
+        sh.last_sent_region_tag = tag2;
+        sh.region_tags[tag2 as usize] = target;
+        sh.region = target;
+        assert_eq!(sh.stream_region, (0.0, 0.0, 1.0, 1.0));
+
+        // While stale pre-zoom tag 1 frames present, `stream_region` stays at full-screen.
+        assert_eq!(sh.note_presented_region_tag(1), Some((0.0, 0.0, 1.0, 1.0)));
+        assert_eq!(sh.stream_region, (0.0, 0.0, 1.0, 1.0));
+
+        // Legacy host (tag 0) returns None without clobbering `stream_region`.
+        assert_eq!(sh.note_presented_region_tag(0), None);
+        assert_eq!(sh.stream_region, (0.0, 0.0, 1.0, 1.0));
+
+        // On the exact VSync tag 2 presents, `stream_region` promotes atomically to `target`.
+        assert_eq!(sh.note_presented_region_tag(tag2), Some(target));
+        assert_eq!(sh.stream_region, target);
     }
 }

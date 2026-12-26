@@ -47,7 +47,9 @@ impl LowLatencyDecoder {
         let mut new_frames = None;
         if self.active != Some((codec, width, height)) {
             if !is_keyframe {
-                return Ok(None);
+                return Err(format!(
+                    "stream format/size change to {codec:?} {width}x{height} requires keyframe"
+                ));
             }
             // Release the existing hardware decoder BEFORE opening the new one.
             // Mobile OMX hardware VPUs (e.g. Qualcomm Snapdragon 4K HEVC) reject a second
@@ -103,5 +105,19 @@ impl LowLatencyDecoder {
     /// Snapshot of real hardware decode timings and drop counters from Cranpose's decoder.
     pub fn stats(&self) -> Option<DecoderStats> {
         self.frames.as_ref().map(DecodedFrames::stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_rejects_non_keyframe_on_format_or_size_change() {
+        let mut dec = LowLatencyDecoder::new();
+        match dec.submit(WireVideoCodec::Hevc, 1920, 1080, false, &[0, 0, 0, 1, 2], 1) {
+            Err(err) => assert!(err.contains("requires keyframe"), "unexpected err: {err}"),
+            Ok(_) => panic!("non-keyframe on uninitialized/resized decoder must signal recovery"),
+        }
     }
 }
