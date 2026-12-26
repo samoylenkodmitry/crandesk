@@ -74,6 +74,8 @@ pub struct DeskUiState {
     pub show_hud: bool,
     pub safe_top_dp: f32,
     pub using_hw_video: bool,
+    pub autostart_supported: bool,
+    pub autostart_enabled: bool,
 }
 
 /// Platform adapter backing [`CranDeskApp`].
@@ -105,6 +107,7 @@ pub trait DeskUiHost {
     fn on_connect(&self, endpoint: String);
     fn on_disconnect(&self);
     fn on_toggle_host(&self);
+    fn on_toggle_autostart(&self) {}
     fn on_set_codec(&self, codec: CodecMode);
     fn on_request_keyframe(&self);
     fn on_set_region(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
@@ -968,6 +971,8 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                     let name = state.self_name.clone();
                     let running = state.host_running;
                     let port = state.host_port;
+                    let autostart_supported = state.autostart_supported;
+                    let autostart_enabled = state.autostart_enabled;
                     move || {
                         Column(
                             Modifier::empty().weight(1.0),
@@ -1018,6 +1023,36 @@ fn LobbyScreen(host: DeskHostHandle, state: DeskUiState, manual_addr: TextFieldS
                                             );
                                         },
                                     );
+                                    if autostart_supported {
+                                        let auto_label = if autostart_enabled {
+                                            "Autostart: ON"
+                                        } else {
+                                            "Autostart: OFF"
+                                        };
+                                        let auto_col = if autostart_enabled {
+                                            accent
+                                        } else {
+                                            button_bg
+                                        };
+                                        Box(
+                                            Modifier::empty()
+                                                .background(auto_col)
+                                                .rounded_corners(8.0)
+                                                .padding_symmetric(12.0, 8.0)
+                                                .clickable({
+                                                    let h = host.clone();
+                                                    move |_pt| h.0.on_toggle_autostart()
+                                                }),
+                                            BoxSpec::new().content_alignment(Alignment::CENTER),
+                                            move || {
+                                                Text(
+                                                    auto_label,
+                                                    Modifier::empty(),
+                                                    text_style(12.0, Color::WHITE, autostart_enabled),
+                                                );
+                                            },
+                                        );
+                                    }
                                     Box(
                                         Modifier::empty()
                                             .background(button_bg)

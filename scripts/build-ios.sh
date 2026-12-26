@@ -52,6 +52,17 @@ install_name_tool -add_rpath /usr/lib/swift "$APP/$APP_NAME" 2>/dev/null || true
 install_name_tool -add_rpath @executable_path/Frameworks "$APP/$APP_NAME" 2>/dev/null || true
 cp "$ROOT/ios/Info.plist" "$APP/Info.plist"
 
+if [ -d "$ROOT/ios/Assets.xcassets" ] && command -v xcrun >/dev/null 2>&1; then
+  TMP_ICON_PLIST="$(mktemp)"
+  xcrun actool "$ROOT/ios/Assets.xcassets" \
+    --compile "$APP" \
+    --platform "$SDK" \
+    --minimum-deployment-target 15.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist "$TMP_ICON_PLIST" >&2
+  rm -f "$TMP_ICON_PLIST"
+fi
+
 SDK_PATH="$(xcrun --sdk "$SDK" --show-sdk-path)"
 xcrun --sdk "$SDK" swiftc \
   $SWIFT_OPT \

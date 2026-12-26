@@ -1,16 +1,17 @@
 //! CranDesk CLI & desktop entrypoint:
-//!   crandesk                                       # GUI lobby + viewer
+//!   crandesk                                       # GUI lobby + persistent tray icon
+//!   crandesk --tray                                # Start hidden in persistent tray with sharing active
+//!   crandesk --share                               # Open GUI window with sharing active
 //!   crandesk --connect <ip[:port]>                 # Open GUI viewer connected to host
 //!   crandesk --host [--synthetic] [--port 9970]    # Run headless host daemon
 //!   crandesk --bench <ip[:port]> [--seconds 3]     # Measure real RTT/Enc/Wire/Dec/E2E p50/p95/p99
 
-use crandesk_app::{AppController, CranDeskRoot, client};
+use crandesk_app::client;
 use crandesk_core::{default_config_dir, load_or_create_identity, TrustStore};
 use crandesk_host::server::{HostConfig, start_host};
 use crandesk_proto::DEFAULT_PORT;
 use crandesk_proto::message::{CodecMode, InputAction};
 use parking_lot::Mutex;
-use crandesk_ui::DeskHostHandle;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let mut host_mode = false;
+    let mut tray_mode = false;
+    let mut share_on_start = false;
     let mut synthetic = false;
     let mut auto_trust = false;
     let mut port = DEFAULT_PORT;
@@ -35,6 +38,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--host" => host_mode = true,
+            "--tray" => {
+                tray_mode = true;
+                share_on_start = true;
+            }
+            "--share" => share_on_start = true,
             "--synthetic" => synthetic = true,
             "--auto-trust" => auto_trust = true,
             "--port" => {
@@ -117,13 +125,13 @@ fn main() {
 
     #[cfg(feature = "desktop")]
     {
-        let ctrl = DeskHostHandle(std::rc::Rc::new(AppController::new(connect_ep, false)));
-        cranpose::AppLauncher::new()
-            .with_title("CranDesk")
-            .with_size(1280, 760)
-            .run(move || {
-                CranDeskRoot(ctrl.clone());
-            });
+        if !tray_mode
+            && crandesk_app::desktop_shell::try_activate_existing_instance(connect_ep.as_deref())
+        {
+            return;
+        }
+        let start_visible = !tray_mode || connect_ep.is_some();
+        crandesk_app::desktop_shell::run(connect_ep, start_visible, share_on_start);
     }
 }
 
