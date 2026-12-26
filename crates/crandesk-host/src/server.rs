@@ -8,23 +8,24 @@ use crandesk_core::{
     write_pending_approval,
 };
 use crandesk_proto::{
-    Identity, MAGIC, MAX_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
+    Identity, MAGIC, MAX_LAN_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
     discovery::{Answer, Query, local_candidates},
-    fingerprint, format_code,
+    fingerprint, format_code, max_udp_payload_for,
     message::{CodecMode, ControlMsg, WireVideoCodec},
     now_ns,
     secure,
     session::{host_handshake, tune_udp},
     wire::{
-        CURSOR_POS_LEN, Feedback, KIND_FEEDBACK, KIND_INPUT, KIND_PROBE, PROBE_ACK_LEN, Probe,
-        ProbeAck, VIDEO_HEADER_LEN, VideoHeader, decode_input_datagram, video_flags,
+        CURSOR_POS_LEN, FEEDBACK_FORCE_IDR_SENTINEL, Feedback, KIND_FEEDBACK, KIND_INPUT,
+        KIND_PROBE, PROBE_ACK_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN, VideoHeader,
+        decode_input_datagram, video_flags,
     },
 };
 use cranvr_proto::wire::PacketBuf;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -432,7 +433,10 @@ fn serve_session(
     let trust_for_input = cfg.trust_store.clone();
     let auto_trust_flag = cfg.auto_trust;
 
-    let force_key = Arc::new(AtomicBool::new(true));
+    const RECOVERY_NONE: u8 = 0;
+    const RECOVERY_LTR: u8 = 1;
+    const RECOVERY_IDR: u8 = 2;
+    let recovery_req = Arc::new(AtomicU8::new(RECOVERY_IDR));
     let last_input_seq = Arc::new(AtomicU32::new(0));
     let peer_udp = Arc::new(Mutex::new(None::<SocketAddr>));
     let pref_state = Arc::new(Mutex::new((
@@ -446,29 +450,83 @@ fn serve_session(
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
     let region_state = Arc::new(Mutex::new(None::<(f32, f32, f32, f32)>));
+    let viewport_state = Arc::new(Mutex::new(None::<(u32, u32)>));
     let pending_paste = Arc::new(AtomicBool::new(false));
     let reliable_inputs = Arc::new(Mutex::new(
         std::collections::VecDeque::<(u32, crandesk_proto::message::InputAction)>::new(),
     ));
+    #[cfg(target_os = "macos")]
+    let ltr_tracker = Arc::new(Mutex::new(crate::LtrTracker::default()));
+
+    // Dedicated input injection queue & thread so OS event posting (`CGEventPost` / `XTest`)
+    // NEVER blocks `crandesk-host-udp` from replying to RTT probes or processing feedback ACKs!
+    #[derive(Default)]
+    struct InputQueue {
+        discrete: std::collections::VecDeque<crandesk_proto::message::InputAction>,
+        latest_move: Option<crandesk_proto::message::InputAction>,
+    }
+    let input_queue = Arc::new((Mutex::new(InputQueue::default()), Condvar::new()));
+    let enqueue_input = |q_pair: &(Mutex<InputQueue>, Condvar),
+                         action: crandesk_proto::message::InputAction| {
+        let mut q = q_pair.0.lock();
+        if matches!(action, crandesk_proto::message::InputAction::PointerMoveAbs { .. }) {
+            q.latest_move = Some(action);
+        } else {
+            // Flush any latest pointer position before a discrete click/key so ordering stays exact.
+            if let Some(mv) = q.latest_move.take() {
+                q.discrete.push_back(mv);
+            }
+            if q.discrete.len() < 256 {
+                q.discrete.push_back(action);
+            }
+        }
+        q_pair.1.notify_one();
+    };
+    let in_q_worker = input_queue.clone();
+    let in_disp_worker = display_state.clone();
+    let in_done_worker = session_done.clone();
+    let in_stop_worker = stop.clone();
+    let input_thread = thread::Builder::new()
+        .name("crandesk-host-input".into())
+        .spawn(move || {
+            let (lock, cv) = &*in_q_worker;
+            while !in_done_worker.load(Ordering::Acquire) && !in_stop_worker.load(Ordering::Acquire)
+            {
+                let action = {
+                    let mut q = lock.lock();
+                    if q.discrete.is_empty() && q.latest_move.is_none() {
+                        let _ = cv.wait_for(&mut q, Duration::from_millis(20));
+                    }
+                    q.discrete.pop_front().or_else(|| q.latest_move.take())
+                };
+                if let Some(act) = action {
+                    let disp = in_disp_worker.lock().clone();
+                    injector.inject(&act, &disp);
+                }
+            }
+        })
+        .map_err(|e| format!("spawn input: {e}"))?;
 
     let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
     let udp_tx = Arc::new(sess.udp_tx);
     let mut udp_rx = sess.udp_rx;
 
-    // Thread 1: UDP receive loop (probes, ultra-low-latency input, feedback).
+    // Thread 1: UDP receive loop (ultra-low-latency probes, input dispatch, feedback/LTR ACKs).
     let udp_rx_sock = udp.clone();
     let udp_tx_ack = udp_tx.clone();
     let peer_udp_rx = peer_udp.clone();
     let done_udp = session_done.clone();
     let stop_udp = stop.clone();
-    let force_key_udp = force_key.clone();
+    let recovery_udp = recovery_req.clone();
     let last_seq_udp = last_input_seq.clone();
-    let disp_udp = display_state.clone();
     let ctrl_allow_udp = control_allowed.clone();
     let last_check_udp = last_trust_check.clone();
     let trust_udp = trust_for_input.clone();
     let paste_udp = pending_paste.clone();
     let reliable_udp = reliable_inputs.clone();
+    let in_q_udp = input_queue.clone();
+    #[cfg(target_os = "macos")]
+    let ltr_udp = ltr_tracker.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let udp_thread = thread::Builder::new()
@@ -502,11 +560,10 @@ fn serve_session(
                         }
                     };
                     if !drained.is_empty() {
-                        let disp = disp_udp.lock().clone();
                         for (seq, action) in drained {
                             if mark_if_new(seq) {
                                 last_seq_udp.fetch_max(seq, Ordering::AcqRel);
-                                injector.inject(&action, &disp);
+                                enqueue_input(&in_q_udp, action);
                             }
                         }
                     }
@@ -514,27 +571,26 @@ fn serve_session(
                 if paste_udp.swap(false, Ordering::AcqRel)
                     && ctrl_allow_udp.load(Ordering::Acquire)
                 {
-                    let disp = disp_udp.lock().clone();
                     let mod_flag = if cfg!(target_os = "macos") {
                         crandesk_proto::message::mods::META
                     } else {
                         crandesk_proto::message::mods::CTRL
                     };
-                    injector.inject(
-                        &crandesk_proto::message::InputAction::Key {
+                    enqueue_input(
+                        &in_q_udp,
+                        crandesk_proto::message::InputAction::Key {
                             key: crandesk_proto::message::Key::Char(b'v'),
                             pressed: true,
                             modifiers: mod_flag,
                         },
-                        &disp,
                     );
-                    injector.inject(
-                        &crandesk_proto::message::InputAction::Key {
+                    enqueue_input(
+                        &in_q_udp,
+                        crandesk_proto::message::InputAction::Key {
                             key: crandesk_proto::message::Key::Char(b'v'),
                             pressed: false,
                             modifiers: 0,
                         },
-                        &disp,
                     );
                 }
                 match udp_rx_sock.recv_from(&mut buf) {
@@ -600,17 +656,26 @@ fn serve_session(
                                 if let Some((seq, _t_in, action)) = decode_input_datagram(plain) {
                                     if mark_if_new(seq) {
                                         last_seq_udp.fetch_max(seq, Ordering::AcqRel);
-                                        let disp = disp_udp.lock().clone();
-                                        injector.inject(&action, &disp);
+                                        enqueue_input(&in_q_udp, action);
                                     }
                                 }
                             }
                             KIND_FEEDBACK => {
                                 *peer_udp_rx.lock() = Some(src);
-                                if let Some(fb) = Feedback::decode(plain)
-                                    && fb.request_keyframe
-                                {
-                                    force_key_udp.store(true, Ordering::Release);
+                                if let Some(fb) = Feedback::decode(plain) {
+                                    #[cfg(target_os = "macos")]
+                                    if fb.last_complete_frame > 0 {
+                                        ltr_udp.lock().ack_frame(fb.last_complete_frame);
+                                    }
+                                    if fb.request_keyframe {
+                                        let kind = if fb.lost_packets == FEEDBACK_FORCE_IDR_SENTINEL
+                                        {
+                                            RECOVERY_IDR
+                                        } else {
+                                            RECOVERY_LTR
+                                        };
+                                        recovery_udp.fetch_max(kind, Ordering::AcqRel);
+                                    }
                                 }
                             }
                             _ => {}
@@ -633,11 +698,12 @@ fn serve_session(
     let done_ctrl = session_done.clone();
     let stop_ctrl = stop.clone();
     let pref_ctrl = pref_state.clone();
-    let key_ctrl = force_key.clone();
+    let recovery_ctrl = recovery_req.clone();
     let last_seq_ctrl = last_input_seq.clone();
     let trust_ctrl = trust_for_input.clone();
     let ctrl_allow_ctrl = control_allowed.clone();
     let region_ctrl = region_state.clone();
+    let viewport_ctrl = viewport_state.clone();
     let paste_ctrl = pending_paste.clone();
     let reliable_ctrl = reliable_inputs.clone();
     let ctrl_thread = thread::Builder::new()
@@ -671,15 +737,21 @@ fn serve_session(
                         bitrate_bps: br,
                     }) => {
                         *pref_ctrl.lock() = (codec, fps.clamp(1, 240), br.clamp(500_000, 120_000_000));
-                        key_ctrl.store(true, Ordering::Release);
+                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                     }
                     Ok(ControlMsg::RequestKeyFrame) => {
-                        key_ctrl.store(true, Ordering::Release);
+                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                     }
                     Ok(ControlMsg::SetRegion { x, y, w, h }) => {
                         *region_ctrl.lock() =
                             Some(crandesk_proto::message::sanitize_region(x, y, w, h));
-                        key_ctrl.store(true, Ordering::Release);
+                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
+                    }
+                    Ok(ControlMsg::ViewportSize {
+                        width_px,
+                        height_px,
+                    }) => {
+                        *viewport_ctrl.lock() = Some((width_px, height_px));
                     }
                     Ok(ControlMsg::RequestClipboard) => {
                         let t0 = Instant::now();
@@ -846,6 +918,7 @@ fn serve_session(
         pbuf: PacketBuf,
         frame_seq: u32,
         last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool)>,
+        last_idr_sent: Instant,
     }
 
     fn spin_pause(dur: Duration) {
@@ -861,6 +934,8 @@ fn serve_session(
         udp_tx: &crandesk_proto::session::DatagramTx,
         au: &[u8],
         is_key: bool,
+        is_ltr_frame: bool,
+        is_ltr_refresh: bool,
         cursor_baked: bool,
         wc: WireVideoCodec,
         width: u16,
@@ -869,12 +944,22 @@ fn serve_session(
         t_cap: u64,
         t_enc: u64,
         udp_dst: SocketAddr,
-    ) {
+    ) -> u32 {
         st.frame_seq = st.frame_seq.wrapping_add(1);
         let fseq = st.frame_seq;
-        let max_chunk = MAX_UDP_PAYLOAD - VIDEO_HEADER_LEN;
+        let max_payload = max_udp_payload_for(udp_dst.ip());
+        let max_chunk = max_payload - VIDEO_HEADER_LEN;
         let frag_count = au.len().div_ceil(max_chunk).max(1);
-        let wireless_pace = frag_count > 32 && !udp_dst.ip().is_loopback();
+        // Zero pacing for loopback and normal P-frames (<= 24 packets ~33 KB).
+        // Smooth sub-millisecond spin pacing on large multi-packet IDRs over LAN/Wi-Fi so AP TX
+        // queues and mobile kernel SO_RCVBUF (often 212 KB on Android) never tail-drop packets.
+        let pace_us: u64 = if udp_dst.ip().is_loopback() || frag_count <= 24 {
+            0
+        } else if frag_count > 72 {
+            130
+        } else {
+            75
+        };
         for idx in 0..frag_count {
             let off = idx * max_chunk;
             let end = (off + max_chunk).min(au.len());
@@ -884,6 +969,12 @@ fn serve_session(
             }
             if cursor_baked {
                 flags |= video_flags::CURSOR_BAKED;
+            }
+            if is_ltr_frame {
+                flags |= video_flags::LTR_FRAME;
+            }
+            if is_ltr_refresh {
+                flags |= video_flags::LTR_REFRESH;
             }
             let hdr = VideoHeader {
                 flags,
@@ -908,19 +999,22 @@ fn serve_session(
             if udp_tx.seal(&st.pkt, &mut st.pbuf).is_ok() {
                 let _ = udp.send_to(st.pbuf.datagram(), udp_dst);
             }
-            // Brief sub-30µs spin pace only on large multi-packet IDRs over Wi-Fi/LAN so RX
-            // ring buffers never tail-drop, without macOS thread::sleep's 300µs oversleep tax.
-            if wireless_pace && idx % 16 == 15 {
-                spin_pause(Duration::from_micros(25));
+            if pace_us > 0 && idx % 8 == 7 && idx + 1 < frag_count {
+                spin_pause(Duration::from_micros(pace_us));
             }
         }
+        if is_key {
+            st.last_idr_sent = Instant::now();
+        }
+        fseq
     }
 
     let sender_state = Arc::new(Mutex::new(VideoSenderState {
-        pkt: Vec::with_capacity(MAX_UDP_PAYLOAD),
+        pkt: Vec::with_capacity(MAX_LAN_UDP_PAYLOAD),
         pbuf: PacketBuf::new(),
         frame_seq: 0,
         last_idr: None,
+        last_idr_sent: Instant::now() - Duration::from_secs(1),
     }));
 
     let video_sink: crate::VideoOutputSink = {
@@ -929,6 +1023,8 @@ fn serve_session(
         let udp_tx_cb = udp_tx.clone();
         let peer_cb = peer_udp.clone();
         let done_cb = session_done.clone();
+        #[cfg(target_os = "macos")]
+        let ltr_cb = ltr_tracker.clone();
         Arc::new(move |unit: crate::EncodedVideoUnit| {
             if done_cb.load(Ordering::Acquire) {
                 return;
@@ -937,12 +1033,14 @@ fn serve_session(
                 return;
             };
             let mut st = st_arc.lock();
-            send_video_au(
+            let fseq = send_video_au(
                 &mut st,
                 &udp_cb,
                 &udp_tx_cb,
                 &unit.au,
                 unit.is_key,
+                unit.ltr_token.is_some(),
+                unit.is_ltr_refresh,
                 unit.meta.cursor_baked,
                 unit.meta.codec,
                 unit.meta.width,
@@ -952,6 +1050,11 @@ fn serve_session(
                 unit.t_encode_ns,
                 udp_dst,
             );
+            #[cfg(target_os = "macos")]
+            if let Some(tok) = unit.ltr_token {
+                ltr_cb.lock().record_sent(fseq, tok);
+            }
+            let _ = fseq;
             if unit.is_key {
                 st.last_idr = Some((
                     unit.au,
@@ -987,22 +1090,31 @@ fn serve_session(
         if let Some((rx, ry, rw, rh)) = region_state.lock().take() {
             capturer.set_region(rx, ry, rw, rh);
         }
+        if let Some((vw, vh)) = viewport_state.lock().take() {
+            capturer.set_client_viewport(vw, vh);
+        }
         pref_codec = codec_mode;
         max_fps = fps;
         bitrate_bps = br;
 
         let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
             // Static desktop:
-            // (a) Immediately retransmit cached IDR if viewer asked for a keyframe.
-            if force_key.load(Ordering::Acquire) {
+            // (a) Retransmit cached IDR if viewer asked for a keyframe/recovery (debounced to
+            // avoid piling up back-to-back IDRs over Wi-Fi while one is already in flight).
+            let pending_rec = recovery_req.load(Ordering::Acquire);
+            if pending_rec != RECOVERY_NONE {
                 let mut st = sender_state.lock();
+                if st.last_idr_sent.elapsed() < Duration::from_millis(180) {
+                    recovery_req.store(RECOVERY_NONE, Ordering::Release);
+                    continue;
+                }
                 if let Some((au, w, h, wc, baked)) = st.last_idr.clone() {
-                    force_key.store(false, Ordering::Release);
+                    recovery_req.store(RECOVERY_NONE, Ordering::Release);
                     let now = now_ns();
                     let ack_seq = last_input_seq.load(Ordering::Acquire);
-                    send_video_au(
-                        &mut st, &udp, &udp_tx, &au, true, baked, wc, w, h, ack_seq, now, now,
-                        udp_dst,
+                    let _ = send_video_au(
+                        &mut st, &udp, &udp_tx, &au, true, false, false, baked, wc, w, h, ack_seq,
+                        now, now, udp_dst,
                     );
                     last_send = Instant::now();
                     continue;
@@ -1027,7 +1139,12 @@ fn serve_session(
                     ack_input_seq: last_input_seq.load(Ordering::Acquire),
                     t_capture_ns: cached.t_capture_ns,
                 };
-                let _ = venc.submit_async(cached, false, meta, &video_sink);
+                let _ = venc.submit_async(
+                    cached,
+                    crate::RecoveryRequest::None,
+                    meta,
+                    &video_sink,
+                );
             }
             continue;
         };
@@ -1035,7 +1152,13 @@ fn serve_session(
         // Respect max_fps without dropping vsync-jittered SCStream frames (60 Hz callbacks can
         // legitimately arrive 15.5 ms apart; 80% guard prevents halving 60 fps -> 30 fps).
         let min_interval = Duration::from_secs_f64(0.80 / max_fps.max(1) as f64);
-        let force = force_key.swap(false, Ordering::AcqRel);
+        let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
+        let recovery = match rec_code {
+            RECOVERY_IDR => crate::RecoveryRequest::ForceIdr,
+            RECOVERY_LTR => crate::RecoveryRequest::LtrOrIdr,
+            _ => crate::RecoveryRequest::None,
+        };
+        let force = !matches!(recovery, crate::RecoveryRequest::None);
         if !force && !frame.has_native_pb() && last_send.elapsed() < min_interval {
             continue;
         }
@@ -1112,14 +1235,20 @@ fn serve_session(
                 WireVideoCodec::H264
             };
             let (sw, sh) = frame.stream_size();
+            let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
             if video_encoder.is_none() || video_dims != (sw, sh, wc) {
+                #[cfg(target_os = "macos")]
+                let ltr_arg = Some(ltr_tracker.clone());
+                #[cfg(not(target_os = "macos"))]
+                let ltr_arg: Option<()> = None;
                 video_encoder = video_enc::open_video_encoder(
                     wc,
                     sw,
                     sh,
-                    max_fps,
+                    enc_fps,
                     bitrate_bps,
                     Some(video_sink.clone()),
+                    ltr_arg,
                 );
                 video_dims = (sw, sh, wc);
             }
@@ -1132,7 +1261,7 @@ fn serve_session(
                     ack_input_seq: ack_seq,
                     t_capture_ns: frame.t_capture_ns,
                 };
-                match venc.submit_async(&frame, force, meta, &video_sink) {
+                match venc.submit_async(&frame, recovery, meta, &video_sink) {
                     Ok(submitted) => {
                         sent_video = true;
                         if submitted {
@@ -1157,16 +1286,16 @@ fn serve_session(
                                     true,
                                 ));
                             }
-                        } else if force {
-                            // Never drop a requested keyframe on backpressure.
-                            force_key.store(true, Ordering::Release);
+                        } else if rec_code != RECOVERY_NONE {
+                            // Never drop a requested recovery on backpressure.
+                            recovery_req.fetch_max(rec_code, Ordering::AcqRel);
                         }
                     }
                     Err(e) => {
                         log::warn!("video encode failed: {e}");
                         video_encoder = None;
-                        if force {
-                            force_key.store(true, Ordering::Release);
+                        if rec_code != RECOVERY_NONE {
+                            recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                         }
                     }
                 }
@@ -1188,7 +1317,7 @@ fn serve_session(
                 ack_seq,
                 frame.t_capture_ns,
                 t_enc,
-                MAX_UDP_PAYLOAD,
+                max_udp_payload_for(udp_dst.ip()),
             );
             for pkt in pkts {
                 if let Err(e) = udp_tx.seal(&pkt, &mut st.pbuf) {
@@ -1204,8 +1333,10 @@ fn serve_session(
     }
 
     session_done.store(true, Ordering::Release);
+    input_queue.1.notify_all();
     let _ = ctrl_tx.lock().send(&ControlMsg::Bye);
     let _ = udp_thread.join();
+    let _ = input_thread.join();
     let _ = ctrl_thread.join();
     let _ = cursor_thread.join();
     Ok(())

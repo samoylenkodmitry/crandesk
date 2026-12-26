@@ -350,6 +350,9 @@ pub enum ControlMsg {
         seq: u64,
         items: Vec<(String, Vec<u8>)>,
     },
+    /// Client informs the host of its viewport pixel dimensions so zoomed crops stream at
+    /// sharp native client resolution without wasting encoder/decoder budget on oversized crops.
+    ViewportSize { width_px: u32, height_px: u32 },
 }
 
 /// Clamps a normalized region-of-interest rectangle `(x, y, w, h)` to valid bounds.

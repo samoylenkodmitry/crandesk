@@ -480,6 +480,12 @@ impl DeskUiHost for AppController {
         }
     }
 
+    fn on_viewport_size(&self, width_px: u32, height_px: u32) {
+        if let Some(ref s) = *self.session.lock() {
+            s.set_viewport_px(width_px, height_px);
+        }
+    }
+
     fn on_take_clipboard(&self) {
         if let Some(ref s) = *self.session.lock() {
             s.request_clipboard();

@@ -95,8 +95,12 @@ unsafe extern "C" {
     fn XDefaultDepth(dpy: *mut Display, screen: c_int) -> c_int;
     fn XFlush(dpy: *mut Display) -> c_int;
     fn XSync(dpy: *mut Display, discard: Bool) -> c_int;
+    fn XConnectionNumber(dpy: *mut Display) -> c_int;
+    fn XPending(dpy: *mut Display) -> c_int;
+    fn XNextEvent(dpy: *mut Display, event: *mut [u64; 24]) -> c_int;
     fn XDestroyImage(image: *mut XImage) -> c_int;
     fn XKeysymToKeycode(dpy: *mut Display, keysym: KeySym) -> KeyCode;
+    fn XkbKeycodeToKeysym(dpy: *mut Display, kc: KeyCode, group: c_int, level: c_int) -> KeySym;
     fn XQueryPointer(
         dpy: *mut Display,
         w: Window,
@@ -462,14 +466,35 @@ impl ScreenCapturer for X11Capturer {
         self.first_frame = true;
     }
 
-    fn capture(&mut self, _timeout: Duration) -> Result<Option<CapturedFrame>, String> {
+    fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String> {
         let damage_rects = if self.first_frame {
             self.first_frame = false;
             None
         } else if self.has_damage {
-            let rects = self.drain_damage();
+            let mut rects = self.drain_damage();
             if rects.as_ref().is_some_and(|r| r.is_empty()) {
-                return Ok(None);
+                // Block on the X11 socket up to `timeout` instead of busy-spinning at 100% CPU
+                // while the desktop is static, waking immediately on any XDamageNotify event.
+                unsafe {
+                    let mut pfd = libc::pollfd {
+                        fd: XConnectionNumber(self.dpy),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ms = timeout.as_millis().clamp(1, 50) as c_int;
+                    let ready = libc::poll(&mut pfd, 1, ms);
+                    if ready <= 0 {
+                        return Ok(None);
+                    }
+                    let mut ev = [0u64; 24];
+                    while XPending(self.dpy) > 0 {
+                        XNextEvent(self.dpy, &mut ev);
+                    }
+                }
+                rects = self.drain_damage();
+                if rects.as_ref().is_some_and(|r| r.is_empty()) {
+                    return Ok(None);
+                }
             }
             rects
         } else {
@@ -626,14 +651,46 @@ impl InputInjector for X11Input {
                     }
                 }
                 InputAction::Text { text } => {
-                    for ch in text.chars() {
-                        let sym = if ch.is_ascii() {
-                            ch as KeySym
-                        } else {
-                            0x0100_0000 | ch as KeySym
-                        };
-                        self.press_keysym(sym, true);
-                        self.press_keysym(sym, false);
+                    let mut chars = text.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\r' => {
+                                if chars.peek() == Some(&'\n') {
+                                    chars.next();
+                                }
+                                self.press_keysym(0xff0d, true);
+                                self.press_keysym(0xff0d, false);
+                            }
+                            '\n' => {
+                                self.press_keysym(0xff0d, true);
+                                self.press_keysym(0xff0d, false);
+                            }
+                            '\t' => {
+                                self.press_keysym(0xff09, true);
+                                self.press_keysym(0xff09, false);
+                            }
+                            other => {
+                                let sym = if other.is_ascii() {
+                                    other as KeySym
+                                } else {
+                                    0x0100_0000 | other as KeySym
+                                };
+                                let kc = XKeysymToKeycode(self.dpy, sym);
+                                if kc != 0 {
+                                    let unshifted = XkbKeycodeToKeysym(self.dpy, kc, 0, 0);
+                                    let shifted = XkbKeycodeToKeysym(self.dpy, kc, 0, 1);
+                                    let need_shift = unshifted != sym && shifted == sym;
+                                    if need_shift {
+                                        self.press_keysym(0xffe1, true);
+                                    }
+                                    XTestFakeKeyEvent(self.dpy, kc as c_uint, 1, 0);
+                                    XTestFakeKeyEvent(self.dpy, kc as c_uint, 0, 0);
+                                    if need_shift {
+                                        self.press_keysym(0xffe1, false);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

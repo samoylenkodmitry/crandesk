@@ -11,11 +11,11 @@ use crandesk_proto::{
     discovery::local_candidates,
     message::{CandidateAddr, CodecMode, ControlMsg, InputAction, PathKind},
     now_ns,
-    session::{ControlTx, DatagramTx, client_handshake, tune_udp},
+    session::{DatagramTx, client_handshake, tune_udp},
     wire::{
-        CursorPos, Feedback, FEEDBACK_LEN, KIND_CURSOR, KIND_PROBE_ACK, KIND_TILE, KIND_VIDEO,
-        PROBE_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN, VideoHeader, encode_input_datagram,
-        tile_flags,
+        CursorPos, FEEDBACK_FORCE_IDR_SENTINEL, FEEDBACK_LEN, Feedback, KIND_CURSOR,
+        KIND_PROBE_ACK, KIND_TILE, KIND_VIDEO, PROBE_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN,
+        VideoHeader, encode_input_datagram, tile_flags, video_flags,
     },
 };
 use cranvr_proto::wire::PacketBuf;
@@ -23,7 +23,8 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,8 +103,9 @@ pub struct ViewerSession {
     stop: Arc<AtomicBool>,
     udp: Arc<UdpSocket>,
     udp_tx: Arc<DatagramTx>,
-    ctrl_tx: Arc<Mutex<ControlTx>>,
+    ctrl_out: mpsc::Sender<ControlMsg>,
     active_target: Arc<Mutex<SocketAddr>>,
+    last_viewport_px: Mutex<(u32, u32)>,
     input_seq: AtomicU32,
     input_times: Arc<Mutex<HashMap<u32, u64>>>,
 }
@@ -205,10 +207,25 @@ impl ViewerSession {
         let udp = Arc::new(udp);
         let udp_tx = Arc::new(sess.udp_tx);
         let mut udp_rx = sess.udp_rx;
-        let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
         let stop = Arc::new(AtomicBool::new(false));
         let active_target = Arc::new(Mutex::new(tcp_addr));
         let input_times = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
+
+        // Dedicated non-blocking TCP writer thread so UI-thread `send_input` / `set_region`
+        // NEVER stalls waiting on Wi-Fi TCP send buffers or socket locks.
+        let (ctrl_out, ctrl_out_rx) = mpsc::channel::<ControlMsg>();
+        let mut ctrl_tx_bg = sess.ctrl_tx;
+        thread::Builder::new()
+            .name("crandesk-client-ctrl-tx".into())
+            .spawn(move || {
+                while let Ok(msg) = ctrl_out_rx.recv() {
+                    let is_bye = matches!(msg, ControlMsg::Bye);
+                    if ctrl_tx_bg.send(&msg).is_err() || is_bye {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn ctrl tx: {e}"))?;
 
         {
             let mut sh = shared.lock();
@@ -223,76 +240,16 @@ impl ViewerSession {
             sh.bump_ui();
         }
 
-        // Send initial probes immediately across ALL candidate endpoints.
+        // Send initial probes across ALL candidate endpoints (after UDP RX thread is live so
+        // ProbeAck never sits in the kernel buffer waiting for thread spawn).
         let mut selector = PathSelector::new();
         selector.add_candidates(&candidates);
         let selector = Arc::new(Mutex::new(selector));
         let clock = Arc::new(Mutex::new(ClockSync::new()));
         let hist = Arc::new(Mutex::new(LatencyHistogram::new()));
-        let bytes_counter = Arc::new(Mutex::new((Instant::now(), 0u64, 0u32)));
-
-        let send_probes = {
-            let udp = udp.clone();
-            let udp_tx = udp_tx.clone();
-            let selector = selector.clone();
-            let mut seq = 0u32;
-            move || {
-                let cands = selector.lock().candidates();
-                let mut pbuf = PacketBuf::new();
-                for (i, (addr, _kind)) in cands.into_iter().enumerate() {
-                    if !addr.is_ipv4() {
-                        continue;
-                    }
-                    seq = seq.wrapping_add(1);
-                    let probe = Probe {
-                        seq,
-                        path_tag: i as u16,
-                        t0_ns: now_ns(),
-                    };
-                    let mut raw = [0u8; PROBE_LEN];
-                    probe.encode(&mut raw);
-                    if udp_tx.seal(&raw, &mut pbuf).is_ok() {
-                        let _ = udp.send_to(pbuf.datagram(), addr);
-                    }
-                }
-            }
-        };
-
-        // Fire the first UDP probe synchronously to `tcp_addr` right away so the host locks
-        // `peer_udp` and sends the initial IDR frame in <2 ms without waiting for thread startup.
-        {
-            let mut pbuf = PacketBuf::new();
-            let probe = Probe {
-                seq: 0,
-                path_tag: 0,
-                t0_ns: now_ns(),
-            };
-            let mut raw = [0u8; PROBE_LEN];
-            probe.encode(&mut raw);
-            if udp_tx.seal(&raw, &mut pbuf).is_ok() {
-                let _ = udp.send_to(pbuf.datagram(), tcp_addr);
-            }
-        }
-
-        // Thread 1: UDP probe loop (races LAN/TB/Tailscale paths and keeps NAT/firewall open).
-        let stop_probe = stop.clone();
-        thread::Builder::new()
-            .name("crandesk-client-probe".into())
-            .spawn(move || {
-                let mut sender = send_probes;
-                let mut count = 0u32;
-                while !stop_probe.load(Ordering::Acquire) {
-                    sender();
-                    count += 1;
-                    let wait = if count < 8 {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_millis(750)
-                    };
-                    thread::sleep(wait);
-                }
-            })
-            .map_err(|e| format!("spawn probe: {e}"))?;
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let stats_win = Arc::new(Mutex::new((Instant::now(), 0u32)));
+        let udp_ready = Arc::new(AtomicBool::new(false));
 
         // Dedicated hardware video decode thread so UDP receive & RTT probes never stall.
         struct VideoJob {
@@ -300,6 +257,7 @@ impl ViewerSession {
             width: u32,
             height: u32,
             is_key: bool,
+            is_ltr_refresh: bool,
             au: Vec<u8>,
             frame_seq: u32,
             ack_input_seq: u32,
@@ -311,7 +269,8 @@ impl ViewerSession {
         let vdec_shared = shared.clone();
         let vdec_hist = hist.clone();
         let vdec_in_times = input_times.clone();
-        let vdec_bc = bytes_counter.clone();
+        let vdec_rx_bytes = rx_bytes.clone();
+        let vdec_stats_win = stats_win.clone();
         let vdec_stop = stop.clone();
         let vdec_udp = udp.clone();
         let vdec_udp_tx = udp_tx.clone();
@@ -349,10 +308,10 @@ impl ViewerSession {
                     let Some(job) = queued.pop_front() else {
                         continue;
                     };
-                    if need_idr && !job.is_key {
+                    if need_idr && !job.is_key && !job.is_ltr_refresh {
                         continue;
                     }
-                    if job.is_key {
+                    if job.is_key || job.is_ltr_refresh {
                         need_idr = false;
                         consec_dec_drops = 0;
                     }
@@ -374,7 +333,7 @@ impl ViewerSession {
                                 let fb = Feedback {
                                     last_complete_frame: job.frame_seq,
                                     request_keyframe: true,
-                                    lost_packets: 1,
+                                    lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
                                 };
                                 let mut raw = [0u8; FEEDBACK_LEN];
                                 fb.encode(&mut raw);
@@ -408,7 +367,7 @@ impl ViewerSession {
                                 let fb = Feedback {
                                     last_complete_frame: job.frame_seq,
                                     request_keyframe: true,
-                                    lost_packets: 1,
+                                    lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
                                 };
                                 let mut raw = [0u8; FEEDBACK_LEN];
                                 fb.encode(&mut raw);
@@ -440,6 +399,7 @@ impl ViewerSession {
                         .lock()
                         .remove(&job.ack_input_seq)
                         .map(|t_in| t_dec1.saturating_sub(t_in).saturating_add(hw_dec_ns))
+                        .filter(|&d| d < 500_000_000)
                         .unwrap_or(one_way + enc_ns + hw_dec_ns);
                     let mut h = vdec_hist.lock();
                     h.push_frame(
@@ -451,20 +411,25 @@ impl ViewerSession {
                         au_len,
                         job.is_key,
                     );
-                    let mut bc = vdec_bc.lock();
-                    bc.2 += 1;
-                    let secs = bc.0.elapsed().as_secs_f32();
+                    let mut win = vdec_stats_win.lock();
+                    win.1 += 1;
+                    let secs = win.0.elapsed().as_secs_f32();
                     if secs >= 0.25 || sh.stats.samples == 0 {
-                        let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
+                        let bytes = if secs >= 0.25 {
+                            vdec_rx_bytes.swap(0, Ordering::Relaxed)
+                        } else {
+                            vdec_rx_bytes.load(Ordering::Relaxed)
+                        };
+                        let fps = if secs > 0.001 { win.1 as f32 / secs } else { 0.0 };
                         let mbps = if secs > 0.001 {
-                            (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
+                            (bytes as f32 * 8.0) / (secs * 1_000_000.0)
                         } else {
                             0.0
                         };
                         sh.stats = h.snapshot(fps, mbps);
                         ui_dirty = true;
                         if secs >= 0.25 {
-                            *bc = (Instant::now(), 0, 0);
+                            *win = (Instant::now(), 0);
                         }
                     }
                     if ui_dirty {
@@ -481,6 +446,7 @@ impl ViewerSession {
             seen: Vec<u64>,
             received: u16,
             frag_count: u16,
+            created: Instant,
         }
 
         impl PartialVideo {
@@ -491,6 +457,7 @@ impl ViewerSession {
                     seen: vec![0u64; words],
                     received: 0,
                     frag_count,
+                    created: Instant::now(),
                 }
             }
 
@@ -512,7 +479,8 @@ impl ViewerSession {
             }
         }
 
-        // Thread 2: UDP media/probe/cursor receive loop.
+        // Thread 2: UDP media/probe/cursor receive loop (spawned BEFORE probes so ProbeAck
+        // experiences zero thread-startup delay on loopback/LAN!).
         let udp_r = udp.clone();
         let udp_tx_fb = udp_tx.clone();
         let stop_rx = stop.clone();
@@ -522,7 +490,9 @@ impl ViewerSession {
         let clk_rx = clock.clone();
         let hist_rx = hist.clone();
         let in_times_rx = input_times.clone();
-        let bc_rx = bytes_counter.clone();
+        let rx_bytes_udp = rx_bytes.clone();
+        let stats_win_udp = stats_win.clone();
+        let ready_udp = udp_ready.clone();
         thread::Builder::new()
             .name("crandesk-client-udp".into())
             .spawn(move || {
@@ -531,18 +501,21 @@ impl ViewerSession {
                 let mut asm = TilePacketAssembler::new();
                 let mut dec = TileDecoder::new();
                 let mut video_asm: HashMap<u32, PartialVideo> = HashMap::new();
+                let mut video_gate = VideoSequenceGate::<VideoJob>::new();
+                let mut ready_jobs: Vec<VideoJob> = Vec::with_capacity(4);
                 let mut latest_rtt_ns = 0u64;
-                let mut last_fb = Instant::now();
+                let connected_at = Instant::now();
+                let mut last_fb = Instant::now() - Duration::from_secs(1);
                 let mut max_video_seq = 0u32;
+                let mut last_complete_seq = 0u32;
+                let mut any_frame_received = false;
+                ready_udp.store(true, Ordering::Release);
 
                 while !stop_rx.load(Ordering::Acquire) {
                     match udp_r.recv_from(&mut buf) {
                         Ok((n, src)) => {
                             let t_rx = now_ns();
-                            {
-                                let mut bc = bc_rx.lock();
-                                bc.1 += n as u64;
-                            }
+                            rx_bytes_udp.fetch_add(n as u64, Ordering::Relaxed);
                             let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
                                 log::warn!("udp_rx.open failed (len={n})");
                                 continue;
@@ -619,6 +592,7 @@ impl ViewerSession {
                                                 log::warn!("tile decode err: {e:?}");
                                             }
                                             if decoded.is_ok() {
+                                                any_frame_received = true;
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
                                                 if hdr.flags & tile_flags::FRAME_END != 0 {
@@ -631,6 +605,7 @@ impl ViewerSession {
                                                         .lock()
                                                         .remove(&hdr.ack_input_seq)
                                                         .map(|t_in| t_dec1.saturating_sub(t_in))
+                                                        .filter(|&d| d < 500_000_000)
                                                         .unwrap_or_else(|| one_way + enc_ns + dec_ns);
                                                     let mut h = hist_rx.lock();
                                                     let is_key = hdr.flags & tile_flags::KEYFRAME != 0;
@@ -643,19 +618,24 @@ impl ViewerSession {
                                                         payload_len,
                                                         is_key,
                                                     );
-                                                    let mut bc = bc_rx.lock();
-                                                    bc.2 += 1;
-                                                    let secs = bc.0.elapsed().as_secs_f32();
+                                                    let mut win = stats_win_udp.lock();
+                                                    win.1 += 1;
+                                                    let secs = win.0.elapsed().as_secs_f32();
                                                     if secs >= 0.25 || sh.stats.samples == 0 {
-                                                        let fps = if secs > 0.001 { bc.2 as f32 / secs } else { 0.0 };
+                                                        let bytes = if secs >= 0.25 {
+                                                            rx_bytes_udp.swap(0, Ordering::Relaxed)
+                                                        } else {
+                                                            rx_bytes_udp.load(Ordering::Relaxed)
+                                                        };
+                                                        let fps = if secs > 0.001 { win.1 as f32 / secs } else { 0.0 };
                                                         let mbps = if secs > 0.001 {
-                                                            (bc.1 as f32 * 8.0) / (secs * 1_000_000.0)
+                                                            (bytes as f32 * 8.0) / (secs * 1_000_000.0)
                                                         } else {
                                                             0.0
                                                         };
                                                         sh.stats = h.snapshot(fps, mbps);
                                                         if secs >= 0.25 {
-                                                            *bc = (Instant::now(), 0, 0);
+                                                            *win = (Instant::now(), 0);
                                                         }
                                                     }
                                                 }
@@ -668,7 +648,7 @@ impl ViewerSession {
                                                 let fb = Feedback {
                                                     last_complete_frame: 0,
                                                     request_keyframe: true,
-                                                    lost_packets: 1,
+                                                    lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
                                                 };
                                                 let mut raw = [0u8; FEEDBACK_LEN];
                                                 fb.encode(&mut raw);
@@ -688,9 +668,10 @@ impl ViewerSession {
                                         && hdr.total_len <= 16 * 1024 * 1024
                                     {
                                         let frag = &plain[VIDEO_HEADER_LEN..];
-                                        let is_key = hdr.flags
-                                            & crandesk_proto::wire::video_flags::KEYFRAME
-                                            != 0;
+                                        let is_key = hdr.flags & video_flags::KEYFRAME != 0;
+                                        let is_ltr = hdr.flags & video_flags::LTR_FRAME != 0;
+                                        let is_ltr_refresh =
+                                            hdr.flags & video_flags::LTR_REFRESH != 0;
                                         if hdr.frame_seq > max_video_seq {
                                             max_video_seq = hdr.frame_seq;
                                         }
@@ -719,33 +700,19 @@ impl ViewerSession {
                                                 None
                                             }
                                         };
+                                        let mut trigger_recovery = false;
                                         if let Some(au) = completed_au {
-                                            let _ = vdec_tx.send(VideoJob {
-                                                codec: hdr.codec,
-                                                width: hdr.width as u32,
-                                                height: hdr.height as u32,
-                                                is_key,
-                                                au,
-                                                frame_seq: hdr.frame_seq,
-                                                ack_input_seq: hdr.ack_input_seq,
-                                                t_capture_ns: hdr.t_capture_ns,
-                                                t_encode_ns: hdr.t_encode_ns,
-                                                latest_rtt_ns,
-                                            });
-                                        }
-                                        // Fast packet-loss detection: prune any incomplete frame >= 2
-                                        // behind the newest arrived frame and immediately request recovery.
-                                        let min_keep = max_video_seq.saturating_sub(2);
-                                        let before = video_asm.len();
-                                        video_asm.retain(|&s, _| s >= min_keep);
-                                        let lost = before.saturating_sub(video_asm.len());
-                                        if lost > 0 {
-                                            hist_rx.lock().record_dropped(lost as u64);
-                                            if last_fb.elapsed() > Duration::from_millis(100) {
+                                            any_frame_received = true;
+                                            if hdr.frame_seq > last_complete_seq {
+                                                last_complete_seq = hdr.frame_seq;
+                                            }
+                                            // Immediately ACK Long-Term Reference frames so packet
+                                            // loss heals via a ~15 KB LTR P-frame instead of an IDR!
+                                            if is_ltr {
                                                 let fb = Feedback {
                                                     last_complete_frame: hdr.frame_seq,
-                                                    request_keyframe: true,
-                                                    lost_packets: lost as u16,
+                                                    request_keyframe: false,
+                                                    lost_packets: 0,
                                                 };
                                                 let mut raw = [0u8; FEEDBACK_LEN];
                                                 fb.encode(&mut raw);
@@ -753,8 +720,61 @@ impl ViewerSession {
                                                     let _ = udp_r
                                                         .send_to(pbuf.datagram(), *target_rx.lock());
                                                 }
-                                                last_fb = Instant::now();
                                             }
+                                            ready_jobs.clear();
+                                            let job = VideoJob {
+                                                codec: hdr.codec,
+                                                width: hdr.width as u32,
+                                                height: hdr.height as u32,
+                                                is_key,
+                                                is_ltr_refresh,
+                                                au,
+                                                frame_seq: hdr.frame_seq,
+                                                ack_input_seq: hdr.ack_input_seq,
+                                                t_capture_ns: hdr.t_capture_ns,
+                                                t_encode_ns: hdr.t_encode_ns,
+                                                latest_rtt_ns,
+                                            };
+                                            if video_gate.on_complete(
+                                                hdr.frame_seq,
+                                                is_key || is_ltr_refresh,
+                                                job,
+                                                &mut ready_jobs,
+                                            ) {
+                                                trigger_recovery = true;
+                                            }
+                                            for ready in ready_jobs.drain(..) {
+                                                let _ = vdec_tx.send(ready);
+                                            }
+                                        }
+                                        // Fast packet-loss detection: prune any incomplete frame >= 2
+                                        // behind the newest arrived frame and immediately gate
+                                        // orphaned P-frames until a clean recovery IDR/LTR arrives.
+                                        let min_keep = max_video_seq.saturating_sub(2);
+                                        let before = video_asm.len();
+                                        video_asm.retain(|&s, _| s >= min_keep);
+                                        let lost = before.saturating_sub(video_asm.len());
+                                        if lost > 0 {
+                                            hist_rx.lock().record_dropped(lost as u64);
+                                            video_gate.on_lost_incomplete();
+                                            trigger_recovery = true;
+                                        }
+                                        if trigger_recovery
+                                            && last_fb.elapsed() > Duration::from_millis(200)
+                                        {
+                                            let fb = Feedback {
+                                                last_complete_frame: last_complete_seq,
+                                                request_keyframe: true,
+                                                lost_packets: (lost.max(1) as u16)
+                                                    .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1),
+                                            };
+                                            let mut raw = [0u8; FEEDBACK_LEN];
+                                            fb.encode(&mut raw);
+                                            if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                                let _ = udp_r
+                                                    .send_to(pbuf.datagram(), *target_rx.lock());
+                                            }
+                                            last_fb = Instant::now();
                                         }
                                     }
                                 }
@@ -765,12 +785,121 @@ impl ViewerSession {
                             if matches!(
                                 e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
+                            ) =>
+                        {
+                            // Static-desktop self-healing over lossy Wi-Fi:
+                            // (a) Prune any incomplete partial frame stalled >150 ms with no
+                            //     subsequent frame arriving and request a clean recovery IDR.
+                            // (b) If no first frame arrived within 250 ms of connecting, ask
+                            //     the host to retransmit its cached IDR immediately.
+                            let before = video_asm.len();
+                            if before > 0 {
+                                video_asm.retain(|_, p| {
+                                    p.created.elapsed() < Duration::from_millis(150)
+                                });
+                            }
+                            let expired = before.saturating_sub(video_asm.len());
+                            let stalled_startup = !any_frame_received
+                                && connected_at.elapsed() > Duration::from_millis(250);
+                            if expired > 0 {
+                                hist_rx.lock().record_dropped(expired as u64);
+                                video_gate.on_lost_incomplete();
+                            }
+                            if (expired > 0 || stalled_startup)
+                                && last_fb.elapsed() > Duration::from_millis(250)
+                            {
+                                let fb = Feedback {
+                                    last_complete_frame: last_complete_seq,
+                                    request_keyframe: true,
+                                    lost_packets: if expired > 0 {
+                                        (expired as u16)
+                                            .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1)
+                                    } else {
+                                        FEEDBACK_FORCE_IDR_SENTINEL
+                                    },
+                                };
+                                let mut raw = [0u8; FEEDBACK_LEN];
+                                fb.encode(&mut raw);
+                                if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                    let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                                }
+                                last_fb = Instant::now();
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
             })
             .map_err(|e| format!("spawn udp rx: {e}"))?;
+
+        // Wait up to 10 ms for UDP RX thread to enter its loop before sending Probe 0 so
+        // loopback/LAN initial RTT never includes thread-spawn scheduling latency.
+        let wait_deadline = Instant::now() + Duration::from_millis(10);
+        while !udp_ready.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        {
+            let mut pbuf = PacketBuf::new();
+            let probe = Probe {
+                seq: 0,
+                path_tag: 0,
+                t0_ns: now_ns(),
+            };
+            let mut raw = [0u8; PROBE_LEN];
+            probe.encode(&mut raw);
+            if udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                let _ = udp.send_to(pbuf.datagram(), tcp_addr);
+            }
+        }
+
+        // Thread 1: UDP probe loop (fast 25 ms startup burst locks onto true min RTT in <120 ms,
+        // then settles to 750 ms keepalive / path-racing cadence).
+        let send_probes = {
+            let udp = udp.clone();
+            let udp_tx = udp_tx.clone();
+            let selector = selector.clone();
+            let mut seq = 0u32;
+            move || {
+                let cands = selector.lock().candidates();
+                let mut pbuf = PacketBuf::new();
+                for (i, (addr, _kind)) in cands.into_iter().enumerate() {
+                    if !addr.is_ipv4() {
+                        continue;
+                    }
+                    seq = seq.wrapping_add(1);
+                    let probe = Probe {
+                        seq,
+                        path_tag: i as u16,
+                        t0_ns: now_ns(),
+                    };
+                    let mut raw = [0u8; PROBE_LEN];
+                    probe.encode(&mut raw);
+                    if udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                        let _ = udp.send_to(pbuf.datagram(), addr);
+                    }
+                }
+            }
+        };
+        let stop_probe = stop.clone();
+        thread::Builder::new()
+            .name("crandesk-client-probe".into())
+            .spawn(move || {
+                let mut sender = send_probes;
+                let mut count = 0u32;
+                while !stop_probe.load(Ordering::Acquire) {
+                    sender();
+                    count += 1;
+                    let wait = if count < 6 {
+                        Duration::from_millis(25)
+                    } else if count < 12 {
+                        Duration::from_millis(120)
+                    } else {
+                        Duration::from_millis(750)
+                    };
+                    thread::sleep(wait);
+                }
+            })
+            .map_err(|e| format!("spawn probe: {e}"))?;
 
         // Thread 3: TCP control rx (cursor bitmaps, pongs, display updates).
         let mut ctrl_rx = sess.ctrl_rx;
@@ -872,8 +1001,9 @@ impl ViewerSession {
             stop,
             udp,
             udp_tx,
-            ctrl_tx,
+            ctrl_out,
             active_target,
+            last_viewport_px: Mutex::new((0, 0)),
             input_seq: AtomicU32::new(1),
             input_times,
         })
@@ -886,7 +1016,8 @@ impl ViewerSession {
         {
             let mut times = self.input_times.lock();
             if times.len() > 256 {
-                times.clear();
+                let cutoff = t_in.saturating_sub(500_000_000);
+                times.retain(|_, &mut ts| ts >= cutoff);
             }
             times.insert(seq, t_in);
         }
@@ -907,7 +1038,8 @@ impl ViewerSession {
             let dst = *self.active_target.lock();
             let _ = self.udp.send_to(pbuf.datagram(), dst);
         }
-        // Mirror discrete state changes over TCP so keys/buttons never stick on loss.
+        // Mirror discrete state changes over TCP asynchronously so keys/buttons never stick on
+        // UDP loss AND UI input dispatch never stalls on Wi-Fi TCP backpressure.
         if matches!(
             action,
             InputAction::PointerButton { .. }
@@ -915,7 +1047,7 @@ impl ViewerSession {
                 | InputAction::Key { .. }
                 | InputAction::Text { .. }
         ) {
-            let _ = self.ctrl_tx.lock().send(&ControlMsg::ReliableInput {
+            let _ = self.ctrl_out.send(ControlMsg::ReliableInput {
                 seq,
                 t_input_ns: t_in,
                 action,
@@ -929,7 +1061,7 @@ impl ViewerSession {
             sh.active_codec = codec;
             sh.bump_ui();
         }
-        let _ = self.ctrl_tx.lock().send(&ControlMsg::Preferences {
+        let _ = self.ctrl_out.send(ControlMsg::Preferences {
             codec,
             max_fps: 240,
             bitrate_bps: 60_000_000,
@@ -937,35 +1069,44 @@ impl ViewerSession {
     }
 
     pub fn request_keyframe(&self) {
-        let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestKeyFrame);
+        let _ = self.ctrl_out.send(ControlMsg::RequestKeyFrame);
     }
 
     pub fn request_clipboard(&self) {
-        let _ = self.ctrl_tx.lock().send(&ControlMsg::RequestClipboard);
+        let _ = self.ctrl_out.send(ControlMsg::RequestClipboard);
     }
 
     pub fn send_clipboard_paste(&self, text: String) {
         let seq = now_ns();
-        let _ = self
-            .ctrl_tx
-            .lock()
-            .send(&ControlMsg::Clipboard { seq, text });
+        let _ = self.ctrl_out.send(ControlMsg::Clipboard { seq, text });
     }
 
     pub fn send_clipboard_image(&self, png: Vec<u8>) {
         let seq = now_ns();
-        let _ = self
-            .ctrl_tx
-            .lock()
-            .send(&ControlMsg::ClipboardImage { seq, png });
+        let _ = self.ctrl_out.send(ControlMsg::ClipboardImage { seq, png });
     }
 
     pub fn send_clipboard_bundle(&self, items: Vec<(String, Vec<u8>)>) {
         let seq = now_ns();
         let _ = self
-            .ctrl_tx
-            .lock()
-            .send(&ControlMsg::ClipboardBundle { seq, items });
+            .ctrl_out
+            .send(ControlMsg::ClipboardBundle { seq, items });
+    }
+
+    pub fn set_viewport_px(&self, width_px: u32, height_px: u32) {
+        if width_px < 320 || height_px < 320 {
+            return;
+        }
+        let mut last = self.last_viewport_px.lock();
+        if last.0.abs_diff(width_px) < 16 && last.1.abs_diff(height_px) < 16 {
+            return;
+        }
+        *last = (width_px, height_px);
+        drop(last);
+        let _ = self.ctrl_out.send(ControlMsg::ViewportSize {
+            width_px,
+            height_px,
+        });
     }
 
     pub fn set_region(&self, x: f32, y: f32, w: f32, h: f32) {
@@ -983,15 +1124,12 @@ impl ViewerSession {
             sh.region = (x, y, w, h);
             sh.bump_ui();
         }
-        let _ = self
-            .ctrl_tx
-            .lock()
-            .send(&ControlMsg::SetRegion { x, y, w, h });
+        let _ = self.ctrl_out.send(ControlMsg::SetRegion { x, y, w, h });
     }
 
     pub fn disconnect(&self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.ctrl_tx.lock().send(&ControlMsg::Bye);
+        let _ = self.ctrl_out.send(ControlMsg::Bye);
         let mut sh = self.shared.lock();
         sh.connected_name = None;
         sh.active_path = None;
@@ -1003,6 +1141,71 @@ impl ViewerSession {
 impl Drop for ViewerSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Enforces strict HEVC/H.264 reference continuity over lossy UDP/Wi-Fi links:
+/// - In-order frames pass through immediately with zero latency.
+/// - Tiny 1-2 frame Wi-Fi packet reorderings are reordered cleanly without triggering an IDR.
+/// - Once any frame is lost, orphaned P-frames are suppressed (preventing green/red/black smear
+///   corruption in hardware decoders) until a clean IDR or LTR-refresh frame arrives.
+struct VideoSequenceGate<T> {
+    expected_seq: Option<u32>,
+    awaiting_recovery: bool,
+    held: std::collections::BTreeMap<u32, T>,
+}
+
+impl<T> VideoSequenceGate<T> {
+    fn new() -> Self {
+        Self {
+            expected_seq: None,
+            awaiting_recovery: false,
+            held: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn on_lost_incomplete(&mut self) {
+        self.held.clear();
+        self.awaiting_recovery = true;
+    }
+
+    /// Processes a completed video frame and pushes ready in-order frames into `out`.
+    /// Returns `true` if a missing sequence gap requires requesting a recovery frame.
+    fn on_complete(&mut self, seq: u32, is_recovery: bool, item: T, out: &mut Vec<T>) -> bool {
+        if is_recovery {
+            self.awaiting_recovery = false;
+            self.held.clear();
+            self.expected_seq = Some(seq.wrapping_add(1));
+            out.push(item);
+            return false;
+        }
+        if self.awaiting_recovery {
+            return false;
+        }
+        let Some(exp) = self.expected_seq else {
+            return false;
+        };
+        if seq == exp {
+            out.push(item);
+            let mut next = seq.wrapping_add(1);
+            while let Some(queued) = self.held.remove(&next) {
+                out.push(queued);
+                next = next.wrapping_add(1);
+            }
+            self.expected_seq = Some(next);
+            return false;
+        }
+        let delta = seq.wrapping_sub(exp) as i32;
+        if delta < 0 {
+            return false;
+        }
+        if delta <= 2 && self.held.len() < 2 {
+            self.held.insert(seq, item);
+            return false;
+        }
+        self.held.clear();
+        self.awaiting_recovery = true;
+        true
     }
 }
 
@@ -1051,5 +1254,34 @@ mod tests {
         assert_eq!(pop_next_decode_order(&mut q, &[(7, true), (8, false)]), Some((7, true)));
         assert_eq!(pop_next_decode_order(&mut q, &[]), Some((8, false)));
         assert_eq!(pop_next_decode_order(&mut q, &[]), None);
+    }
+
+    #[test]
+    fn video_sequence_gate_reorders_minor_jitter_and_blocks_orphaned_pframes() {
+        use super::VideoSequenceGate;
+        let mut gate = VideoSequenceGate::<u32>::new();
+        let mut out = Vec::new();
+        // Before first IDR, P-frames are ignored.
+        assert!(!gate.on_complete(1, false, 1, &mut out));
+        assert!(out.is_empty());
+        // IDR establishes continuity.
+        assert!(!gate.on_complete(2, true, 2, &mut out));
+        assert_eq!(out, vec![2]);
+        out.clear();
+        // Frame 4 arrives slightly before frame 3: buffered cleanly, then emitted in order (3, 4).
+        assert!(!gate.on_complete(4, false, 4, &mut out));
+        assert!(out.is_empty());
+        assert!(!gate.on_complete(3, false, 3, &mut out));
+        assert_eq!(out, vec![3, 4]);
+        out.clear();
+        // Frame 5 lost in reassembler: orphaned P-frames 6 & 7 must NOT reach decoder!
+        gate.on_lost_incomplete();
+        assert!(!gate.on_complete(6, false, 6, &mut out));
+        assert!(!gate.on_complete(7, false, 7, &mut out));
+        assert!(out.is_empty());
+        // Recovery IDR or LTR-refresh resumes cleanly.
+        assert!(!gate.on_complete(8, true, 8, &mut out));
+        assert!(!gate.on_complete(9, false, 9, &mut out));
+        assert_eq!(out, vec![8, 9]);
     }
 }

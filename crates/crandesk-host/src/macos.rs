@@ -19,10 +19,11 @@ use objc2_core_video::kCVImageBufferYCbCrMatrix_ITU_R_709_2;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType,
+    SCStreamFrameInfoContentScale, SCStreamFrameInfoDirtyRects, SCStreamOutput, SCStreamOutputType,
 };
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,18 @@ struct CGRect {
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     fn CMSampleBufferGetImageBuffer(sample: *const c_void) -> *mut c_void;
+    fn CMSampleBufferGetSampleAttachmentsArray(
+        sample: *const c_void,
+        create_if_necessary: u8,
+    ) -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(num: *const c_void, num_type: isize, value_ptr: *mut c_void) -> u8;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -69,6 +82,8 @@ unsafe extern "C" {
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
     fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
@@ -105,11 +120,73 @@ unsafe impl<T> Send for SendBox<T> {}
 #[derive(Default)]
 struct FrameSlot {
     seq: u64,
-    buf: Option<(u64, PixelBuffer)>,
+    buf: Option<(u64, PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>)>,
 }
 
 struct OutputState {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+    want_dirty_rects: Arc<AtomicBool>,
+}
+
+/// Extracts OS-reported `SCStreamFrameInfoDirtyRects` from a ScreenCaptureKit `CMSampleBuffer`
+/// (in pixel coordinates of the captured buffer) so lossless `TileEncoder` only scans changed
+/// regions (~0.15 ms instead of scanning 33 MB on 4K displays).
+unsafe fn extract_dirty_rects(
+    sample: *const c_void,
+    w: u32,
+    h: u32,
+) -> Option<Vec<(u32, u32, u32, u32)>> {
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample, 0) };
+    if attachments.is_null() || unsafe { CFArrayGetCount(attachments) } <= 0 {
+        return None;
+    }
+    let dict = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
+    if dict.is_null() {
+        return None;
+    }
+    let dirty_key = unsafe { SCStreamFrameInfoDirtyRects } as *const _ as *const c_void;
+    let dirty_arr = unsafe { CFDictionaryGetValue(dict, dirty_key) };
+    if dirty_arr.is_null() {
+        return None;
+    }
+    let count = unsafe { CFArrayGetCount(dirty_arr) };
+    if count <= 0 || count > 256 {
+        return None;
+    }
+    let mut scale = 1.0f64;
+    let scale_key = unsafe { SCStreamFrameInfoContentScale } as *const _ as *const c_void;
+    let scale_num = unsafe { CFDictionaryGetValue(dict, scale_key) };
+    if !scale_num.is_null() {
+        let mut s = 1.0f64;
+        if unsafe { CFNumberGetValue(scale_num, K_CF_NUMBER_FLOAT64_TYPE, &mut s as *mut _ as *mut c_void) } != 0
+            && s.is_finite()
+            && s > 0.1
+        {
+            scale = s;
+        }
+    }
+    let mut rects = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let rdict = unsafe { CFArrayGetValueAtIndex(dirty_arr, i) };
+        if rdict.is_null() {
+            continue;
+        }
+        let mut r = CGRect::default();
+        if unsafe { CGRectMakeWithDictionaryRepresentation(rdict, &mut r) }
+            && r.size.x > 0.0
+            && r.size.y > 0.0
+        {
+            let x0 = (r.origin.x * scale).floor().clamp(0.0, w as f64) as u32;
+            let y0 = (r.origin.y * scale).floor().clamp(0.0, h as f64) as u32;
+            let x1 = ((r.origin.x + r.size.x) * scale).ceil().clamp(0.0, w as f64) as u32;
+            let y1 = ((r.origin.y + r.size.y) * scale).ceil().clamp(0.0, h as f64) as u32;
+            if x1 > x0 && y1 > y0 {
+                rects.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        }
+    }
+    (!rects.is_empty()).then_some(rects)
 }
 
 define_class!(
@@ -126,12 +203,28 @@ define_class!(
             if kind != SCStreamOutputType::Screen {
                 return;
             }
-            let image = unsafe {
-                CMSampleBufferGetImageBuffer(sample as *const CMSampleBuffer as *const c_void)
-            };
+            let sample_ptr = sample as *const CMSampleBuffer as *const c_void;
+            let image = unsafe { CMSampleBufferGetImageBuffer(sample_ptr) };
             if image.is_null() {
                 return;
             }
+            let dirty = if self.ivars().want_dirty_rects.load(Ordering::Relaxed) {
+                let (w, h) = unsafe {
+                    (
+                        CVPixelBufferGetWidth(image) as u32,
+                        CVPixelBufferGetHeight(image) as u32,
+                    )
+                };
+                if w > 0 && h > 0 {
+                    let rects = unsafe { extract_dirty_rects(sample_ptr, w, h) };
+                    log::trace!("SCStream dirty_rects={rects:?} ({w}x{h})");
+                    rects
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             unsafe {
                 CFRetain(image);
             }
@@ -140,15 +233,18 @@ define_class!(
             let mut guard = lock.lock();
             guard.seq += 1;
             let seq = guard.seq;
-            guard.buf = Some((seq, pb));
+            guard.buf = Some((seq, pb, dirty));
             cv.notify_one();
         }
     }
 );
 
 impl Output {
-    fn new(slot: Arc<(Mutex<FrameSlot>, Condvar)>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputState { slot });
+    fn new(slot: Arc<(Mutex<FrameSlot>, Condvar)>, want_dirty_rects: Arc<AtomicBool>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputState {
+            slot,
+            want_dirty_rects,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -207,8 +303,10 @@ pub struct MacCapturer {
     stream_h: u32,
     fps: u32,
     prefer_yuv: bool,
+    want_dirty_rects: Arc<AtomicBool>,
     region: (f32, f32, f32, f32),
     pending_region: Option<(f32, f32, f32, f32)>,
+    client_viewport_px: Option<(u32, u32)>,
     last_reconfig: Instant,
     stream: Retained<SCStream>,
     _output: Retained<Output>,
@@ -218,30 +316,42 @@ pub struct MacCapturer {
 
 unsafe impl Send for MacCapturer {}
 
-fn display_pixel_size(disp_id: u32, pts_w: u32, pts_h: u32) -> (u32, u32) {
+fn display_mode_metrics(disp_id: u32, pts_w: u32, pts_h: u32) -> (u32, u32, u32) {
     unsafe {
         let mode = CGDisplayCopyDisplayMode(disp_id);
         if !mode.is_null() {
             let pw = CGDisplayModeGetPixelWidth(mode) as u32;
             let ph = CGDisplayModeGetPixelHeight(mode) as u32;
+            let hz = CGDisplayModeGetRefreshRate(mode);
             CFRelease(mode);
+            let refresh = if hz.is_finite() && hz >= 24.0 {
+                (hz.round() as u32).clamp(30, 240)
+            } else {
+                60
+            };
             if pw >= pts_w && ph >= pts_h {
-                return (pw, ph);
+                return (pw, ph, refresh);
             }
+            return (pts_w.max(1), pts_h.max(1), refresh);
         }
     }
-    (pts_w.max(1), pts_h.max(1))
+    (pts_w.max(1), pts_h.max(1), 60)
 }
 
+/// Maximum encoded pixel area for HEVC Level 5.1 / 4K hardware codecs (`3840 × 2160 = 8.29 MP`).
+/// Prevents zoomed square/portrait crops on 6K Retina displays from exploding to `3840 × 3552` (13.6 MP).
+const MAX_STREAM_PIXELS: f64 = (3840 * 2160) as f64;
+
 /// Computes `(capture_size, stream_size)` for a display of `(phys_w, phys_h)` physical pixels and
-/// `(pts_w, pts_h)` logical points under normalized `region` and stream cap `max_w`.
+/// `(pts_w, pts_h)` logical points under normalized `region`, stream cap `max_w`, and optional
+/// `client_viewport_px`.
 ///
 /// Avoids ScreenCaptureKit's blurry fractional downscaler (which drops 12pt text contrast to 23%):
-/// - Captures native physical pixels whenever the crop fits within `4096px` (e.g. 4K UHD `3840x2160`
-///   or zoomed crops on a 6K Retina display).
-/// - If `stream_size < capture_size` (e.g. explicit lower `CRANDESK_MAX_WIDTH`), the hardware encoder
-///   downscales via `cranvr_vt::Scaler` (`VTPixelTransferSession` with `kVTDownsamplingMode_Average`),
-///   preserving ~81% text contrast instead of ScreenCaptureKit's 23%.
+/// - Captures native physical pixels whenever the crop fits within `4096px` AND `8.3 MP`
+///   (e.g. 4K UHD `3840x2160` or zoomed crops on a 6K Retina display).
+/// - If `stream_size < capture_size` (e.g. explicit lower `CRANDESK_MAX_WIDTH`, area cap, or a
+///   phone viewport on a 6K Retina crop), the hardware encoder downscales via `cranvr_vt::Scaler`
+///   (`VTPixelTransferSession` with `kVTDownsamplingMode_Average`), preserving ~81% text contrast.
 /// - For unzoomed 5K/6K Retina displays (`crop_phys > 4096`), uses exact logical UI points
 ///   (exact 2:1 integer divisor of physical Retina pixels) unless `capture_6k` is enabled.
 fn compute_capture_and_stream_sizes(
@@ -252,6 +362,7 @@ fn compute_capture_and_stream_sizes(
     max_w: u32,
     capture_6k: bool,
     region: (f32, f32, f32, f32),
+    client_viewport_px: Option<(u32, u32)>,
 ) -> ((u32, u32), (u32, u32)) {
     let full_screen =
         region.0 <= 0.001 && region.1 <= 0.001 && region.2 >= 0.999 && region.3 >= 0.999;
@@ -271,22 +382,64 @@ fn compute_capture_and_stream_sizes(
     let crop_pts_h = (region.3 as f64 * pts_h as f64).max(180.0);
 
     // Choose crisp capture dimensions (never fractional ScreenCaptureKit downscale).
-    let (cap_w, cap_h) = if crop_phys_w <= 4096.0 && crop_phys_h <= 4096.0 {
+    let (cap_w, cap_h) = if crop_phys_w <= 4096.0
+        && crop_phys_h <= 4096.0
+        && (capture_6k || crop_phys_w * crop_phys_h <= MAX_STREAM_PIXELS * 1.05)
+    {
         (align(crop_phys_w, 320), align(crop_phys_h, 180))
     } else if capture_6k {
         (align(crop_phys_w, 320), align(crop_phys_h, 180))
     } else if crop_pts_w <= 4096.0 && crop_pts_h <= 4096.0 {
-        // Exact integer 2:1 logical points on 5K/6K Retina displays (e.g. 6400x3600 -> 3200x1800).
+        // Exact integer 2:1 logical points on 5K/6K Retina displays (e.g. 6400x3600 -> 3200x1800,
+        // or a large 60% zoomed crop -> 1920x1780 instead of a 13.6 MP 3840x3552 monster).
         (align(crop_pts_w, 320), align(crop_pts_h, 180))
     } else {
-        let s = (4096.0 / crop_phys_w).min(4096.0 / crop_phys_h).min(1.0);
+        let s = (4096.0 / crop_phys_w)
+            .min(4096.0 / crop_phys_h)
+            .min((MAX_STREAM_PIXELS / (crop_phys_w * crop_phys_h)).sqrt())
+            .min(1.0);
         (align(crop_phys_w * s, 320), align(crop_phys_h * s, 180))
     };
 
-    // Cap encoded stream dimensions to `max_w` on both axes (portrait crops included).
-    let stream_scale = (max_w as f64 / cap_w as f64)
+    // Cap encoded stream dimensions to `max_w` on both axes AND `MAX_STREAM_PIXELS` total area.
+    let mut stream_scale = (max_w as f64 / cap_w as f64)
         .min(max_w as f64 / cap_h as f64)
         .min(1.0);
+    let area = (cap_w as f64 * stream_scale) * (cap_h as f64 * stream_scale);
+    if area > MAX_STREAM_PIXELS {
+        stream_scale *= (MAX_STREAM_PIXELS / area).sqrt();
+    }
+    // Adapt encoded stream dimensions to the viewer's physical viewport so mobile devices get
+    // crisp native/supersampled pixels at 3-5x smaller IDRs and 3x faster encode/decode without
+    // losing any detail on 4K/5K desktop viewers or zoomed crops:
+    // - Zoomed crops (`!full_screen`): cap to 1.15x physical viewport (exact 1:1 native detail).
+    // - Full-screen (`full_screen`): cap to 1.5x fitted viewport box with a crisp 1600px width
+    //   floor (so 960x2142 portrait phones get 1600x900 supersampled instead of wasted 4K,
+    //   while 2560x1440+ desktops and 2800x1752 tablets keep full native 4K).
+    if let Some((vw, vh)) = client_viewport_px
+        && vw >= 320
+        && vh >= 320
+    {
+        if !full_screen {
+            let target_w = (vw as f64 * 1.15).min(max_w as f64);
+            let target_h = (vh as f64 * 1.15).min(max_w as f64);
+            let fit_s = (target_w / cap_w as f64).min(target_h / cap_h as f64);
+            if fit_s < stream_scale {
+                stream_scale = fit_s.max(320.0 / cap_w as f64).max(180.0 / cap_h as f64);
+            }
+        } else {
+            let fit_box_scale = (vw as f64 / cap_w as f64).min(vh as f64 / cap_h as f64);
+            let fit_w = cap_w as f64 * fit_box_scale;
+            let fit_h = cap_h as f64 * fit_box_scale;
+            let target_w = (fit_w * 1.5).max(1600.0).min(max_w as f64);
+            let target_h = (fit_h * 1.5).max(900.0).min(max_w as f64);
+            let full_s = (target_w / cap_w as f64).min(target_h / cap_h as f64);
+            if full_s < stream_scale {
+                stream_scale = full_s.max(320.0 / cap_w as f64).max(180.0 / cap_h as f64);
+            }
+        }
+    }
+
     let (stream_w, stream_h) = if stream_scale >= 0.999 {
         (cap_w, cap_h)
     } else {
@@ -363,11 +516,14 @@ impl MacCapturer {
             self.max_w,
             self.capture_6k,
             self.region,
+            self.client_viewport_px,
         );
         self.cap_w = cw;
         self.cap_h = ch;
         self.stream_w = sw;
         self.stream_h = sh;
+        self.want_dirty_rects
+            .store(!self.prefer_yuv, Ordering::Relaxed);
         let cfg = Self::make_config(
             self.disp_pts_w,
             self.disp_pts_h,
@@ -393,11 +549,12 @@ impl MacCapturer {
         let bounds = unsafe { CGDisplayBounds(disp_id) };
         let disp_pts_w = bounds.size.x.max(sc_w as f64);
         let disp_pts_h = bounds.size.y.max(sc_h as f64);
-        let (phys_w, phys_h) = display_pixel_size(
+        let (phys_w, phys_h, real_refresh_hz) = display_mode_metrics(
             disp_id,
             disp_pts_w.round() as u32,
             disp_pts_h.round() as u32,
         );
+        let effective_fps = fps.min(real_refresh_hz).clamp(30, 240);
         let scale_milli = if disp_pts_w > 0.0 {
             ((phys_w as f64 / disp_pts_w) * 1000.0).round() as u32
         } else {
@@ -422,14 +579,16 @@ impl MacCapturer {
             max_w,
             capture_6k,
             region,
+            None,
         );
         let prefer_yuv = true;
         log::info!(
-            "MacCapturer display pts={}x{} phys={}x{} -> cap={}x{} stream={}x{} (scale={}x, 10bit={ten_bit})",
+            "MacCapturer display pts={}x{} phys={}x{}@{}Hz -> cap={}x{} stream={}x{} (scale={}x, 10bit={ten_bit})",
             disp_pts_w.round() as u32,
             disp_pts_h.round() as u32,
             phys_w,
             phys_h,
+            real_refresh_hz,
             cap_w,
             cap_h,
             stream_w,
@@ -446,11 +605,19 @@ impl MacCapturer {
             )
         };
         let cfg = Self::make_config(
-            disp_pts_w, disp_pts_h, region, cap_w, cap_h, fps, prefer_yuv, ten_bit,
+            disp_pts_w,
+            disp_pts_h,
+            region,
+            cap_w,
+            cap_h,
+            effective_fps,
+            prefer_yuv,
+            ten_bit,
         );
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
-        let output = Output::new(slot.clone());
+        let want_dirty_rects = Arc::new(AtomicBool::new(!prefer_yuv));
+        let output = Output::new(slot.clone(), want_dirty_rects.clone());
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, None)
         };
@@ -485,7 +652,7 @@ impl MacCapturer {
                 name: format!("Mac Display {stream_w}x{stream_h}"),
                 width: stream_w,
                 height: stream_h,
-                refresh_hz: fps.clamp(1, 240),
+                refresh_hz: real_refresh_hz,
                 scale_milli,
                 primary: true,
             },
@@ -500,10 +667,12 @@ impl MacCapturer {
             cap_h,
             stream_w,
             stream_h,
-            fps,
+            fps: effective_fps,
             prefer_yuv,
+            want_dirty_rects,
             region,
             pending_region: None,
+            client_viewport_px: None,
             last_reconfig: Instant::now() - Duration::from_secs(1),
             stream,
             _output: output,
@@ -539,6 +708,36 @@ impl ScreenCapturer for MacCapturer {
         self.apply_config();
     }
 
+    fn set_client_viewport(&mut self, width_px: u32, height_px: u32) {
+        let next = (width_px >= 320 && height_px >= 320).then_some((width_px, height_px));
+        if self.client_viewport_px == next {
+            return;
+        }
+        self.client_viewport_px = next;
+        let ((cw, ch), (sw, sh)) = compute_capture_and_stream_sizes(
+            self.phys_w,
+            self.phys_h,
+            self.disp_pts_w.round() as u32,
+            self.disp_pts_h.round() as u32,
+            self.max_w,
+            self.capture_6k,
+            self.region,
+            self.client_viewport_px,
+        );
+        if (cw, ch) != (self.cap_w, self.cap_h) || (sw, sh) != (self.stream_w, self.stream_h) {
+            log::info!(
+                "MacCapturer viewport {}x{} -> cap={}x{} stream={}x{}",
+                width_px,
+                height_px,
+                cw,
+                ch,
+                sw,
+                sh
+            );
+            self.apply_config();
+        }
+    }
+
     fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let clamped = crandesk_proto::message::sanitize_region(x, y, w, h);
         if (clamped.0 - self.region.0).abs() < 0.001
@@ -550,8 +749,7 @@ impl ScreenCapturer for MacCapturer {
             return;
         }
         // Pure panning (same output dimensions) never tears down VideoToolbox -> update at 60Hz (16ms).
-        // Pinch-zooming (dimensions changing) debounces to 85ms so continuous pinches don't
-        // reopen VTCompressionSession 7x/sec.
+        // Dimension changes debounce to 140ms as a server-side guard against rapid zoom button taps.
         let ((_, _), (sw, sh)) = compute_capture_and_stream_sizes(
             self.phys_w,
             self.phys_h,
@@ -560,11 +758,12 @@ impl ScreenCapturer for MacCapturer {
             self.max_w,
             self.capture_6k,
             clamped,
+            self.client_viewport_px,
         );
         let debounce = if sw == self.stream_w && sh == self.stream_h {
             Duration::from_millis(16)
         } else {
-            Duration::from_millis(85)
+            Duration::from_millis(140)
         };
         if self.last_reconfig.elapsed() >= debounce {
             self.region = clamped;
@@ -585,11 +784,12 @@ impl ScreenCapturer for MacCapturer {
                 self.max_w,
                 self.capture_6k,
                 pending,
+                self.client_viewport_px,
             );
             let debounce = if sw == self.stream_w && sh == self.stream_h {
                 Duration::from_millis(16)
             } else {
-                Duration::from_millis(85)
+                Duration::from_millis(140)
             };
             if self.last_reconfig.elapsed() >= debounce {
                 self.region = pending;
@@ -605,7 +805,7 @@ impl ScreenCapturer for MacCapturer {
         if guard.seq == self.last_seq {
             return Ok(None);
         }
-        let Some((seq, pb)) = guard.buf.take() else {
+        let Some((seq, pb, dirty)) = guard.buf.take() else {
             return Ok(None);
         };
         self.last_seq = seq;
@@ -621,6 +821,12 @@ impl ScreenCapturer for MacCapturer {
             )
         };
         if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        // Drop stale in-flight SCStream frames still arriving from before an async
+        // updateConfiguration() so VideoToolbox and client decoders never spuriously tear down
+        // and reopen for an obsolete resolution during zoom/viewport transitions.
+        if (w, h) != (self.cap_w, self.cap_h) && self.last_reconfig.elapsed() < Duration::from_millis(250) {
             return Ok(None);
         }
         // Zero-copy IOSurface handoff: VideoToolbox encodes directly from `native_pb`
@@ -640,7 +846,7 @@ impl ScreenCapturer for MacCapturer {
             is_bgra: true,
             pixels: Vec::new(),
             native_pb: Some(pb),
-            damage_rects: None,
+            damage_rects: dirty,
             cursor_baked: false,
             t_capture_ns,
         }))
@@ -649,6 +855,65 @@ impl ScreenCapturer for MacCapturer {
 
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+/// Apple's documented maximum UTF-16 code units for one `CGEventKeyboardSetUnicodeString` call.
+const MAX_CG_UNICODE_UNITS: usize = 20;
+const MAX_TEXT_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlannedMacText {
+    Unicode(Vec<u16>),
+    VirtualKey(u16),
+}
+
+/// Splits UTF-8 text into `CGEvent`-safe chunks (`<= 20` UTF-16 code units, never splitting a
+/// surrogate pair) and converts line breaks / tabs into explicit macOS Return (`36`) / Tab (`48`)
+/// virtual key events.
+fn plan_macos_text(text: &str) -> Vec<PlannedMacText> {
+    let mut end = text.len().min(MAX_TEXT_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    let mut units = Vec::new();
+    let mut chars = text[..end].chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !units.is_empty() {
+                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
+                }
+                out.push(PlannedMacText::VirtualKey(36)); // Return
+            }
+            '\n' => {
+                if !units.is_empty() {
+                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
+                }
+                out.push(PlannedMacText::VirtualKey(36)); // Return
+            }
+            '\t' => {
+                if !units.is_empty() {
+                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
+                }
+                out.push(PlannedMacText::VirtualKey(48)); // Tab
+            }
+            other => {
+                let mut enc = [0u16; 2];
+                let slice = other.encode_utf16(&mut enc);
+                if units.len() + slice.len() > MAX_CG_UNICODE_UNITS {
+                    out.push(PlannedMacText::Unicode(std::mem::take(&mut units)));
+                }
+                units.extend_from_slice(slice);
+            }
+        }
+    }
+    if !units.is_empty() {
+        out.push(PlannedMacText::Unicode(units));
+    }
+    out
+}
 
 fn cg_flags(mask: u8) -> u64 {
     let mut flags = 0u64;
@@ -706,6 +971,7 @@ pub struct MacInput {
     click_state: i64,
     last_pt: Option<CGPoint>,
     last_click: Option<(MouseButton, CGPoint, Instant)>,
+    cached_bounds: (CGRect, Instant),
 }
 
 // SAFETY: `source` is an opaque CoreFoundation `CGEventSourceRef` created once and owned
@@ -715,6 +981,7 @@ unsafe impl Send for MacInput {}
 impl MacInput {
     pub fn new() -> Self {
         let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         let mut inp = Self {
             source,
             pressed_mask: 0,
@@ -722,9 +989,17 @@ impl MacInput {
             click_state: 1,
             last_pt: None,
             last_click: None,
+            cached_bounds: (bounds, Instant::now()),
         };
         inp.reset_all_modifiers();
         inp
+    }
+
+    fn display_bounds(&mut self) -> CGRect {
+        if self.cached_bounds.1.elapsed() >= Duration::from_millis(250) {
+            self.cached_bounds = (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now());
+        }
+        self.cached_bounds.0
     }
 
     fn reset_all_modifiers(&mut self) {
@@ -811,7 +1086,7 @@ impl Default for MacInput {
 
 impl InputInjector for MacInput {
     fn inject(&mut self, action: &InputAction, _display: &DisplayInfo) {
-        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let bounds = self.display_bounds();
         let w = (bounds.size.x - 1.0).max(0.0);
         let h = (bounds.size.y - 1.0).max(0.0);
         let to_pt = |nx: f32, ny: f32| CGPoint {
@@ -1006,21 +1281,46 @@ impl InputInjector for MacInput {
                     }
                 }
                 InputAction::Text { text } => {
-                    let utf16: Vec<u16> = text.encode_utf16().collect();
-                    if !utf16.is_empty() {
-                        let down = CGEventCreateKeyboardEvent(self.source, 0, true);
-                        if !down.is_null() {
-                            CGEventSetFlags(down, 0);
-                            CGEventKeyboardSetUnicodeString(down, utf16.len(), utf16.as_ptr());
-                            CGEventPost(0, down);
-                            CFRelease(down);
-                        }
-                        let up = CGEventCreateKeyboardEvent(self.source, 0, false);
-                        if !up.is_null() {
-                            CGEventSetFlags(up, 0);
-                            CGEventKeyboardSetUnicodeString(up, utf16.len(), utf16.as_ptr());
-                            CGEventPost(0, up);
-                            CFRelease(up);
+                    for step in plan_macos_text(text) {
+                        match step {
+                            PlannedMacText::Unicode(chunk) => {
+                                let down = CGEventCreateKeyboardEvent(self.source, 0, true);
+                                if !down.is_null() {
+                                    CGEventSetFlags(down, 0);
+                                    CGEventKeyboardSetUnicodeString(
+                                        down,
+                                        chunk.len(),
+                                        chunk.as_ptr(),
+                                    );
+                                    CGEventPost(0, down);
+                                    CFRelease(down);
+                                }
+                                let up = CGEventCreateKeyboardEvent(self.source, 0, false);
+                                if !up.is_null() {
+                                    CGEventSetFlags(up, 0);
+                                    CGEventKeyboardSetUnicodeString(
+                                        up,
+                                        chunk.len(),
+                                        chunk.as_ptr(),
+                                    );
+                                    CGEventPost(0, up);
+                                    CFRelease(up);
+                                }
+                            }
+                            PlannedMacText::VirtualKey(vk) => {
+                                let down = CGEventCreateKeyboardEvent(self.source, vk, true);
+                                if !down.is_null() {
+                                    CGEventSetFlags(down, 0);
+                                    CGEventPost(0, down);
+                                    CFRelease(down);
+                                }
+                                let up = CGEventCreateKeyboardEvent(self.source, vk, false);
+                                if !up.is_null() {
+                                    CGEventSetFlags(up, 0);
+                                    CGEventPost(0, up);
+                                    CFRelease(up);
+                                }
+                            }
                         }
                     }
                 }
@@ -1134,6 +1434,7 @@ pub struct MacCursor {
     last_x: i32,
     last_y: i32,
     seq: u32,
+    cached_bounds: (CGRect, Instant),
 }
 
 impl MacCursor {
@@ -1142,6 +1443,7 @@ impl MacCursor {
             last_x: -1,
             last_y: -1,
             seq: 0,
+            cached_bounds: (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now()),
         }
     }
 }
@@ -1154,7 +1456,10 @@ impl Default for MacCursor {
 
 impl CursorCapturer for MacCursor {
     fn poll(&mut self, display: &DisplayInfo) -> Option<(CursorPos, Option<CursorBitmapData>)> {
-        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if self.cached_bounds.1.elapsed() >= Duration::from_millis(250) {
+            self.cached_bounds = (unsafe { CGDisplayBounds(CGMainDisplayID()) }, Instant::now());
+        }
+        let bounds = self.cached_bounds.0;
         let pt = current_cursor_pt();
         let nx = ((pt.x - bounds.origin.x) / bounds.size.x.max(1.0)).clamp(0.0, 1.0);
         let ny = ((pt.y - bounds.origin.y) / bounds.size.y.max(1.0)).clamp(0.0, 1.0);
@@ -1194,6 +1499,7 @@ mod tests {
             3840,
             false,
             (0.0, 0.0, 1.0, 1.0),
+            None,
         );
         assert_eq!(cap, (3840, 2160));
         assert_eq!(stream, (3840, 2160));
@@ -1209,6 +1515,7 @@ mod tests {
             2560,
             false,
             (0.0, 0.0, 1.0, 1.0),
+            None,
         );
         // SCStream captures native 3840x2160 (zero blurry SCStream downscale);
         // VtEncoder downscales cleanly via VTPixelTransferSession to 2560x1440.
@@ -1217,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn retina_6k_uses_exact_2_to_1_unzoomed_and_true_retina_pixels_zoomed() {
+    fn retina_6k_uses_exact_2_to_1_unzoomed_and_caps_zoomed_area_and_phone_viewport() {
         let (cap_full, stream_full) = compute_capture_and_stream_sizes(
             6400,
             3600,
@@ -1226,6 +1533,7 @@ mod tests {
             3840,
             false,
             (0.0, 0.0, 1.0, 1.0),
+            None,
         );
         assert_eq!(cap_full, (3200, 1800));
         assert_eq!(stream_full, (3200, 1800));
@@ -1239,9 +1547,62 @@ mod tests {
             3840,
             false,
             (0.25, 0.25, 0.5, 0.5),
+            None,
         );
         assert_eq!(cap_zoom, (3200, 1808));
         assert_eq!(stream_zoom, (3200, 1808));
+
+        // Slight portrait-ish zoom on 6K (0.60 x 0.99 = 3840x3564 phys = 13.7 MP) must NOT exceed 4K area!
+        let (cap_mid, stream_mid) = compute_capture_and_stream_sizes(
+            6400,
+            3600,
+            3200,
+            1800,
+            3840,
+            false,
+            (0.2, 0.0, 0.60, 0.99),
+            None,
+        );
+        assert!((stream_mid.0 as u64) * (stream_mid.1 as u64) <= 3840 * 2160);
+        assert_eq!(cap_mid, (1920, 1776));
+
+        // Phone viewport (1179x2556) zoomed on 6K caps stream cleanly near native phone pixels.
+        let (_cap_ph, stream_ph) = compute_capture_and_stream_sizes(
+            6400,
+            3600,
+            3200,
+            1800,
+            3840,
+            false,
+            (0.25, 0.0, 0.26, 1.0),
+            Some((1179, 2556)),
+        );
+        assert!(stream_ph.0 <= 1360 && stream_ph.1 <= 2944, "got {stream_ph:?}");
+
+        // Unzoomed portrait phone (960x2142) on 4K caps stream to crisp 1600x900 (1.67x supersampled)
+        // instead of wasting 4K encode/Wi-Fi bandwidth into a 960x540 box; 4K desktop keeps 3840x2160.
+        let (_cap_p9, stream_p9) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            3840,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+            Some((960, 2142)),
+        );
+        assert_eq!(stream_p9, (1600, 900));
+        let (_cap_desk, stream_desk) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            3840,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+            Some((3840, 2160)),
+        );
+        assert_eq!(stream_desk, (3840, 2160));
 
         // Explicit 6K full capture mode captures 6400x3600 and VT-scales to 3840x2160.
         let (cap_6k, stream_6k) = compute_capture_and_stream_sizes(
@@ -1252,8 +1613,28 @@ mod tests {
             3840,
             true,
             (0.0, 0.0, 1.0, 1.0),
+            None,
         );
         assert_eq!(cap_6k, (6400, 3600));
         assert_eq!(stream_6k, (3840, 2160));
+    }
+
+    #[test]
+    fn plan_macos_text_chunks_utf16_without_splitting_surrogates_and_maps_newlines() {
+        use super::{PlannedMacText, plan_macos_text};
+        // 19 ASCII chars + 1 emoji (2 UTF-16 units) must split before the emoji so surrogate pairs stay intact.
+        let s = format!("{}🚀\r\nab\tc", "a".repeat(19));
+        let planned = plan_macos_text(&s);
+        assert_eq!(
+            planned,
+            vec![
+                PlannedMacText::Unicode("a".repeat(19).encode_utf16().collect()),
+                PlannedMacText::Unicode("🚀".encode_utf16().collect()),
+                PlannedMacText::VirtualKey(36),
+                PlannedMacText::Unicode("ab".encode_utf16().collect()),
+                PlannedMacText::VirtualKey(48),
+                PlannedMacText::Unicode("c".encode_utf16().collect()),
+            ]
+        );
     }
 }

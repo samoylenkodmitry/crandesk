@@ -27,9 +27,20 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Magic header for CranDesk framing and LAN discovery.
 pub const MAGIC: [u8; 4] = *b"CRDK";
 
-/// Maximum plaintext payload per UDP datagram before AES-256-GCM counter + tag overhead.
-/// Keeps sealed packets safely below Ethernet MTU (1500) and Tailscale WireGuard MTU (1280).
+/// Maximum plaintext payload per UDP datagram over Tailscale/WireGuard (1280 MTU).
 pub const MAX_UDP_PAYLOAD: usize = 1200;
+
+/// Maximum plaintext payload per UDP datagram over direct LAN/Wi-Fi/Thunderbolt (1500 Ethernet MTU).
+/// 1420 + 25 (AES-256-GCM header+tag) + 8 (UDP) + 20 (IPv4) = 1473 <= 1500 (zero fragmentation).
+pub const MAX_LAN_UDP_PAYLOAD: usize = 1420;
+
+/// Returns the largest fragmentation-free UDP plaintext payload size for `ip`.
+pub fn max_udp_payload_for(ip: std::net::IpAddr) -> usize {
+    match message::PathKind::classify_ip(ip) {
+        message::PathKind::Tailscale => MAX_UDP_PAYLOAD,
+        _ => MAX_LAN_UDP_PAYLOAD,
+    }
+}
 
 /// Capability flags advertised during discovery and handshake.
 pub mod caps {

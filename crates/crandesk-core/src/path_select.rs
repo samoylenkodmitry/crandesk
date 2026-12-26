@@ -165,8 +165,8 @@ fn score(e: &Entry) -> u64 {
         PathKind::Thunderbolt => 0,
         PathKind::Lan => 200_000,
         PathKind::Wifi => 400_000,
-        PathKind::Tailscale => 5_000_000,
-        PathKind::Other => 6_000_000,
+        PathKind::Tailscale => 25_000_000,
+        PathKind::Other => 26_000_000,
     };
     e.srtt_ns.saturating_add(bias)
 }
