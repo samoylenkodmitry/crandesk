@@ -390,6 +390,93 @@ fn reply_if_discovery(
     false
 }
 
+#[derive(Default)]
+struct InputQueue {
+    discrete: std::collections::VecDeque<crandesk_proto::message::InputAction>,
+    latest_move: Option<crandesk_proto::message::InputAction>,
+    buttons_held: u8,
+}
+
+impl InputQueue {
+    fn button_bit(button: crandesk_proto::message::MouseButton) -> u8 {
+        match button {
+            crandesk_proto::message::MouseButton::Left => 1,
+            crandesk_proto::message::MouseButton::Right => 2,
+            crandesk_proto::message::MouseButton::Middle => 4,
+            crandesk_proto::message::MouseButton::Back => 8,
+            crandesk_proto::message::MouseButton::Forward => 16,
+        }
+    }
+
+    fn push(&mut self, action: crandesk_proto::message::InputAction) {
+        match &action {
+            crandesk_proto::message::InputAction::PointerMoveAbs { .. } => {
+                if self.buttons_held == 0 {
+                    // Coalesce unpressed hover moves to keep cursor latency minimal.
+                    self.latest_move = Some(action);
+                } else {
+                    // While a mouse button is held (window drag / text selection), preserve
+                    // intermediate drag samples in order so brief host CPU spikes cannot collapse
+                    // an entire drag into a single instant jump right before MouseUp.
+                    if self.discrete.len() < 48 {
+                        self.discrete.push_back(action);
+                    } else if matches!(
+                        self.discrete.back(),
+                        Some(crandesk_proto::message::InputAction::PointerMoveAbs { .. })
+                    ) {
+                        if let Some(last) = self.discrete.back_mut() {
+                            *last = action;
+                        }
+                    } else if self.discrete.len() < 256 {
+                        self.discrete.push_back(action);
+                    }
+                }
+            }
+            crandesk_proto::message::InputAction::PointerButton {
+                button, pressed, ..
+            } => {
+                if let Some(mv) = self.latest_move.take() {
+                    self.discrete.push_back(mv);
+                }
+                let bit = Self::button_bit(*button);
+                if *pressed {
+                    self.buttons_held |= bit;
+                } else {
+                    self.buttons_held &= !bit;
+                }
+                if self.discrete.len() < 256 {
+                    self.discrete.push_back(action);
+                }
+            }
+            crandesk_proto::message::InputAction::PointerDragStart { button, .. } => {
+                if let Some(mv) = self.latest_move.take() {
+                    self.discrete.push_back(mv);
+                }
+                self.buttons_held |= Self::button_bit(*button);
+                if self.discrete.len() < 256 {
+                    self.discrete.push_back(action);
+                }
+            }
+            _ => {
+                if let Some(mv) = self.latest_move.take() {
+                    self.discrete.push_back(mv);
+                }
+                if self.discrete.len() < 256 {
+                    self.discrete.push_back(action);
+                }
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<crandesk_proto::message::InputAction> {
+        self.discrete.pop_front().or_else(|| self.latest_move.take())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.discrete.is_empty() && self.latest_move.is_none()
+    }
+}
+
 struct CachedIdrState {
     payload: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
     /// True ONLY while `payload` is still the encoder's exact current reference frame (zero
@@ -667,26 +754,10 @@ fn serve_session(
 
     // Dedicated input injection queue & thread so OS event posting (`CGEventPost` / `XTest`)
     // NEVER blocks `crandesk-host-udp` from replying to RTT probes or processing feedback ACKs!
-    #[derive(Default)]
-    struct InputQueue {
-        discrete: std::collections::VecDeque<crandesk_proto::message::InputAction>,
-        latest_move: Option<crandesk_proto::message::InputAction>,
-    }
     let input_queue = Arc::new((Mutex::new(InputQueue::default()), Condvar::new()));
     let enqueue_input = |q_pair: &(Mutex<InputQueue>, Condvar),
                          action: crandesk_proto::message::InputAction| {
-        let mut q = q_pair.0.lock();
-        if matches!(action, crandesk_proto::message::InputAction::PointerMoveAbs { .. }) {
-            q.latest_move = Some(action);
-        } else {
-            // Flush any latest pointer position before a discrete click/key so ordering stays exact.
-            if let Some(mv) = q.latest_move.take() {
-                q.discrete.push_back(mv);
-            }
-            if q.discrete.len() < 256 {
-                q.discrete.push_back(action);
-            }
-        }
+        q_pair.0.lock().push(action);
         q_pair.1.notify_one();
     };
     let in_q_worker = input_queue.clone();
@@ -696,15 +767,17 @@ fn serve_session(
     let input_thread = thread::Builder::new()
         .name("crandesk-host-input".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            crate::macos::elevate_realtime_qos();
             let (lock, cv) = &*in_q_worker;
             while !in_done_worker.load(Ordering::Acquire) && !in_stop_worker.load(Ordering::Acquire)
             {
                 let action = {
                     let mut q = lock.lock();
-                    if q.discrete.is_empty() && q.latest_move.is_none() {
+                    if q.is_empty() {
                         let _ = cv.wait_for(&mut q, Duration::from_millis(20));
                     }
-                    q.discrete.pop_front().or_else(|| q.latest_move.take())
+                    q.pop()
                 };
                 if let Some(act) = action {
                     let disp = in_disp_worker.lock().clone();
@@ -742,6 +815,8 @@ fn serve_session(
     let udp_thread = thread::Builder::new()
         .name("crandesk-host-udp".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            crate::macos::elevate_realtime_qos();
             let mut buf = [0u8; 2048];
             let mut pbuf = PacketBuf::new();
             let mut seen_order = std::collections::VecDeque::<u32>::with_capacity(256);
@@ -1130,6 +1205,8 @@ fn serve_session(
     let cursor_thread = thread::Builder::new()
         .name("crandesk-host-cursor".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            crate::macos::elevate_realtime_qos();
             let mut c_pbuf = PacketBuf::new();
             while !cursor_done.load(Ordering::Acquire) && !cursor_stop.load(Ordering::Acquire) {
                 let target = *cursor_peer.lock();
@@ -1919,8 +1996,47 @@ fn serve_session(
 
 #[cfg(test)]
 mod tests {
-    use super::CachedIdrState;
-    use crandesk_proto::message::WireVideoCodec;
+    use super::{CachedIdrState, InputQueue};
+    use crandesk_proto::message::{InputAction, MouseButton, WireVideoCodec};
+
+    #[test]
+    fn input_queue_coalesces_hover_but_preserves_drag_trajectory() {
+        let mut q = InputQueue::default();
+        // Unpressed hover moves coalesce to the newest cursor position.
+        q.push(InputAction::PointerMoveAbs { x: 0.1, y: 0.1 });
+        q.push(InputAction::PointerMoveAbs { x: 0.2, y: 0.2 });
+        q.push(InputAction::PointerMoveAbs { x: 0.3, y: 0.3 });
+
+        // Pressing Left flushes the latest hover position, then preserves every drag sample
+        // in FIFO order so macOS WindowServer receives smooth drag events before MouseUp.
+        q.push(InputAction::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: 0.3,
+            y: 0.3,
+        });
+        q.push(InputAction::PointerMoveAbs { x: 0.4, y: 0.3 });
+        q.push(InputAction::PointerMoveAbs { x: 0.5, y: 0.3 });
+        q.push(InputAction::PointerMoveAbs { x: 0.6, y: 0.3 });
+        q.push(InputAction::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+            x: 0.6,
+            y: 0.3,
+        });
+
+        let mut drained = Vec::new();
+        while let Some(act) = q.pop() {
+            drained.push(act);
+        }
+        assert_eq!(drained.len(), 6);
+        assert!(matches!(drained[0], InputAction::PointerMoveAbs { x, .. } if (x - 0.3).abs() < 1e-5));
+        assert!(matches!(drained[1], InputAction::PointerButton { pressed: true, .. }));
+        assert!(matches!(drained[2], InputAction::PointerMoveAbs { x, .. } if (x - 0.4).abs() < 1e-5));
+        assert!(matches!(drained[3], InputAction::PointerMoveAbs { x, .. } if (x - 0.5).abs() < 1e-5));
+        assert!(matches!(drained[4], InputAction::PointerMoveAbs { x, .. } if (x - 0.6).abs() < 1e-5));
+        assert!(matches!(drained[5], InputAction::PointerButton { pressed: false, .. }));
+    }
 
     #[test]
     fn cached_idr_is_only_safe_to_retransmit_before_any_pframe_advances_dpb() {

@@ -36,10 +36,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+/// Elevates the current thread to macOS `QOS_CLASS_USER_INTERACTIVE` so input injection, UDP
+/// probe/control handling, and cursor polling run on Apple Silicon P-cores ahead of background
+/// builds or heavy desktop load.
+pub fn elevate_realtime_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
@@ -797,6 +811,7 @@ pub struct MacInput {
     pressed_mask: u8,
     held_mods: u8,
     click_state: i64,
+    event_number: i64,
     last_pt: Option<CGPoint>,
     last_click: Option<(MouseButton, CGPoint, Instant)>,
     bounds_cache: DisplayBoundsCache,
@@ -814,6 +829,7 @@ impl MacInput {
             pressed_mask: 0,
             held_mods: 0,
             click_state: 1,
+            event_number: 0,
             last_pt: None,
             last_click: None,
             bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
@@ -924,6 +940,11 @@ impl InputInjector for MacInput {
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
+                                K_CG_MOUSE_EVENT_NUMBER,
+                                self.event_number,
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
                                 K_CG_MOUSE_EVENT_BUTTON_NUMBER,
                                 btn as i64,
                             );
@@ -952,6 +973,11 @@ impl InputInjector for MacInput {
                         if self.pressed_mask != 0 {
                             CGEventSetIntegerValueField(
                                 ev,
+                                K_CG_MOUSE_EVENT_NUMBER,
+                                self.event_number,
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
                                 K_CG_MOUSE_EVENT_BUTTON_NUMBER,
                                 btn as i64,
                             );
@@ -971,6 +997,20 @@ impl InputInjector for MacInput {
                     y,
                 } => {
                     let pt = to_pt(*x, *y);
+                    // If a prior UDP move dropped before a press, move the cursor onto `pt`
+                    // first so WindowServer & AppKit hover-target the exact window/titlebar.
+                    if *pressed
+                        && self.pressed_mask == 0
+                        && self.last_pt.is_none_or(|prev| {
+                            (prev.x - pt.x).abs() > 0.5 || (prev.y - pt.y).abs() > 0.5
+                        })
+                    {
+                        let mv = CGEventCreateMouseEvent(self.source, 5, pt, 0);
+                        if !mv.is_null() {
+                            CGEventSetFlags(mv, active_flags);
+                            mac_kb::post_event_and_release(mv);
+                        }
+                    }
                     self.last_pt = Some(pt);
                     let bit = match button {
                         MouseButton::Left => 1u8,
@@ -979,6 +1019,7 @@ impl InputInjector for MacInput {
                     };
                     if *pressed {
                         self.pressed_mask |= bit;
+                        self.event_number = self.event_number.wrapping_add(1).max(1);
                     } else {
                         self.pressed_mask &= !bit;
                     }
@@ -1002,6 +1043,7 @@ impl InputInjector for MacInput {
                     let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
                         CGEventSetFlags(ev, active_flags);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, self.event_number);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
                         mac_kb::post_event_and_release(ev);
@@ -1009,6 +1051,17 @@ impl InputInjector for MacInput {
                 }
                 InputAction::PointerDragStart { button, x, y } => {
                     let pt = to_pt(*x, *y);
+                    if self.pressed_mask == 0
+                        && self.last_pt.is_none_or(|prev| {
+                            (prev.x - pt.x).abs() > 0.5 || (prev.y - pt.y).abs() > 0.5
+                        })
+                    {
+                        let mv = CGEventCreateMouseEvent(self.source, 5, pt, 0);
+                        if !mv.is_null() {
+                            CGEventSetFlags(mv, active_flags);
+                            mac_kb::post_event_and_release(mv);
+                        }
+                    }
                     self.last_pt = Some(pt);
                     // Force clickState = 1 so macOS window titlebars begin dragging instead of
                     // interpreting a mobile tap + tap-hold + drag as a double-click (clickState = 2).
@@ -1020,6 +1073,7 @@ impl InputInjector for MacInput {
                         _ => 4u8,
                     };
                     self.pressed_mask |= bit;
+                    self.event_number = self.event_number.wrapping_add(1).max(1);
                     let (kind, btn) = match button {
                         MouseButton::Left => (1, 0),
                         MouseButton::Right => (3, 1),
@@ -1030,6 +1084,7 @@ impl InputInjector for MacInput {
                     let ev = CGEventCreateMouseEvent(self.source, kind, pt, btn);
                     if !ev.is_null() {
                         CGEventSetFlags(ev, active_flags);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, self.event_number);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn as i64);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
                         mac_kb::post_event_and_release(ev);

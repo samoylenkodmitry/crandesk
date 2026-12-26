@@ -346,9 +346,64 @@ fn adapt_region_for_viewport_resize(
     (!regions_approx_eq(reg, next)).then_some(next)
 }
 
-/// Computes the exact physical pixel dimensions `(w_px, h_px)` that `clamp_region_to_display(view_reg)`
-/// actually occupies on the viewer's screen inside `(canvas_w, canvas_h)` at `density`, so the host
-/// encodes ONLY the visible region at exact 1:1 resolution (zero wasted pixels).
+/// Computes the target stream pixel dimensions `(w_px, h_px)` for `clamp_region_to_display(view_reg)`
+/// inside `(canvas_w, canvas_h)` at `density`.
+///
+/// - On mobile (`is_mobile = true`), requests exact 1:1 physical Retina pixels so narrow phone
+///   viewports, overscrolled edges, and above-keyboard slices waste zero bandwidth.
+/// - On desktop (`is_mobile = false`), applies 2x chroma-compensated supersampling (with a 2560px
+///   unzoomed floor capped at native host display size) so 4:2:0 hardware HEVC/H.264 delivers
+///   effective 4:4:4 RGB text sharpness at any window size and avoids encoder teardowns on resize.
+fn compute_visible_stream_viewport_px_for_platform(
+    canvas_w: f32,
+    canvas_h: f32,
+    dw: f32,
+    dh: f32,
+    view_reg: (f32, f32, f32, f32),
+    density: f32,
+    is_mobile: bool,
+) -> (u32, u32) {
+    let (_, _, rw_dp, rh_dp) = view_fit_rect(canvas_w, canvas_h, dw, dh, view_reg);
+    let host_crop = clamp_region_to_display(view_reg);
+    let vis_frac_x = (host_crop.2 / view_reg.2.max(0.01)).clamp(0.1, 1.0);
+    let vis_frac_y = (host_crop.3 / view_reg.3.max(0.01)).clamp(0.1, 1.0);
+    let d = density.max(1.0);
+    let base_w = rw_dp * vis_frac_x * d;
+    let base_h = rh_dp * vis_frac_y * d;
+    if is_mobile {
+        return (
+            base_w.round().max(180.0) as u32,
+            base_h.round().max(180.0) as u32,
+        );
+    }
+    let unzoomed = host_crop.0 <= 0.002
+        && host_crop.1 <= 0.002
+        && host_crop.2 >= 0.996
+        && host_crop.3 >= 0.996;
+    let mut target_w = base_w * 2.0;
+    let mut target_h = base_h * 2.0;
+    if unzoomed && dw > 1.0 && dh > 1.0 {
+        let min_w = dw.min(2560.0);
+        if target_w < min_w {
+            let s = min_w / target_w.max(1.0);
+            target_w *= s;
+            target_h *= s;
+        }
+        if target_w >= dw * 0.78 || target_h >= dh * 0.78 {
+            target_w = dw;
+            target_h = dh;
+        } else {
+            let cap = (dw / target_w.max(1.0)).min(dh / target_h.max(1.0)).min(1.0);
+            target_w *= cap;
+            target_h *= cap;
+        }
+    }
+    (
+        target_w.round().max(180.0) as u32,
+        target_h.round().max(180.0) as u32,
+    )
+}
+
 fn compute_visible_stream_viewport_px(
     canvas_w: f32,
     canvas_h: f32,
@@ -357,14 +412,15 @@ fn compute_visible_stream_viewport_px(
     view_reg: (f32, f32, f32, f32),
     density: f32,
 ) -> (u32, u32) {
-    let (_, _, rw_dp, rh_dp) = view_fit_rect(canvas_w, canvas_h, dw, dh, view_reg);
-    let host_crop = clamp_region_to_display(view_reg);
-    let vis_frac_x = (host_crop.2 / view_reg.2.max(0.01)).clamp(0.1, 1.0);
-    let vis_frac_y = (host_crop.3 / view_reg.3.max(0.01)).clamp(0.1, 1.0);
-    let d = density.max(1.0);
-    let w_px = (rw_dp * vis_frac_x * d).round().max(180.0) as u32;
-    let h_px = (rh_dp * vis_frac_y * d).round().max(180.0) as u32;
-    (w_px, h_px)
+    compute_visible_stream_viewport_px_for_platform(
+        canvas_w,
+        canvas_h,
+        dw,
+        dh,
+        view_reg,
+        density,
+        cfg!(any(target_os = "ios", target_os = "android")),
+    )
 }
 
 /// Sends the exact visible physical viewport pixels BEFORE `SetRegion` so the host applies both
@@ -2741,25 +2797,56 @@ fn ViewerScreen(
                             }
                             false
                         }
-                    })
-                    .pointer_input((), {
-                        let h = host.clone();
-                        let vs = view_size.with(Clone::clone);
+                    }),
+                BoxSpec::new().content_alignment(Alignment::TOP_START),
+                move || {
+                    let frame = frame.clone();
+                    let cursor = cursor.clone();
+                    let state_canvas = state.clone();
+                    let host_canvas = host.clone();
+                    let view_size_canvas = view_size.clone();
+                    let view_size_state = view_size_state.clone();
+                    let frame_size_cell = frame_size_cell.clone();
+                    let disp_size_cell_canvas = disp_size_cell.clone();
+                    let region_cell_canvas = region_cell.clone();
+                    let stream_region_state = stream_region_state.clone();
+                    let stream_frame_size_state = stream_frame_size_state.clone();
+                    let preview_region_canvas = preview_region.clone();
+                    let trackpad_zoom_gen = trackpad_zoom_gen.clone();
+                    let preview_fallback_gen_canvas = preview_fallback_gen.clone();
+                    let top_clear_cell = top_clear_cell.clone();
+                    let density_cell_canvas = density_cell.clone();
+                    let cursor_cell_canvas = cursor_cell.clone();
+                    let sent_mods_ptr = sent_mods_ptr.clone();
+                    let tool_canvas = tool.clone();
+                    let drag_rect = drag_rect.clone();
+                    let gestures = gestures.clone();
+                    let kbd_open_ptr = kbd_open_ptr.clone();
+                    let frame_presented_inner = frame_presented_inner.clone();
+                    let vf_ptr = vf_ptr.clone();
+                    // Dedicated interactive remote canvas sibling underneath HUD/approval overlays
+                    // so clicking or hovering HUD buttons never leaks pointer events to the host.
+                    Box(
+                        Modifier::empty()
+                            .fill_max_size()
+                            .pointer_input((), {
+                        let h = host_canvas.clone();
+                        let vs = view_size_canvas.with(Clone::clone);
                         let fsc = frame_size_cell.with(Clone::clone);
-                        let dsc = disp_size_cell.with(Clone::clone);
-                        let rc = region_cell.with(Clone::clone);
-                        let cc = cursor_cell.with(Clone::clone);
-                        let tool_st = tool.clone();
+                        let dsc = disp_size_cell_canvas.with(Clone::clone);
+                        let rc = region_cell_canvas.with(Clone::clone);
+                        let cc = cursor_cell_canvas.with(Clone::clone);
+                        let tool_st = tool_canvas.clone();
                         let drag_st = drag_rect.clone();
                         let gs = gestures.with(Clone::clone);
                         let vf_ptr = vf_ptr.clone();
                         let sm_ptr = sent_mods_ptr.clone();
                         let kbd_open_ptr = kbd_open_ptr.clone();
-                        let pr_ptr = preview_region.clone();
+                        let pr_ptr = preview_region_canvas.clone();
                         let zg_ptr = trackpad_zoom_gen.clone();
-                        let pf_ptr = preview_fallback_gen.clone();
+                        let pf_ptr = preview_fallback_gen_canvas.clone();
                         let tcc_ptr = top_clear_cell.with(Clone::clone);
-                        let dens_ptr = density_cell.with(Clone::clone);
+                        let dens_ptr = density_cell_canvas.with(Clone::clone);
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -3567,7 +3654,7 @@ fn ViewerScreen(
                     }),
                 BoxSpec::new().content_alignment(Alignment::TOP_START),
                 move || {
-                    let preview_gl = preview_region.clone();
+                    let preview_gl = preview_region_canvas.clone();
                     let stream_reg_gl = stream_region_state.clone();
                     let stream_sz_gl = stream_frame_size_state.clone();
                     let view_sz_gl = view_size_state.clone();
@@ -3588,8 +3675,8 @@ fn ViewerScreen(
                         )
                     });
                     let on_presented = frame_presented_inner.clone();
-                    let hw_frames = if state.using_hw_video {
-                        host.0.video_frames()
+                    let hw_frames = if state_canvas.using_hw_video {
+                        host_canvas.0.video_frames()
                     } else {
                         None
                     };
@@ -3622,7 +3709,7 @@ fn ViewerScreen(
 
                     // Drag-to-zoom selection rectangle overlay.
                     if let Some((x0, y0, x1, y1)) = drag_rect.get() {
-                        let (vw, vh) = view_size.with(|c| c.get());
+                        let (vw, vh) = view_size_canvas.with(|c| c.get());
                         let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, display_reg);
                         let rx = ox + x0 * rw;
                         let ry = oy + y0 * rh;
@@ -3642,9 +3729,9 @@ fn ViewerScreen(
                     // High-contrast local cursor pointer ring projected through `display_reg` so it
                     // stays subpixel-accurate during active pinch and border overscroll.
                     if cursor.is_some() {
-                        let (vw, vh) = view_size.with(|c| c.get());
+                        let (vw, vh) = view_size_canvas.with(|c| c.get());
                         let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, display_reg);
-                        let (cx_disp, cy_disp) = cursor_cell.with(|c| c.get());
+                        let (cx_disp, cy_disp) = cursor_cell_canvas.with(|c| c.get());
                         let sx = ox + ((cx_disp - display_reg.0) / display_reg.2.max(0.001)) * rw;
                         let sy = oy + ((cy_disp - display_reg.1) / display_reg.3.max(0.001)) * rh;
                         if sx >= -12.0 && sx <= vw + 12.0 && sy >= -12.0 && sy <= vh + 12.0 {
@@ -3674,6 +3761,8 @@ fn ViewerScreen(
                             );
                         }
                     }
+                },
+            );
 
                     if !state.pending_approvals.is_empty() {
                         Box(
@@ -4738,33 +4827,93 @@ mod tests {
     {
         // iPhone 17 Pro Max (440x956 dp @ 3x = 1320x2868 px) viewing 16:9 Mac at 1.0x:
         // visible video box is 440 x 247.5 dp -> exact 1320 x 743 physical px!
-        let (w_full, h_full) = compute_visible_stream_viewport_px(
+        let (w_full, h_full) = compute_visible_stream_viewport_px_for_platform(
             440.0,
             956.0,
             3840.0,
             2160.0,
             (0.0, 0.0, 1.0, 1.0),
             3.0,
+            true,
         );
         assert_eq!((w_full, h_full), (1320, 743));
 
         // Zoomed above-keyboard (440x620 @ 3x): visible crop fills 1320x1860 physical px!
         let above_kbd = (0.37, 0.17, 0.2588, 0.6485);
-        let (w_kbd, h_kbd) =
-            compute_visible_stream_viewport_px(440.0, 620.0, 3840.0, 2160.0, above_kbd, 3.0);
+        let (w_kbd, h_kbd) = compute_visible_stream_viewport_px_for_platform(
+            440.0,
+            620.0,
+            3840.0,
+            2160.0,
+            above_kbd,
+            3.0,
+            true,
+        );
         assert!((w_kbd as i32 - 1320).abs() <= 4 && (h_kbd as i32 - 1860).abs() <= 4);
 
         // Overscrolled 50% down (only bottom half of viewport shows Mac): requests half height!
         let overscrolled = (0.37, -0.50, 0.2588, 1.0);
-        let (w_ov, h_ov) = compute_visible_stream_viewport_px(
+        let (w_ov, h_ov) = compute_visible_stream_viewport_px_for_platform(
             440.0,
             956.0,
             3840.0,
             2160.0,
             overscrolled,
             3.0,
+            true,
         );
         assert_eq!(w_ov, 1320);
         assert!((h_ov as i32 - 1434).abs() <= 8, "got {w_ov}x{h_ov}");
+
+        // Desktop viewers supersample 2x for 4:2:0 chroma crispness and stay locked to native
+        // resolution across normal window sizes (zero blurry 360p/744p downscale or resize storms).
+        assert_eq!(
+            compute_visible_stream_viewport_px_for_platform(
+                1590.0,
+                928.0,
+                3200.0,
+                1800.0,
+                (0.0, 0.0, 1.0, 1.0),
+                1.0,
+                false,
+            ),
+            (3200, 1800)
+        );
+        assert_eq!(
+            compute_visible_stream_viewport_px_for_platform(
+                640.0,
+                480.0,
+                3200.0,
+                1800.0,
+                (0.0, 0.0, 1.0, 1.0),
+                1.0,
+                false,
+            ),
+            (3200, 1800)
+        );
+        assert_eq!(
+            compute_visible_stream_viewport_px_for_platform(
+                640.0,
+                480.0,
+                3840.0,
+                2160.0,
+                (0.0, 0.0, 1.0, 1.0),
+                1.0,
+                false,
+            ),
+            (2560, 1440)
+        );
+        assert_eq!(
+            compute_visible_stream_viewport_px_for_platform(
+                1590.0,
+                928.0,
+                3840.0,
+                2160.0,
+                (0.0, 0.0, 1.0, 1.0),
+                1.0,
+                false,
+            ),
+            (3840, 2160)
+        );
     }
 }

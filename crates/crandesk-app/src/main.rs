@@ -131,7 +131,7 @@ fn main() {
             return;
         }
         let start_visible = !tray_mode || connect_ep.is_some();
-        crandesk_app::desktop_shell::run(connect_ep, start_visible, share_on_start);
+        crandesk_app::desktop_shell::run(connect_ep, start_visible, share_on_start, host_name);
     }
 }
 

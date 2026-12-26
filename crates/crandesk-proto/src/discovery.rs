@@ -498,13 +498,17 @@ pub fn discover_lan(port: u16, timeout: std::time::Duration) -> Vec<(std::net::S
     found.into_values().collect()
 }
 
-/// Sends a direct unicast discovery query to `addr` (e.g. Tailscale IP or cross-subnet IP).
+/// Sends a direct unicast discovery query to `addr` (e.g. Tailscale IP, Wi-Fi power-save host,
+/// or cross-subnet IP), retrying once halfway through `timeout` so a single dropped Wi-Fi
+/// beacon/power-save packet never hides an online host.
 #[cfg(feature = "std")]
 pub fn probe_direct(
     addr: std::net::SocketAddr,
     timeout: std::time::Duration,
 ) -> Option<(std::net::SocketAddr, Answer)> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
     let nonce = crate::now_ns();
     let query = Query::new(nonce).encode();
     let bind_addr: SocketAddr = if addr.is_ipv4() {
@@ -513,25 +517,48 @@ pub fn probe_direct(
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
     let udp = UdpSocket::bind(bind_addr).ok()?;
-    udp.set_read_timeout(Some(timeout)).ok()?;
-    udp.send_to(&query, addr).ok()?;
+    let half = (timeout / 2).max(Duration::from_millis(60));
+    let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 512];
-    let (n, src) = udp.recv_from(&mut buf).ok()?;
-    let mut ans = Answer::decode(&buf[..n])?;
-    if ans.nonce != nonce {
-        return None;
+
+    for attempt in 0..2 {
+        let _ = udp.send_to(&query, addr);
+        let slice_end = if attempt == 0 {
+            (Instant::now() + half).min(deadline)
+        } else {
+            deadline
+        };
+        while let Some(rem) = slice_end.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            let _ = udp.set_read_timeout(Some(rem));
+            match udp.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if let Some(mut ans) = Answer::decode(&buf[..n])
+                        && ans.nonce == nonce
+                    {
+                        if !ans.candidates.iter().any(|c| c.ip == src.ip() && c.port == ans.port) {
+                            ans.candidates.insert(
+                                0,
+                                CandidateAddr {
+                                    ip: src.ip(),
+                                    port: ans.port,
+                                    kind: PathKind::classify_ip(src.ip()),
+                                },
+                            );
+                        }
+                        return Some((src, ans));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
     }
-    if !ans.candidates.iter().any(|c| c.ip == src.ip() && c.port == ans.port) {
-        ans.candidates.insert(
-            0,
-            CandidateAddr {
-                ip: src.ip(),
-                port: ans.port,
-                kind: PathKind::classify_ip(src.ip()),
-            },
-        );
-    }
-    Some((src, ans))
+    None
 }
 
 /// Queries a LAN-discovered host for reachable peer hints (e.g. online Tailscale and cross-subnet
@@ -590,7 +617,7 @@ pub fn spawn_responder(
     let udp: UdpSocket = sock.into();
     udp.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
 
-    Ok(std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("crandesk-discovery".into())
         .spawn(move || {
             let mut buf = [0u8; 512];
@@ -619,7 +646,7 @@ pub fn spawn_responder(
                     Err(_) => break,
                 }
             }
-        })?)
+        })
 }
 
 #[cfg(test)]
@@ -680,5 +707,44 @@ mod tests {
         let v6_decoded = PeersAnswer::decode(&v6_encoded).expect("decode v6 peers answer");
         assert!(!v6_decoded.peers.is_empty());
         assert!(v6_decoded.peers.len() < 20);
+    }
+
+    #[test]
+    fn probe_direct_retries_after_dropped_first_packet() {
+        use std::net::UdpSocket;
+        use std::thread;
+        use std::time::Duration;
+
+        let responder = UdpSocket::bind("127.0.0.1:0").expect("bind responder");
+        let addr = responder.local_addr().expect("local addr");
+        responder
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .expect("set timeout");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            // Drop first probe packet (simulates sleeping Wi-Fi peer dropping wake beacon).
+            let (n1, _src1) = responder.recv_from(&mut buf).expect("recv first probe");
+            let q1 = Query::decode(&buf[..n1]).expect("decode first query");
+            // Answer the second retry packet.
+            let (n2, src2) = responder.recv_from(&mut buf).expect("recv retry probe");
+            let q2 = Query::decode(&buf[..n2]).expect("decode retry query");
+            assert_eq!(q1.nonce, q2.nonce);
+            let ans = Answer {
+                version: PROTOCOL_VERSION,
+                nonce: q2.nonce,
+                port: addr.port(),
+                fingerprint: [7u8; FINGERPRINT_LEN],
+                caps: crate::caps::HOST,
+                name: "sleepy-peer".into(),
+                candidates: Vec::new(),
+            };
+            responder.send_to(&ans.encode(), src2).expect("send answer");
+        });
+
+        let found = probe_direct(addr, Duration::from_millis(500));
+        handle.join().expect("join responder");
+        let (_src, ans) = found.expect("probe_direct must succeed on retry");
+        assert_eq!(ans.name, "sleepy-peer");
+        assert_eq!(ans.fingerprint, [7u8; FINGERPRINT_LEN]);
     }
 }

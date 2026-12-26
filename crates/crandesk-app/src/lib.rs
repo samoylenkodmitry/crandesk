@@ -62,6 +62,7 @@ pub struct AppController {
     ios_hid_bridge: Arc<Mutex<Option<String>>>,
     shared: Arc<Mutex<client::ViewerShared>>,
     session: Arc<Mutex<Option<ViewerSession>>>,
+    pending_viewport: Arc<Mutex<Option<(u32, u32)>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     host: Arc<Mutex<Option<RunningHost>>>,
     last_bitmap: Arc<Mutex<(u64, Option<ImageBitmap>)>>,
@@ -100,12 +101,22 @@ fn primary_local_ipv4() -> String {
 
 impl AppController {
     pub fn new(initial_connect: Option<String>, start_sharing: bool) -> Self {
+        Self::new_with_name(initial_connect, start_sharing, None)
+    }
+
+    pub fn new_with_name(
+        initial_connect: Option<String>,
+        start_sharing: bool,
+        custom_name: Option<String>,
+    ) -> Self {
         let dir = default_config_dir();
         let identity = load_or_create_identity(&dir)
             .unwrap_or_else(|_| Identity::generate().expect("generate identity"));
         let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
         let known_peers = Arc::new(Mutex::new(KnownPeersStore::load(&dir)));
-        let self_name = sys_info::local_hostname();
+        let self_name = custom_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(sys_info::local_hostname);
         let initial_ip = primary_local_ipv4();
 
         let ctrl = Self {
@@ -120,6 +131,7 @@ impl AppController {
             ios_hid_bridge: Arc::new(Mutex::new(None)),
             shared: Arc::new(Mutex::new(client::ViewerShared::default())),
             session: Arc::new(Mutex::new(None)),
+            pending_viewport: Arc::new(Mutex::new(None)),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             host: Arc::new(Mutex::new(None)),
             last_bitmap: Arc::new(Mutex::new((0, None))),
@@ -257,7 +269,7 @@ impl AppController {
                         }
                         let src_addr = SocketAddr::new(src.ip(), ans.port);
                         let src_rtt = measured_src_rtt
-                            .or_else(|| sys_info::probe_rtt_ms(src_addr, Duration::from_millis(280)));
+                            .or_else(|| sys_info::probe_rtt_ms(src_addr, Duration::from_millis(650)));
                         let mut chosen = (PathKind::classify_ip(src.ip()), src_addr, src_rtt);
                         let mut verified_eps = vec![src_addr];
                         for c in &ans.candidates {
@@ -311,9 +323,9 @@ impl AppController {
                     };
 
                 // 1. LAN UDP broadcast discovery — skip self, keep reachable source addr, upgrade
-                // only to faster verified candidates.
+                // only to faster verified candidates. Wait 1.1s so Wi-Fi power-save hosts wake.
                 let mut lan_hosts: Vec<SocketAddr> = Vec::new();
-                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(750)) {
+                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(1100)) {
                     if ans.fingerprint == self_fp || src.ip().is_loopback() {
                         continue;
                     }
@@ -373,8 +385,9 @@ impl AppController {
                     }
                 }
 
-                // 3. Probe all unicast targets in parallel so cross-subnet LAN and Tailscale
-                //    hosts resolve in a single ~350 ms RTT window instead of sequentially.
+                // 3. Probe all unicast targets in parallel so cross-subnet LAN, Tailscale, and
+                //    Wi-Fi power-save hosts (which can take 400–800 ms on first wake packet)
+                //    resolve in a single parallel ~1.1 s window with built-in retry.
                 if !unicast_targets.is_empty() {
                     let probed = Mutex::new(Vec::<(SocketAddr, Answer, f32)>::new());
                     std::thread::scope(|s| {
@@ -383,7 +396,7 @@ impl AppController {
                             s.spawn(move || {
                                 let t0 = Instant::now();
                                 if let Some((src, ans)) =
-                                    probe_direct(target, Duration::from_millis(350))
+                                    probe_direct(target, Duration::from_millis(1100))
                                 {
                                     let rtt = t0.elapsed().as_secs_f32() * 1000.0;
                                     probed.lock().push((src, ans, rtt));
@@ -406,8 +419,37 @@ impl AppController {
                 }
 
                 let mut cards: Vec<PeerCard> = by_fp.into_values().collect();
+                let self_fp_hex = format_fp_hex(&self_fp);
 
-                // 4. Previously trusted peers not currently answering (excluding self)
+                // 4. Previously discovered hosts (known_peers.json) not currently answering:
+                //    keeps their freshest verified IP visible under Saved Peers even while asleep.
+                for kp in known.lock().peers() {
+                    if kp.fingerprint_hex == self_fp_hex {
+                        continue;
+                    }
+                    let Some(ep) = kp.endpoints.iter().find_map(|s| {
+                        let sa: SocketAddr = s.parse().ok()?;
+                        (!sa.ip().is_loopback() && !local_ips.contains(&sa.ip())).then_some(sa)
+                    }) else {
+                        continue;
+                    };
+                    let ep_str = ep.to_string();
+                    if !cards
+                        .iter()
+                        .any(|c| c.endpoint == ep_str || c.name.eq_ignore_ascii_case(&kp.name))
+                    {
+                        cards.push(PeerCard {
+                            name: kp.name.clone(),
+                            endpoint: ep_str,
+                            path_kind: Some(PathKind::classify_ip(ep.ip())),
+                            rtt_ms: None,
+                            trusted: false,
+                            online: false,
+                        });
+                    }
+                }
+
+                // 5. Previously trusted peers not already listed (excluding self)
                 for saved in trust.lock().peers() {
                     if saved.pubkey_hex == self_pub_hex {
                         continue;
@@ -416,7 +458,10 @@ impl AppController {
                         && !addr
                             .parse::<std::net::IpAddr>()
                             .is_ok_and(|ip| ip.is_loopback() || local_ips.contains(&ip))
-                        && !cards.iter().any(|c| c.endpoint.starts_with(addr.as_str()))
+                        && !cards.iter().any(|c| {
+                            c.endpoint.starts_with(addr.as_str())
+                                || c.name.eq_ignore_ascii_case(&saved.name)
+                        })
                     {
                         cards.push(PeerCard {
                             name: saved.name.clone(),
@@ -459,6 +504,7 @@ impl AppController {
         let name = self.self_name.clone();
         let shared = self.shared.clone();
         let session = self.session.clone();
+        let pending_vp = self.pending_viewport.clone();
         let known = self.known_peers.clone();
         let self_fp = fingerprint(&self.identity.public_key());
         {
@@ -492,6 +538,9 @@ impl AppController {
                     shared.clone(),
                 ) {
                     Ok(s) => {
+                        if let Some((vw, vh)) = pending_vp.lock().take() {
+                            s.set_viewport_px(vw, vh);
+                        }
                         *session.lock() = Some(s);
                         // Cache the peer's verified LAN + Tailscale endpoints for future automatic
                         // discovery (especially helpful after a first-time manual IP connect).
@@ -933,6 +982,8 @@ impl DeskUiHost for AppController {
     fn on_viewport_size(&self, width_px: u32, height_px: u32) {
         if let Some(ref s) = *self.session.lock() {
             s.set_viewport_px(width_px, height_px);
+        } else {
+            *self.pending_viewport.lock() = Some((width_px, height_px));
         }
     }
 
