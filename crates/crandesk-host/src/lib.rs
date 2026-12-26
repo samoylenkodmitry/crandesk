@@ -176,6 +176,10 @@ pub trait ScreenCapturer: Send {
     /// Informs the capturer of the viewer's physical viewport pixels so zoomed crops stay sharp
     /// at 1:1 native viewer resolution without wasting encoder/decoder budget.
     fn set_client_viewport(&mut self, _width_px: u32, _height_px: u32) {}
+    /// Current target encoded output dimensions `(stream_w, stream_h)` when known.
+    fn current_stream_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 

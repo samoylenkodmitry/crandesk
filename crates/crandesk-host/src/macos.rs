@@ -275,34 +275,18 @@ fn compute_capture_and_stream_sizes(
     if area > MAX_STREAM_PIXELS {
         stream_scale *= (MAX_STREAM_PIXELS / area).sqrt();
     }
-    // Adapt encoded stream dimensions to the viewer's physical viewport so mobile devices get
-    // crisp native/supersampled pixels at 3-5x smaller IDRs and 3x faster encode/decode without
-    // losing any detail on 4K/5K desktop viewers or zoomed crops:
-    // - Zoomed crops (`!full_screen`): cap to 1.15x physical viewport (exact 1:1 native detail).
-    // - Full-screen (`full_screen`): cap to 1.5x fitted viewport box with a crisp 1600px width
-    //   floor (so 960x2142 portrait phones get 1600x900 supersampled instead of wasted 4K,
-    //   while 2560x1440+ desktops and 2800x1752 tablets keep full native 4K).
+    // Adapt encoded stream dimensions to exact 1:1 of the viewer's physical displayed pixel box
+    // (never upscaling past the captured source pixels `cap_w x cap_h`). Guarantees we send ONLY
+    // the visible region at the exact resolution the user sees — zero wasted pixels on phones,
+    // above-keyboard slices, overscrolled edges, or resized desktop windows, while 4K desktops
+    // still receive full native 3840x2160.
     if let Some((vw, vh)) = client_viewport_px
-        && vw >= 320
-        && vh >= 320
+        && vw >= 180
+        && vh >= 180
     {
-        if !full_screen {
-            let target_w = (vw as f64 * 1.15).min(max_w as f64);
-            let target_h = (vh as f64 * 1.15).min(max_w as f64);
-            let fit_s = (target_w / cap_w as f64).min(target_h / cap_h as f64);
-            if fit_s < stream_scale {
-                stream_scale = fit_s.max(320.0 / cap_w as f64).max(180.0 / cap_h as f64);
-            }
-        } else {
-            let fit_box_scale = (vw as f64 / cap_w as f64).min(vh as f64 / cap_h as f64);
-            let fit_w = cap_w as f64 * fit_box_scale;
-            let fit_h = cap_h as f64 * fit_box_scale;
-            let target_w = (fit_w * 1.5).max(1600.0).min(max_w as f64);
-            let target_h = (fit_h * 1.5).max(900.0).min(max_w as f64);
-            let full_s = (target_w / cap_w as f64).min(target_h / cap_h as f64);
-            if full_s < stream_scale {
-                stream_scale = full_s.max(320.0 / cap_w as f64).max(180.0 / cap_h as f64);
-            }
+        let fit_s = (vw as f64 / cap_w as f64).min(vh as f64 / cap_h as f64);
+        if fit_s < stream_scale {
+            stream_scale = fit_s.max(320.0 / cap_w as f64).max(180.0 / cap_h as f64);
         }
     }
 
@@ -579,7 +563,7 @@ impl ScreenCapturer for MacCapturer {
     }
 
     fn set_client_viewport(&mut self, width_px: u32, height_px: u32) {
-        let next = (width_px >= 320 && height_px >= 320).then_some((width_px, height_px));
+        let next = (width_px >= 180 && height_px >= 180).then_some((width_px, height_px));
         if self.client_viewport_px == next {
             return;
         }
@@ -606,6 +590,10 @@ impl ScreenCapturer for MacCapturer {
             );
             self.apply_config();
         }
+    }
+
+    fn current_stream_size(&self) -> Option<(u32, u32)> {
+        Some((self.stream_w, self.stream_h))
     }
 
     fn set_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
@@ -1336,7 +1324,7 @@ mod tests {
         assert!((stream_mid.0 as u64) * (stream_mid.1 as u64) <= 3840 * 2160);
         assert_eq!(cap_mid, (1920, 1776));
 
-        // Phone viewport (1179x2556) zoomed on 6K caps stream cleanly near native phone pixels.
+        // Phone viewport (1179x2556) zoomed on 6K caps stream to exact 1:1 native phone pixels.
         let (_cap_ph, stream_ph) = compute_capture_and_stream_sizes(
             6400,
             3600,
@@ -1347,10 +1335,10 @@ mod tests {
             (0.25, 0.0, 0.26, 1.0),
             Some((1179, 2556)),
         );
-        assert!(stream_ph.0 <= 1360 && stream_ph.1 <= 2944, "got {stream_ph:?}");
+        assert!(stream_ph.0 <= 1184 && stream_ph.1 <= 2560, "got {stream_ph:?}");
 
-        // Unzoomed portrait phone (960x2142) on 4K caps stream to crisp 1600x900 (1.67x supersampled)
-        // instead of wasting 4K encode/Wi-Fi bandwidth into a 960x540 box; 4K desktop keeps 3840x2160.
+        // Unzoomed portrait phone (960x2142) on 4K streams exact 1:1 visible pixels (960x540)
+        // instead of wasting bandwidth; 4K desktop keeps full 3840x2160.
         let (_cap_p9, stream_p9) = compute_capture_and_stream_sizes(
             3840,
             2160,
@@ -1361,7 +1349,31 @@ mod tests {
             (0.0, 0.0, 1.0, 1.0),
             Some((960, 2142)),
         );
-        assert_eq!(stream_p9, (1600, 900));
+        assert_eq!(stream_p9, (960, 540));
+        // iPhone 17 Pro Max (1320x2868) full-screen 4K streams exact 1:1 1320x742.
+        let (_cap_ip, stream_ip) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            3840,
+            false,
+            (0.0, 0.0, 1.0, 1.0),
+            Some((1320, 2868)),
+        );
+        assert_eq!(stream_ip, (1320, 742));
+        // Above-keyboard zoomed crop (1320x1860 visible px) streams exact 1:1 without exceeding viewport.
+        let (_cap_kbd, stream_kbd) = compute_capture_and_stream_sizes(
+            3840,
+            2160,
+            3840,
+            2160,
+            3840,
+            false,
+            (0.25, 0.15, 0.50, 0.70),
+            Some((1320, 1860)),
+        );
+        assert!(stream_kbd.0 <= 1328 && stream_kbd.1 <= 1872, "got {stream_kbd:?}");
         let (_cap_desk, stream_desk) = compute_capture_and_stream_sizes(
             3840,
             2160,

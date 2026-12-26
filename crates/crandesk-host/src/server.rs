@@ -1216,6 +1216,16 @@ fn serve_session(
         }
         if let Some((vw, vh)) = viewport_state.lock().take() {
             capturer.set_client_viewport(vw, vh);
+            #[cfg(target_os = "macos")]
+            if let Some((sw, sh)) = capturer.current_stream_size()
+                && let Some((ref mut cached, ref mut at, ref mut needs_refresh)) = still_frame
+                && (cached.target_width != sw || cached.target_height != sh)
+            {
+                cached.target_width = sw;
+                cached.target_height = sh;
+                *at = Instant::now() - Duration::from_secs(1);
+                *needs_refresh = true;
+            }
         }
         pref_codec = codec_mode;
         max_fps = fps;
@@ -1267,28 +1277,50 @@ fn serve_session(
             if let Some((ref mut cached, at, ref mut needs_refresh)) = still_frame
                 && *needs_refresh
                 && at.elapsed() >= Duration::from_millis(250)
-                && let Some(ref mut venc) = video_encoder
-                && venc.in_flight() == 0
+                && video_encoder.as_ref().is_none_or(|v| v.in_flight() == 0)
             {
                 *needs_refresh = false;
                 cached.t_capture_ns = now_ns();
                 let (sw, sh) = cached.stream_size();
-                let meta = crate::EncodedVideoMeta {
-                    width: sw as u16,
-                    height: sh as u16,
-                    codec: venc.codec(),
-                    cursor_baked: cached.cursor_baked,
-                    ack_input_seq: last_input_seq.load(Ordering::Acquire),
-                    t_capture_ns: cached.t_capture_ns,
-                    region_tag: cached.region_tag,
-                    encoder_gen: encoder_gen.load(Ordering::Acquire),
-                };
-                let _ = venc.submit_async(
-                    cached,
-                    crate::RecoveryRequest::None,
-                    meta,
-                    &video_sink,
-                );
+                if let Some(ref venc) = video_encoder
+                    && video_dims != (sw, sh, venc.codec())
+                {
+                    let wc = venc.codec();
+                    let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+                    encoder_gen.fetch_add(1, Ordering::AcqRel);
+                    drop(video_encoder.take());
+                    sender_state.lock().last_idr = None;
+                    video_encoder = video_enc::open_video_encoder(
+                        wc,
+                        sw,
+                        sh,
+                        enc_fps,
+                        bitrate_bps,
+                        Some(video_sink.clone()),
+                        Some(ltr_tracker.clone()),
+                    );
+                    video_dims = (sw, sh, wc);
+                    recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
+                }
+                if let Some(ref mut venc) = video_encoder {
+                    let rec = if recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel) != RECOVERY_NONE
+                    {
+                        crate::RecoveryRequest::ForceIdr
+                    } else {
+                        crate::RecoveryRequest::None
+                    };
+                    let meta = crate::EncodedVideoMeta {
+                        width: sw as u16,
+                        height: sh as u16,
+                        codec: venc.codec(),
+                        cursor_baked: cached.cursor_baked,
+                        ack_input_seq: last_input_seq.load(Ordering::Acquire),
+                        t_capture_ns: cached.t_capture_ns,
+                        region_tag: cached.region_tag,
+                        encoder_gen: encoder_gen.load(Ordering::Acquire),
+                    };
+                    let _ = venc.submit_async(cached, rec, meta, &video_sink);
+                }
             }
             continue;
         };
