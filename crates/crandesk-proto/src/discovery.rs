@@ -11,10 +11,151 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const KIND_QUERY: u8 = 1;
 const KIND_ANSWER: u8 = 2;
+const KIND_PEERS_QUERY: u8 = 3;
+const KIND_PEERS_ANSWER: u8 = 4;
 /// Fixed query length (>= max possible answer length).
 pub const QUERY_LEN: usize = 224;
 pub const MAX_NAME: usize = 40;
 pub const MAX_CANDIDATES: usize = 8;
+/// Maximum endpoint hints carried inside a single [`PeersAnswer`] (`<= QUERY_LEN`).
+pub const MAX_PEER_HINTS: usize = 24;
+
+/// One reachable CranDesk host endpoint gossiped over LAN discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PeerHint {
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+/// Discovery request asking a LAN host for reachable peer endpoints it knows about
+/// (e.g. online Tailscale or cross-subnet peers that mobile clients cannot query directly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeersQuery {
+    pub version: u16,
+    pub nonce: u64,
+}
+
+impl PeersQuery {
+    pub fn new(nonce: u64) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            nonce,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; QUERY_LEN] {
+        let mut buf = [0u8; QUERY_LEN];
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4] = KIND_PEERS_QUERY;
+        buf[5..7].copy_from_slice(&self.version.to_le_bytes());
+        buf[7..15].copy_from_slice(&self.nonce.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 15 || bytes[0..4] != MAGIC || bytes[4] != KIND_PEERS_QUERY {
+            return None;
+        }
+        Some(Self {
+            version: u16::from_le_bytes([bytes[5], bytes[6]]),
+            nonce: u64::from_le_bytes(bytes[7..15].try_into().ok()?),
+        })
+    }
+}
+
+/// Discovery response carrying known online CranDesk host endpoints (strictly `<= QUERY_LEN`
+/// to guarantee zero reflection/amplification).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeersAnswer {
+    pub version: u16,
+    pub nonce: u64,
+    pub peers: Vec<PeerHint>,
+}
+
+impl PeersAnswer {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(192);
+        out.extend_from_slice(&MAGIC);
+        out.push(KIND_PEERS_ANSWER);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        let count_pos = out.len();
+        out.push(0);
+        let mut written = 0u8;
+        for p in self.peers.iter().take(MAX_PEER_HINTS) {
+            let entry_len = match p.ip {
+                IpAddr::V4(_) => 1 + 2 + 4,
+                IpAddr::V6(_) => 1 + 2 + 16,
+            };
+            if out.len() + entry_len > QUERY_LEN {
+                break;
+            }
+            match p.ip {
+                IpAddr::V4(v4) => {
+                    out.push(4);
+                    out.extend_from_slice(&p.port.to_le_bytes());
+                    out.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    out.push(6);
+                    out.extend_from_slice(&p.port.to_le_bytes());
+                    out.extend_from_slice(&v6.octets());
+                }
+            }
+            written += 1;
+        }
+        out[count_pos] = written;
+        debug_assert!(
+            out.len() <= QUERY_LEN,
+            "peers answer must not exceed query size"
+        );
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 16 || bytes[0..4] != MAGIC || bytes[4] != KIND_PEERS_ANSWER {
+            return None;
+        }
+        let version = u16::from_le_bytes([bytes[5], bytes[6]]);
+        let nonce = u64::from_le_bytes(bytes[7..15].try_into().ok()?);
+        let count = (bytes[15] as usize).min(MAX_PEER_HINTS);
+        let mut at = 16;
+        let mut peers = Vec::with_capacity(count);
+        for _ in 0..count {
+            if at + 3 > bytes.len() {
+                break;
+            }
+            let fam = bytes[at];
+            let port = u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]);
+            at += 3;
+            let ip = match fam {
+                4 => {
+                    if at + 4 > bytes.len() {
+                        break;
+                    }
+                    let oct: [u8; 4] = bytes[at..at + 4].try_into().ok()?;
+                    at += 4;
+                    IpAddr::V4(Ipv4Addr::from(oct))
+                }
+                6 => {
+                    if at + 16 > bytes.len() {
+                        break;
+                    }
+                    let oct: [u8; 16] = bytes[at..at + 16].try_into().ok()?;
+                    at += 16;
+                    IpAddr::V6(Ipv6Addr::from(oct))
+                }
+                _ => break,
+            };
+            peers.push(PeerHint { ip, port });
+        }
+        Some(Self {
+            version,
+            nonce,
+            peers,
+        })
+    }
+}
 
 /// Sanitizes a peer display name to fit discovery packets.
 pub fn clean_name(name: &str) -> String {
@@ -393,6 +534,40 @@ pub fn probe_direct(
     Some((src, ans))
 }
 
+/// Queries a LAN-discovered host for reachable peer hints (e.g. online Tailscale and cross-subnet
+/// CranDesk hosts that mobile devices cannot discover via local broadcast or CLI).
+#[cfg(feature = "std")]
+pub fn query_peer_hints(
+    addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> Vec<PeerHint> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    let nonce = crate::now_ns();
+    let query = PeersQuery::new(nonce).encode();
+    let bind_addr: SocketAddr = if addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let Ok(udp) = UdpSocket::bind(bind_addr) else {
+        return Vec::new();
+    };
+    if udp.set_read_timeout(Some(timeout)).is_err() || udp.send_to(&query, addr).is_err() {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 512];
+    let Ok((n, _src)) = udp.recv_from(&mut buf) else {
+        return Vec::new();
+    };
+    let Some(ans) = PeersAnswer::decode(&buf[..n]) else {
+        return Vec::new();
+    };
+    if ans.nonce != nonce {
+        return Vec::new();
+    }
+    ans.peers
+}
+
 /// Runs a UDP discovery responder on `port` (`SO_REUSEPORT` where supported).
 #[cfg(feature = "std")]
 pub fn spawn_responder(
@@ -445,4 +620,65 @@ pub fn spawn_responder(
                 }
             }
         })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_query_and_answer_roundtrip_and_never_amplify() {
+        let q = PeersQuery::new(0x1122_3344_5566_7788);
+        let qbytes = q.encode();
+        assert_eq!(qbytes.len(), QUERY_LEN);
+        assert_eq!(PeersQuery::decode(&qbytes), Some(q));
+        assert!(Query::decode(&qbytes).is_none());
+
+        let mut hints = Vec::new();
+        for i in 1..=30u8 {
+            hints.push(PeerHint {
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, i)),
+                port: 9970,
+            });
+        }
+        let ans = PeersAnswer {
+            version: PROTOCOL_VERSION,
+            nonce: q.nonce,
+            peers: hints,
+        };
+        let encoded = ans.encode();
+        assert!(
+            encoded.len() <= QUERY_LEN,
+            "answer len {} exceeded QUERY_LEN {}",
+            encoded.len(),
+            QUERY_LEN
+        );
+        let decoded = PeersAnswer::decode(&encoded).expect("decode peers answer");
+        assert_eq!(decoded.nonce, q.nonce);
+        assert_eq!(decoded.peers.len(), MAX_PEER_HINTS);
+        assert_eq!(
+            decoded.peers[0],
+            PeerHint {
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                port: 9970
+            }
+        );
+
+        // Mixed IPv6 hints must also respect the QUERY_LEN ceiling without overflow.
+        let v6_ans = PeersAnswer {
+            version: PROTOCOL_VERSION,
+            nonce: 42,
+            peers: (0..20u16)
+                .map(|i| PeerHint {
+                    ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, i + 1)),
+                    port: 9970,
+                })
+                .collect(),
+        };
+        let v6_encoded = v6_ans.encode();
+        assert!(v6_encoded.len() <= QUERY_LEN);
+        let v6_decoded = PeersAnswer::decode(&v6_encoded).expect("decode v6 peers answer");
+        assert!(!v6_decoded.peers.is_empty());
+        assert!(v6_decoded.peers.len() < 20);
+    }
 }

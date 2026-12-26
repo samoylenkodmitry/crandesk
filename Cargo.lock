@@ -929,6 +929,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "parking_lot",
+ "serde_json",
 ]
 
 [[package]]

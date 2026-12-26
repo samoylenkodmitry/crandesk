@@ -9,13 +9,13 @@ use crate::client::ViewerSession;
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 use crandesk_core::{
-    ApprovalDecision, TrustStore, default_config_dir, load_or_create_identity,
+    ApprovalDecision, KnownPeersStore, TrustStore, default_config_dir, load_or_create_identity,
     read_pending_approvals, write_approval_decision,
 };
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
-    discovery::{discover_lan, local_candidates, probe_direct},
+    discovery::{Answer, discover_lan, local_candidates, probe_direct, query_peer_hints},
     fingerprint,
     identity::to_hex,
     message::{CodecMode, InputAction, PathKind},
@@ -42,6 +42,7 @@ pub struct AppController {
     config_dir: std::path::PathBuf,
     identity: Identity,
     trust_store: Arc<Mutex<TrustStore>>,
+    known_peers: Arc<Mutex<KnownPeersStore>>,
     peers: Arc<Mutex<Vec<PeerCard>>>,
     shared: Arc<Mutex<client::ViewerShared>>,
     session: Arc<Mutex<Option<ViewerSession>>>,
@@ -57,6 +58,7 @@ impl AppController {
         let identity = load_or_create_identity(&dir)
             .unwrap_or_else(|_| Identity::generate().expect("generate identity"));
         let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
+        let known_peers = Arc::new(Mutex::new(KnownPeersStore::load(&dir)));
         let self_name = sys_info::local_hostname();
 
         let ctrl = Self {
@@ -64,6 +66,7 @@ impl AppController {
             config_dir: dir,
             identity,
             trust_store,
+            known_peers,
             peers: Arc::new(Mutex::new(Vec::new())),
             shared: Arc::new(Mutex::new(client::ViewerShared::default())),
             session: Arc::new(Mutex::new(None)),
@@ -131,6 +134,7 @@ impl AppController {
         let peers = self.peers.clone();
         let shared = self.shared.clone();
         let trust = self.trust_store.clone();
+        let known = self.known_peers.clone();
         let lobby_epoch = self.lobby_epoch.clone();
         let self_fp = fingerprint(&self.identity.public_key());
         let self_pub_hex = to_hex(&self.identity.public_key());
@@ -144,78 +148,58 @@ impl AppController {
                 }
                 lobby_epoch.fetch_add(1, Ordering::AcqRel);
                 let mut by_fp: HashMap<[u8; 8], PeerCard> = HashMap::new();
+                let mut verified_eps_by_fp: HashMap<[u8; 8], (String, Vec<SocketAddr>)> =
+                    HashMap::new();
                 let local_ips: Vec<std::net::IpAddr> = local_candidates(DEFAULT_PORT)
                     .into_iter()
                     .map(|c| c.ip)
                     .collect();
 
-                // 1. LAN UDP broadcast discovery — skip self, keep reachable source addr, upgrade only to faster verified candidates.
-                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(900)) {
-                    if ans.fingerprint == self_fp || src.ip().is_loopback() {
-                        continue;
-                    }
-                    let src_addr = SocketAddr::new(src.ip(), ans.port);
-                    let src_rtt = sys_info::probe_rtt_ms(src_addr, Duration::from_millis(350));
-                    let mut chosen = (
-                        PathKind::classify_ip(src.ip()),
-                        src_addr,
-                        src_rtt,
-                    );
-                    for c in &ans.candidates {
-                        if !c.ip.is_ipv4() || c.kind >= chosen.0 {
-                            continue;
-                        }
-                        let ca = SocketAddr::new(c.ip, c.port);
-                        if ca == src_addr {
-                            continue;
-                        }
-                        if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(200))
-                            && chosen.2.is_none_or(|prev| rtt < prev + 0.5)
-                        {
-                            chosen = (c.kind, ca, Some(rtt));
-                        }
-                    }
-                    by_fp.insert(
-                        ans.fingerprint,
-                        PeerCard {
-                            name: ans.name,
-                            endpoint: chosen.1.to_string(),
-                            path_kind: Some(chosen.0),
-                            rtt_ms: chosen.2,
-                            trusted: false,
-                            online: true,
-                        },
-                    );
-                }
-
-                // 2. Tailscale direct unicast discovery (automatically prefers LAN candidate if faster!)
-                for ts in sys_info::tailscale_peers() {
-                    if local_ips.contains(&ts.ip) {
-                        continue;
-                    }
-                    let probe_addr = SocketAddr::new(ts.ip, DEFAULT_PORT);
-                    let t0 = std::time::Instant::now();
-                    if let Some((src, ans)) = probe_direct(probe_addr, Duration::from_millis(350)) {
+                let mut merge_discovered =
+                    |src: SocketAddr, ans: Answer, measured_src_rtt: Option<f32>| {
                         if ans.fingerprint == self_fp || src.ip().is_loopback() {
-                            continue;
+                            return;
                         }
-                        let ts_rtt = t0.elapsed().as_secs_f32() * 1000.0;
-                        // Pick best advertised local candidate and measure its RTT if reachable.
-                        let mut chosen = (PathKind::classify_ip(src.ip()), SocketAddr::new(src.ip(), ans.port), ts_rtt);
+                        let src_addr = SocketAddr::new(src.ip(), ans.port);
+                        let src_rtt = measured_src_rtt
+                            .or_else(|| sys_info::probe_rtt_ms(src_addr, Duration::from_millis(280)));
+                        let mut chosen = (PathKind::classify_ip(src.ip()), src_addr, src_rtt);
+                        let mut verified_eps = vec![src_addr];
                         for c in &ans.candidates {
-                            if !c.ip.is_ipv4() || c.kind >= chosen.0 {
+                            if !c.ip.is_ipv4() || c.ip.is_loopback() || c.ip.is_unspecified() {
                                 continue;
                             }
                             let ca = SocketAddr::new(c.ip, c.port);
+                            if !verified_eps.contains(&ca) {
+                                verified_eps.push(ca);
+                            }
+                            if c.kind >= chosen.0 || ca == src_addr {
+                                continue;
+                            }
                             if let Some(rtt) = sys_info::probe_rtt_ms(ca, Duration::from_millis(200))
-                                && rtt < chosen.2 + 0.5
+                                && chosen.2.is_none_or(|prev| rtt < prev + 0.5)
                             {
-                                chosen = (c.kind, ca, rtt);
+                                chosen = (c.kind, ca, Some(rtt));
                             }
                         }
-                        let replace = by_fp
-                            .get(&ans.fingerprint)
-                            .is_none_or(|prev| prev.rtt_ms.unwrap_or(f32::MAX) > chosen.2);
+                        verified_eps_by_fp
+                            .entry(ans.fingerprint)
+                            .and_modify(|(name, eps)| {
+                                *name = ans.name.clone();
+                                for ep in &verified_eps {
+                                    if !eps.contains(ep) {
+                                        eps.push(*ep);
+                                    }
+                                }
+                            })
+                            .or_insert_with(|| (ans.name.clone(), verified_eps));
+                        let replace = by_fp.get(&ans.fingerprint).is_none_or(|prev| {
+                            let prev_rtt = prev.rtt_ms.unwrap_or(f32::MAX);
+                            let next_rtt = chosen.2.unwrap_or(f32::MAX);
+                            next_rtt + 0.25 < prev_rtt
+                                || (prev.path_kind.is_none_or(|pk| chosen.0 < pk)
+                                    && next_rtt <= prev_rtt + 0.5)
+                        });
                         if replace {
                             by_fp.insert(
                                 ans.fingerprint,
@@ -223,24 +207,120 @@ impl AppController {
                                     name: ans.name,
                                     endpoint: chosen.1.to_string(),
                                     path_kind: Some(chosen.0),
-                                    rtt_ms: Some(chosen.2),
+                                    rtt_ms: chosen.2,
                                     trusted: false,
                                     online: true,
                                 },
                             );
                         }
+                    };
+
+                // 1. LAN UDP broadcast discovery — skip self, keep reachable source addr, upgrade
+                // only to faster verified candidates.
+                let mut lan_hosts: Vec<SocketAddr> = Vec::new();
+                for (src, ans) in discover_lan(DEFAULT_PORT, Duration::from_millis(750)) {
+                    if ans.fingerprint == self_fp || src.ip().is_loopback() {
+                        continue;
                     }
+                    lan_hosts.push(SocketAddr::new(src.ip(), ans.port));
+                    merge_discovered(src, ans, None);
                 }
 
-                let mut cards: Vec<PeerCard> = by_fp.into_values().collect();
-
-                // 3. Previously trusted peers not currently answering (excluding self)
+                // 2. Gather unicast probe targets (zero-hardcode):
+                //    (a) Local Tailscale CLI peers (macOS/Linux)
+                //    (b) LAN peer-hint gossip from LAN-discovered desktop hosts (enables iOS/Android
+                //        to discover cross-subnet and Tailscale hosts without local Tailscale CLI)
+                //    (c) Previously discovered/connected endpoints from persistent `known_peers.json`
+                //        (keeps working away from home on 5G + Tailscale with zero LAN hosts!)
+                //    (d) Previously trusted peer addresses.
+                let mut unicast_targets: Vec<SocketAddr> = Vec::new();
+                let mut push_target = |sa: SocketAddr| {
+                    if sa.ip().is_loopback()
+                        || sa.ip().is_unspecified()
+                        || local_ips.contains(&sa.ip())
+                        || unicast_targets.contains(&sa)
+                    {
+                        return;
+                    }
+                    unicast_targets.push(sa);
+                };
+                for ts in sys_info::tailscale_peers() {
+                    push_target(SocketAddr::new(ts.ip, DEFAULT_PORT));
+                }
+                if !lan_hosts.is_empty() {
+                    let hinted = Mutex::new(Vec::<SocketAddr>::new());
+                    std::thread::scope(|s| {
+                        for host_addr in &lan_hosts {
+                            let host_addr = *host_addr;
+                            let hinted = &hinted;
+                            s.spawn(move || {
+                                for h in query_peer_hints(host_addr, Duration::from_millis(250)) {
+                                    hinted.lock().push(SocketAddr::new(h.ip, h.port));
+                                }
+                            });
+                        }
+                    });
+                    for sa in hinted.into_inner() {
+                        push_target(sa);
+                    }
+                }
+                for ep in known.lock().candidate_endpoints() {
+                    push_target(ep);
+                }
                 for saved in trust.lock().peers() {
                     if saved.pubkey_hex == self_pub_hex {
                         continue;
                     }
                     if let Some(addr) = &saved.last_addr
-                        && !addr.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || local_ips.contains(&ip))
+                        && let Ok(ip) = addr.parse::<std::net::IpAddr>()
+                    {
+                        push_target(SocketAddr::new(ip, DEFAULT_PORT));
+                    }
+                }
+
+                // 3. Probe all unicast targets in parallel so cross-subnet LAN and Tailscale
+                //    hosts resolve in a single ~350 ms RTT window instead of sequentially.
+                if !unicast_targets.is_empty() {
+                    let probed = Mutex::new(Vec::<(SocketAddr, Answer, f32)>::new());
+                    std::thread::scope(|s| {
+                        for target in unicast_targets {
+                            let probed = &probed;
+                            s.spawn(move || {
+                                let t0 = Instant::now();
+                                if let Some((src, ans)) =
+                                    probe_direct(target, Duration::from_millis(350))
+                                {
+                                    let rtt = t0.elapsed().as_secs_f32() * 1000.0;
+                                    probed.lock().push((src, ans, rtt));
+                                }
+                            });
+                        }
+                    });
+                    for (src, ans, rtt) in probed.into_inner() {
+                        merge_discovered(src, ans, Some(rtt));
+                    }
+                }
+
+                // Persist all verified online peer endpoints for fast future/away-from-home scans.
+                if !verified_eps_by_fp.is_empty() {
+                    let mut ks = known.lock();
+                    for (fp_bytes, (name, eps)) in &verified_eps_by_fp {
+                        let fp_hex = format_fp_hex(fp_bytes);
+                        ks.record(&fp_hex, name, eps);
+                    }
+                }
+
+                let mut cards: Vec<PeerCard> = by_fp.into_values().collect();
+
+                // 4. Previously trusted peers not currently answering (excluding self)
+                for saved in trust.lock().peers() {
+                    if saved.pubkey_hex == self_pub_hex {
+                        continue;
+                    }
+                    if let Some(addr) = &saved.last_addr
+                        && !addr
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback() || local_ips.contains(&ip))
                         && !cards.iter().any(|c| c.endpoint.starts_with(addr.as_str()))
                     {
                         cards.push(PeerCard {
@@ -284,6 +364,8 @@ impl AppController {
         let name = self.self_name.clone();
         let shared = self.shared.clone();
         let session = self.session.clone();
+        let known = self.known_peers.clone();
+        let self_fp = fingerprint(&self.identity.public_key());
         {
             let mut sh = shared.lock();
             sh.status_line = format!("Connecting to {endpoint}...");
@@ -292,7 +374,8 @@ impl AppController {
         std::thread::Builder::new()
             .name("crandesk-connect".into())
             .spawn(move || {
-                if let Ok(addr) = client::parse_endpoint(&endpoint) {
+                let parsed_addr = client::parse_endpoint(&endpoint).ok();
+                if let Some(addr) = parsed_addr {
                     let is_local = addr.ip().is_loopback()
                         || local_candidates(DEFAULT_PORT)
                             .iter()
@@ -315,6 +398,26 @@ impl AppController {
                 ) {
                     Ok(s) => {
                         *session.lock() = Some(s);
+                        // Cache the peer's verified LAN + Tailscale endpoints for future automatic
+                        // discovery (especially helpful after a first-time manual IP connect).
+                        if let Some(addr) = parsed_addr
+                            && let Some((src, ans)) =
+                                probe_direct(addr, Duration::from_millis(250))
+                            && ans.fingerprint != self_fp
+                        {
+                            let mut eps = vec![SocketAddr::new(src.ip(), ans.port)];
+                            for c in &ans.candidates {
+                                if c.ip.is_ipv4() && !c.ip.is_loopback() {
+                                    let ca = SocketAddr::new(c.ip, c.port);
+                                    if !eps.contains(&ca) {
+                                        eps.push(ca);
+                                    }
+                                }
+                            }
+                            known
+                                .lock()
+                                .record(&format_fp_hex(&ans.fingerprint), &ans.name, &eps);
+                        }
                     }
                     Err(e) => {
                         let mut sh = shared.lock();
@@ -624,6 +727,15 @@ impl DeskUiHost for AppController {
         let _ = self.trust_store.lock().revoke(&pubkey_hex);
         self.invalidate_disk_cache();
     }
+}
+
+fn format_fp_hex(fp: &[u8; 8]) -> String {
+    let mut s = String::with_capacity(16);
+    for b in fp {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 /// Entrypoint composable shared by desktop, iOS, and Android shells.

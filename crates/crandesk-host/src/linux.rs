@@ -237,6 +237,9 @@ pub struct X11Capturer {
     crop_y: u32,
     crop_w: u32,
     crop_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+    client_viewport_px: Option<(u32, u32)>,
     image: *mut XImage,
     shm: Box<XShmSegmentInfo>,
     damage: Damage,
@@ -347,6 +350,7 @@ impl X11Capturer {
                 0
             };
 
+            let (stream_w, stream_h) = crate::compute_linux_stream_size(width, height, None);
             Ok(Self {
                 dpy,
                 screen,
@@ -357,6 +361,9 @@ impl X11Capturer {
                 crop_y: 0,
                 crop_w: width,
                 crop_h: height,
+                stream_w,
+                stream_h,
+                client_viewport_px: None,
                 image,
                 shm,
                 damage,
@@ -476,6 +483,44 @@ impl ScreenCapturer for X11Capturer {
         }
         self.crop_x = nx;
         self.crop_y = ny;
+        let (sw, sh) =
+            crate::compute_linux_stream_size(self.crop_w, self.crop_h, self.client_viewport_px);
+        self.stream_w = sw;
+        self.stream_h = sh;
+        self.first_frame = true;
+        self.reconfig_needs_idr = true;
+    }
+
+    fn set_client_viewport(&mut self, width_px: u32, height_px: u32) {
+        let next = (width_px >= 180 && height_px >= 180).then_some((width_px, height_px));
+        if self.client_viewport_px == next {
+            return;
+        }
+        self.client_viewport_px = next;
+        let (sw, sh) =
+            crate::compute_linux_stream_size(self.crop_w, self.crop_h, self.client_viewport_px);
+        if (sw, sh) != (self.stream_w, self.stream_h) {
+            log::info!(
+                "X11Capturer viewport {}x{} -> crop={}x{} stream={}x{}",
+                width_px,
+                height_px,
+                self.crop_w,
+                self.crop_h,
+                sw,
+                sh
+            );
+            self.stream_w = sw;
+            self.stream_h = sh;
+            self.first_frame = true;
+            self.reconfig_needs_idr = true;
+        }
+    }
+
+    fn current_stream_size(&self) -> Option<(u32, u32)> {
+        Some((self.stream_w, self.stream_h))
+    }
+
+    fn request_static_capture(&mut self) {
         self.first_frame = true;
         self.reconfig_needs_idr = true;
     }
@@ -534,8 +579,8 @@ impl ScreenCapturer for X11Capturer {
             Ok(Some(CapturedFrame {
                 width: self.crop_w,
                 height: self.crop_h,
-                target_width: self.crop_w,
-                target_height: self.crop_h,
+                target_width: self.stream_w,
+                target_height: self.stream_h,
                 stride,
                 is_bgra: true,
                 pixels,

@@ -6,7 +6,8 @@ fn main() {
     use crandesk_ui::DeskHostHandle;
     use std::rc::Rc;
 
-    let ctrl = DeskHostHandle(Rc::new(AppController::new(None, false)));
+    let initial_connect = std::env::var("CRANDESK_CONNECT").ok().filter(|s| !s.is_empty());
+    let ctrl = DeskHostHandle(Rc::new(AppController::new(initial_connect, false)));
     if let Err(err) = cranpose::AppLauncher::new()
         .with_title("CranDesk")
         .try_run(move || {
