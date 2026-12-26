@@ -1841,20 +1841,29 @@ fn ViewerScreen(
                     );
                     host.0.on_viewport_size(vis_w, vis_h);
                 } else if (prev_sz.0 - sz.0).abs() > 1.0 || (prev_sz.1 - sz.1).abs() > 1.0 {
-                    last_canvas_size.with(|c| c.set(sz));
-                    // When zoomed in and the keyboard opens/closes (or orientation changes),
-                    // keep horizontal magnification constant so the canvas stays 100% full width
-                    // and stream ONLY the visible above-keyboard region at exact 1:1 resolution!
-                    let cur_reg = region_cell.with(|c| c.get());
-                    let cur_y = cursor_cell.with(|c| c.get()).1;
-                    if let Some(adapted) = adapt_region_for_viewport_resize(
-                        cur_reg, prev_sz.0, prev_sz.1, sz.0, sz.1, dw, dh, cur_y,
-                    ) {
-                        region_cell.with(|c| c.set(adapted));
-                        preview_region.set(Some(adapted));
-                        trackpad_zoom_gen.set(trackpad_zoom_gen.get().wrapping_add(1));
-                    } else {
-                        viewport_sync_gen.set(viewport_sync_gen.get().wrapping_add(1));
+                    let width_changed = (prev_sz.0 - sz.0).abs() > 4.0;
+                    let height_delta = (prev_sz.1 - sz.1).abs();
+                    // Ignore minor QuickType/suggestion-bar height jitters (< 36 dp) while the
+                    // keyboard is already open so typing never triggers spurious mid-sentence
+                    // SetRegion encoder/decoder reopens; full keyboard open/close (~250-350 dp)
+                    // and orientation changes still adapt immediately.
+                    let significant_resize = width_changed || !kbd_is_open || height_delta >= 36.0;
+                    if significant_resize {
+                        last_canvas_size.with(|c| c.set(sz));
+                        // When zoomed in and the keyboard opens/closes (or orientation changes),
+                        // keep horizontal magnification constant so the canvas stays 100% full width
+                        // and stream ONLY the visible above-keyboard region at exact 1:1 resolution!
+                        let cur_reg = region_cell.with(|c| c.get());
+                        let cur_y = cursor_cell.with(|c| c.get()).1;
+                        if let Some(adapted) = adapt_region_for_viewport_resize(
+                            cur_reg, prev_sz.0, prev_sz.1, sz.0, sz.1, dw, dh, cur_y,
+                        ) {
+                            region_cell.with(|c| c.set(adapted));
+                            preview_region.set(Some(adapted));
+                            trackpad_zoom_gen.set(trackpad_zoom_gen.get().wrapping_add(1));
+                        } else {
+                            viewport_sync_gen.set(viewport_sync_gen.get().wrapping_add(1));
+                        }
                     }
                 }
                 sz
@@ -3484,7 +3493,7 @@ fn ViewerScreen(
                                             Row(
                                                 Modifier::empty(),
                                                 RowSpec::new()
-                                                    .horizontal_arrangement(LinearArrangement::spaced_by(5.0))
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(4.0))
                                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                                 {
                                                     let h = h.clone();
@@ -3498,10 +3507,10 @@ fn ViewerScreen(
                                                             kb_st,
                                                             Modifier::empty()
                                                                 .focus_requester(&kf)
-                                                                .size(Size::new(110.0, 26.0))
+                                                                .size(Size::new(78.0, 26.0))
                                                                 .background(Color::rgba(0.10, 0.12, 0.16, 0.95))
                                                                 .rounded_corners(4.0)
-                                                                .padding_symmetric(6.0, 3.0),
+                                                                .padding_symmetric(5.0, 3.0),
                                                             BasicTextFieldOptions {
                                                                 text_style: text_style(11.0, Color::WHITE, false),
                                                                 line_limits: TextFieldLineLimits::SingleLine,
@@ -3530,7 +3539,7 @@ fn ViewerScreen(
                                                                 Modifier::empty()
                                                                     .background(Color::rgba(0.22, 0.24, 0.30, 0.9))
                                                                     .rounded_corners(4.0)
-                                                                    .padding_symmetric(6.0, 3.0)
+                                                                    .padding_symmetric(5.0, 3.0)
                                                                     .clickable(move |_pt| {
                                                                         hk.0.on_input(InputAction::Key {
                                                                             key,
@@ -3555,7 +3564,7 @@ fn ViewerScreen(
                                                             Modifier::empty()
                                                                 .background(accent)
                                                                 .rounded_corners(4.0)
-                                                                .padding_symmetric(7.0, 3.0)
+                                                                .padding_symmetric(6.0, 3.0)
                                                                 .clickable(move |_pt| {
                                                                     ko.set(false);
                                                                     let _ = vf2.request_focus();

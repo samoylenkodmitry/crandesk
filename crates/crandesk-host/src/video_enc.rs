@@ -15,8 +15,11 @@ use std::sync::Arc;
 /// When `sink` is provided, macOS `VtEncoder` delivers finished frames directly from VideoToolbox's
 /// hardware completion thread (pipelined async encode with zero main-thread blocking wait).
 /// Returns `None` if no hardware encoder is available on this machine (tiles mode still works).
+#[allow(clippy::too_many_arguments)]
 pub fn open_video_encoder(
     codec: WireVideoCodec,
+    in_width: u32,
+    in_height: u32,
     width: u32,
     height: u32,
     fps: u32,
@@ -27,6 +30,7 @@ pub fn open_video_encoder(
 ) -> Option<Box<dyn VideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
+        let _ = (in_width, in_height);
         return match macos_vt::VtEncoder::open(
             codec,
             width,
@@ -52,7 +56,15 @@ pub fn open_video_encoder(
     #[cfg(target_os = "linux")]
     {
         let _ = sink;
-        return match linux_ffmpeg::FfmpegHwEncoder::open(codec, width, height, fps, bitrate_bps) {
+        return match linux_ffmpeg::FfmpegHwEncoder::open(
+            codec,
+            in_width,
+            in_height,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        ) {
             Ok(e) => Some(Box::new(e) as Box<dyn VideoEncoder>),
             Err(err) => {
                 log::warn!("Linux HW {codec:?} encoder unavailable: {err}");
@@ -62,7 +74,7 @@ pub fn open_video_encoder(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (codec, width, height, fps, bitrate_bps, sink);
+        let _ = (codec, in_width, in_height, width, height, fps, bitrate_bps, sink);
         None
     }
 }
@@ -505,6 +517,8 @@ mod linux_ffmpeg {
     pub struct FfmpegHwEncoder {
         backend: &'static str,
         codec: WireVideoCodec,
+        in_width: u32,
+        in_height: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -519,6 +533,8 @@ mod linux_ffmpeg {
     impl FfmpegHwEncoder {
         pub fn open(
             codec: WireVideoCodec,
+            in_width: u32,
+            in_height: u32,
             width: u32,
             height: u32,
             fps: u32,
@@ -536,10 +552,19 @@ mod linux_ffmpeg {
             }
             let mut last_err = String::from("no hardware encoder device found");
             for backend in candidates {
-                match spawn_ffmpeg(backend, codec, width, height, fps, bitrate_bps) {
+                match spawn_ffmpeg(
+                    backend,
+                    codec,
+                    in_width,
+                    in_height,
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                ) {
                     Ok(enc) => {
                         log::info!(
-                            "hardware encoder started: {backend} ({codec:?} {width}x{height}@{fps})"
+                            "hardware encoder started: {backend} ({codec:?} {in_width}x{in_height}->{width}x{height}@{fps})"
                         );
                         return Ok(enc);
                     }
@@ -556,6 +581,8 @@ mod linux_ffmpeg {
             let fresh = spawn_ffmpeg(
                 self.backend,
                 self.codec,
+                self.in_width,
+                self.in_height,
                 self.width,
                 self.height,
                 self.fps,
@@ -567,15 +594,28 @@ mod linux_ffmpeg {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_ffmpeg(
         backend: &'static str,
         codec: WireVideoCodec,
+        in_width: u32,
+        in_height: u32,
         width: u32,
         height: u32,
         fps: u32,
         bitrate_bps: u64,
     ) -> Result<FfmpegHwEncoder, String> {
-        let size = format!("{width}x{height}");
+        let size = format!("{in_width}x{in_height}");
+        let needs_scale = in_width != width || in_height != height;
+        let nvenc_vf = format!("format=bgr0,hwupload_cuda,scale_cuda=w={width}:h={height}:format=nv12");
+        let vaapi_vf = if needs_scale {
+            format!(
+                "format=bgr0,hwupload,scale_vaapi=w={width}:h={height}:format=nv12:out_range=full:out_color_matrix=bt709"
+            )
+        } else {
+            "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709"
+                .to_owned()
+        };
         let fps_s = fps.max(1).to_string();
         let br_s = format!("{}k", (bitrate_bps / 1000).clamp(500, 120_000));
         let mut cmd = Command::new("ffmpeg");
@@ -608,6 +648,9 @@ mod linux_ffmpeg {
         // `00 00 03 00 01 46` emulation-prevention byte sequence before P-frame AUDs!
         match (backend, codec) {
             ("nvenc", WireVideoCodec::H264) => {
+                if needs_scale {
+                    cmd.args(["-vf", &nvenc_vf]);
+                }
                 cmd.args([
                     "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
@@ -616,6 +659,9 @@ mod linux_ffmpeg {
                 ]);
             }
             ("nvenc", WireVideoCodec::Hevc) => {
+                if needs_scale {
+                    cmd.args(["-vf", &nvenc_vf]);
+                }
                 cmd.args([
                     "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
@@ -626,7 +672,7 @@ mod linux_ffmpeg {
             ("vaapi_lp", WireVideoCodec::H264) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-vf", &vaapi_vf,
                     "-c:v", "h264_vaapi", "-low_power", "1", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
                     "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "h264", "pipe:1",
@@ -635,7 +681,7 @@ mod linux_ffmpeg {
             ("vaapi_lp", WireVideoCodec::Hevc) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-vf", &vaapi_vf,
                     "-c:v", "hevc_vaapi", "-low_power", "1", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
                     "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "hevc", "pipe:1",
@@ -644,7 +690,7 @@ mod linux_ffmpeg {
             ("vaapi", WireVideoCodec::H264) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-vf", &vaapi_vf,
                     "-c:v", "h264_vaapi", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
                     "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "h264", "pipe:1",
@@ -653,7 +699,7 @@ mod linux_ffmpeg {
             ("vaapi", WireVideoCodec::Hevc) => {
                 cmd.args([
                     "-vaapi_device", "/dev/dri/renderD128",
-                    "-vf", "format=bgr0,hwupload,scale_vaapi=format=nv12:out_range=full:out_color_matrix=bt709",
+                    "-vf", &vaapi_vf,
                     "-c:v", "hevc_vaapi", "-compression_level", "7",
                     "-async_depth", "1", "-rc_mode", "CQP", "-qp", "20", "-bf", "0", "-g", "600",
                     "-fflags", "+flush_packets", "-flush_packets", "1", "-f", "hevc", "pipe:1",
@@ -710,6 +756,8 @@ mod linux_ffmpeg {
         Ok(FfmpegHwEncoder {
             backend,
             codec,
+            in_width,
+            in_height,
             width,
             height,
             fps,
@@ -758,7 +806,12 @@ mod linux_ffmpeg {
             frame: &CapturedFrame,
             force_keyframe: bool,
         ) -> Result<Option<(Vec<u8>, bool)>, String> {
-            if frame.width != self.width || frame.height != self.height {
+            let (tw, th) = frame.stream_size();
+            if frame.width != self.in_width
+                || frame.height != self.in_height
+                || tw != self.width
+                || th != self.height
+            {
                 return Err("frame size changed".into());
             }
             if force_keyframe && self.frames_sent > 0 {

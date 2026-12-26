@@ -9,17 +9,22 @@ use crandesk_core::{
 };
 use crandesk_proto::{
     Identity, MAGIC, MAX_LAN_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
-    discovery::{Answer, Query, local_candidates},
+    discovery::{Answer, PeerHint, PeersAnswer, PeersQuery, Query, local_candidates},
     fingerprint, format_code, max_udp_payload_for,
     message::{CodecMode, ControlMsg, WireVideoCodec},
-    now_ns,
-    secure,
+    now_ns, secure,
     session::{host_handshake, tune_udp},
     wire::{
         CURSOR_POS_LEN, FEEDBACK_FORCE_IDR_SENTINEL, Feedback, KIND_FEEDBACK, KIND_INPUT,
         KIND_PROBE, PROBE_ACK_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN, VideoHeader,
         decode_input_datagram, video_flags,
     },
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crandesk_proto::{
+    DEFAULT_PORT,
+    discovery::{MAX_PEER_HINTS, probe_direct},
+    message::PathKind,
 };
 use cranvr_proto::{
     fec::{Fec, ParityController},
@@ -117,6 +122,29 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
         .map_err(|e| format!("udp timeout: {e}"))?;
     let udp_shared = Arc::new(udp);
 
+    // Periodically cache verified online CranDesk peers (Tailscale + their faster LAN candidates)
+    // so mobile clients on the same LAN can discover cross-subnet and Tailscale hosts with zero
+    // hardcoding via `PeersQuery`/`PeersAnswer` gossip.
+    let peer_hints: Arc<Mutex<Vec<PeerHint>>> = Arc::new(Mutex::new(Vec::new()));
+    if !cfg.synthetic {
+        let hints_bg = peer_hints.clone();
+        let stop_hints = stop.clone();
+        let _ = thread::Builder::new()
+            .name("crandesk-peer-hints".into())
+            .spawn(move || {
+                while !stop_hints.load(Ordering::Acquire) {
+                    let fresh = collect_gossip_peer_hints(fp);
+                    *hints_bg.lock() = fresh;
+                    for _ in 0..120 {
+                        if stop_hints.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            });
+    }
+
     // Idle discovery responder sharing the single UDP socket whenever no session owns it.
     let session_active = Arc::new(AtomicBool::new(false));
     let disc_udp = udp_shared.clone();
@@ -124,6 +152,7 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     let disc_active = session_active.clone();
     let disc_name = cfg.name.clone();
     let disc_port = cfg.port;
+    let disc_hints = peer_hints.clone();
     thread::Builder::new()
         .name("crandesk-discovery".into())
         .spawn(move || {
@@ -135,7 +164,16 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                 }
                 match disc_udp.recv_from(&mut buf) {
                     Ok((n, src)) => {
-                        reply_if_discovery(&disc_udp, &buf[..n], src, disc_port, &disc_name, fp, host_caps);
+                        reply_if_discovery(
+                            &disc_udp,
+                            &buf[..n],
+                            src,
+                            disc_port,
+                            &disc_name,
+                            fp,
+                            host_caps,
+                            &disc_hints,
+                        );
                     }
                     Err(e)
                         if matches!(
@@ -155,6 +193,7 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
         active_cancel: Mutex::new(None),
         stream_gate: Mutex::new(()),
     });
+    let hints_accept = peer_hints.clone();
     thread::Builder::new()
         .name("crandesk-host-accept".into())
         .spawn(move || {
@@ -176,6 +215,7 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                         let stop_conn = stop_accept.clone();
                         let active_conn = session_active.clone();
                         let slots_conn = slots.clone();
+                        let hints_conn = hints_accept.clone();
                         let _ = thread::Builder::new()
                             .name("crandesk-host-conn".into())
                             .spawn(move || {
@@ -189,6 +229,7 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                                     &stop_conn,
                                     &active_conn,
                                     &slots_conn,
+                                    &hints_conn,
                                 ) {
                                     log::warn!("session from {addr} ended: {e}");
                                 }
@@ -212,6 +253,93 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     Ok(RunningHost { port, fingerprint: fp, stop })
 }
 
+fn collect_gossip_peer_hints(self_fp: [u8; 8]) -> Vec<PeerHint> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = self_fp;
+        Vec::new()
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let out = std::process::Command::new("tailscale")
+            .args(["status", "--json"])
+            .output();
+        let Ok(out) = out else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return Vec::new();
+        };
+        let Some(peers) = val.get("Peer").and_then(|p| p.as_object()) else {
+            return Vec::new();
+        };
+        let local_ips: Vec<std::net::IpAddr> = local_candidates(DEFAULT_PORT)
+            .into_iter()
+            .map(|c| c.ip)
+            .collect();
+        let mut ts_addrs: Vec<SocketAddr> = Vec::new();
+        for (_id, p) in peers {
+            if !p.get("Online").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(ips) = p.get("TailscaleIPs").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if let Some(ip) = ips
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+                .find(|ip| ip.is_ipv4() && !local_ips.contains(ip))
+            {
+                ts_addrs.push(SocketAddr::new(ip, DEFAULT_PORT));
+            }
+        }
+        if ts_addrs.is_empty() {
+            return Vec::new();
+        }
+        let collected = Mutex::new(Vec::<PeerHint>::new());
+        thread::scope(|s| {
+            for addr in ts_addrs {
+                let collected = &collected;
+                s.spawn(move || {
+                    if let Some((src, ans)) = probe_direct(addr, Duration::from_millis(280)) {
+                        if ans.fingerprint == self_fp || src.ip().is_loopback() {
+                            return;
+                        }
+                        let mut guard = collected.lock();
+                        // Include the peer's faster advertised IPv4 LAN candidates AND its
+                        // Tailscale address so mobile clients can prefer direct LAN when home
+                        // and keep Tailscale cached for away-from-home.
+                        for c in &ans.candidates {
+                            if c.ip.is_ipv4() && !c.ip.is_loopback() && !c.ip.is_unspecified() {
+                                guard.push(PeerHint {
+                                    ip: c.ip,
+                                    port: c.port,
+                                });
+                            }
+                        }
+                        if src.ip().is_ipv4() && !src.ip().is_loopback() {
+                            guard.push(PeerHint {
+                                ip: src.ip(),
+                                port: ans.port,
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        let mut hints = collected.into_inner();
+        hints.sort_by_key(|h| (PathKind::classify_ip(h.ip), h.ip.to_string(), h.port));
+        hints.dedup();
+        hints.truncate(MAX_PEER_HINTS);
+        hints
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reply_if_discovery(
     udp: &UdpSocket,
     packet: &[u8],
@@ -220,10 +348,12 @@ fn reply_if_discovery(
     name: &str,
     fp: [u8; 8],
     caps: u32,
+    peer_hints: &Arc<Mutex<Vec<PeerHint>>>,
 ) -> bool {
-    if packet.len() >= 15 && packet[..4] == MAGIC
-        && let Some(q) = Query::decode(packet)
-    {
+    if packet.len() < 15 || packet[..4] != MAGIC {
+        return false;
+    }
+    if let Some(q) = Query::decode(packet) {
         let answer = Answer {
             version: PROTOCOL_VERSION,
             nonce: q.nonce,
@@ -236,9 +366,64 @@ fn reply_if_discovery(
         let _ = udp.send_to(&answer.encode(), src);
         return true;
     }
+    if let Some(pq) = PeersQuery::decode(packet) {
+        let peers = peer_hints.lock().clone();
+        let answer = PeersAnswer {
+            version: PROTOCOL_VERSION,
+            nonce: pq.nonce,
+            peers,
+        };
+        let _ = udp.send_to(&answer.encode(), src);
+        return true;
+    }
     false
 }
 
+struct CachedIdrState {
+    payload: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
+    /// True ONLY while `payload` is still the encoder's exact current reference frame (zero
+    /// non-IDR P-frames have been emitted since `payload` was encoded). Retransmitting a cached
+    /// IDR after subsequent P-frames would flush the viewer's HEVC/H.264 DPB out of sync with the
+    /// encoder's DPB and cause all subsequent P-frames to fail decode (`-12909` / grey freeze).
+    is_current_ref: bool,
+}
+
+impl CachedIdrState {
+    fn new() -> Self {
+        Self {
+            payload: None,
+            is_current_ref: false,
+        }
+    }
+
+    fn note_encoded(
+        &mut self,
+        is_key: bool,
+        payload: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
+    ) {
+        if is_key {
+            self.payload = payload;
+            self.is_current_ref = self.payload.is_some();
+        } else {
+            self.is_current_ref = false;
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.payload = None;
+        self.is_current_ref = false;
+    }
+
+    fn retransmit_safe(&self) -> Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)> {
+        if self.is_current_ref {
+            self.payload.clone()
+        } else {
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve_session(
     stream: std::net::TcpStream,
     peer_tcp: SocketAddr,
@@ -249,6 +434,7 @@ fn serve_session(
     stop: &Arc<AtomicBool>,
     session_active: &Arc<AtomicBool>,
     slots: &Arc<HostSessionSlots>,
+    peer_hints: &Arc<Mutex<Vec<PeerHint>>>,
 ) -> Result<(), String> {
     let mut sess = host_handshake(stream, &cfg.identity, Duration::from_secs(5))
         .map_err(|e| format!("handshake: {e}"))?;
@@ -538,6 +724,7 @@ fn serve_session(
     let packets_sent_udp = packets_sent_window.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
+    let disc_hints_s = peer_hints.clone();
     let udp_thread = thread::Builder::new()
         .name("crandesk-host-udp".into())
         .spawn(move || {
@@ -612,6 +799,7 @@ fn serve_session(
                             &disc_name_s,
                             fp,
                             host_caps,
+                            &disc_hints_s,
                         ) {
                             continue;
                         }
@@ -963,7 +1151,7 @@ fn serve_session(
         fec: Fec,
         parity_pad: Vec<u8>,
         frame_seq: u32,
-        last_idr: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
+        cached_idr: CachedIdrState,
         last_idr_sent: Instant,
     }
 
@@ -1114,7 +1302,7 @@ fn serve_session(
         fec: Fec::new(),
         parity_pad: Vec::with_capacity(MAX_LAN_UDP_PAYLOAD),
         frame_seq: 0,
-        last_idr: None,
+        cached_idr: CachedIdrState::new(),
         last_idr_sent: Instant::now() - Duration::from_secs(1),
     }));
 
@@ -1170,23 +1358,22 @@ fn serve_session(
                 ltr_cb.lock().note_sent_ns(fseq, tok, now_ns());
             }
             let _ = fseq;
-            if unit.is_key {
-                st.last_idr = Some((
-                    unit.au,
-                    unit.meta.width,
-                    unit.meta.height,
-                    unit.meta.codec,
-                    unit.meta.cursor_baked,
-                    unit.meta.region_tag,
-                ));
-            }
+            let idr_payload = unit.is_key.then_some((
+                unit.au,
+                unit.meta.width,
+                unit.meta.height,
+                unit.meta.codec,
+                unit.meta.cursor_baked,
+                unit.meta.region_tag,
+            ));
+            st.cached_idr.note_encoded(unit.is_key, idr_payload);
         })
     };
 
     let mut tile_enc = TileEncoder::new(DEFAULT_TILE_SIZE);
     let mut adaptive = AdaptiveController::new();
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
-    let mut video_dims = (0u32, 0u32, WireVideoCodec::H264);
+    let mut video_dims = (0u32, 0u32, 0u32, 0u32, WireVideoCodec::H264);
     let mut last_send = Instant::now() - Duration::from_secs(1);
     #[cfg(target_os = "macos")]
     let mut still_frame: Option<(crate::CapturedFrame, Instant, bool)> = None;
@@ -1208,7 +1395,7 @@ fn serve_session(
             // Invalidate any cached pre-zoom IDR, stillness frame, and in-flight encoder
             // submissions so stale pre-zoom frames can NEVER be retransmitted after SetRegion.
             encoder_gen.fetch_add(1, Ordering::AcqRel);
-            sender_state.lock().last_idr = None;
+            sender_state.lock().cached_idr.invalidate();
             #[cfg(target_os = "macos")]
             {
                 still_frame = None;
@@ -1233,19 +1420,30 @@ fn serve_session(
 
         let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
             // Static desktop:
-            // (a) Retransmit cached IDR if viewer asked for a keyframe/recovery (debounced to
-            // avoid piling up back-to-back IDRs over Wi-Fi while one is already in flight).
-            // Crucially, NEVER clear `recovery_req` while inside the cooldown or while `last_idr`
-            // is invalidated by a pending SetRegion — leaving it armed guarantees recovery fires
-            // automatically once the cooldown elapses or the new cropped frame arrives.
+            // (a) Handle viewer keyframe/recovery requests safely without ever desynchronizing
+            // the HEVC/H.264 DPB:
+            //  - If ZERO P-frames were emitted since the last IDR (`retransmit_safe()`), re-send
+            //    the cached IDR directly (e.g. initial IDR lost on startup/SetRegion).
+            //  - If P-frames HAVE been emitted since the last IDR, NEVER retransmit that stale
+            //    IDR (doing so flushes the viewer's DPB while the encoder stays on POC=N, causing
+            //    every subsequent typing/keystroke P-frame to fail decode!). Instead, encode a
+            //    genuine fresh IDR from the latest `still_frame` (macOS) or trigger an immediate
+            //    static capture (Linux X11), keeping `recovery_req` armed until submitted.
             let pending_rec = recovery_req.load(Ordering::Acquire);
             if pending_rec != RECOVERY_NONE {
-                let mut st = sender_state.lock();
-                if st.last_idr_sent.elapsed() < Duration::from_millis(120) {
+                let (cooldown_ok, safe_idr) = {
+                    let st = sender_state.lock();
+                    (
+                        st.last_idr_sent.elapsed() >= Duration::from_millis(120),
+                        st.cached_idr.retransmit_safe(),
+                    )
+                };
+                if !cooldown_ok {
                     continue;
                 }
-                if let Some((au, w, h, wc, baked, rtag)) = st.last_idr.clone() {
+                if let Some((au, w, h, wc, baked, rtag)) = safe_idr {
                     recovery_req.store(RECOVERY_NONE, Ordering::Release);
+                    let mut st = sender_state.lock();
                     let now = now_ns();
                     let ack_seq = last_input_seq.load(Ordering::Acquire);
                     let _ = send_video_au(
@@ -1271,6 +1469,65 @@ fn serve_session(
                     last_send = Instant::now();
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                if let Some((ref mut cached, _, ref mut needs_refresh)) = still_frame
+                    && video_encoder.as_ref().is_some_and(|v| v.in_flight() == 0)
+                {
+                    cached.t_capture_ns = now_ns();
+                    let (sw, sh) = cached.stream_size();
+                    if let Some(ref venc) = video_encoder
+                        && video_dims != (sw, sh, sw, sh, venc.codec())
+                    {
+                        let wc = venc.codec();
+                        let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+                        encoder_gen.fetch_add(1, Ordering::AcqRel);
+                        drop(video_encoder.take());
+                        sender_state.lock().cached_idr.invalidate();
+                        video_encoder = video_enc::open_video_encoder(
+                            wc,
+                            cached.width,
+                            cached.height,
+                            sw,
+                            sh,
+                            enc_fps,
+                            bitrate_bps,
+                            Some(video_sink.clone()),
+                            Some(ltr_tracker.clone()),
+                        );
+                        video_dims = (sw, sh, sw, sh, wc);
+                    }
+                    if let Some(ref mut venc) = video_encoder {
+                        let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
+                        let rec = match rec_code {
+                            RECOVERY_LTR => crate::RecoveryRequest::LtrOrIdr,
+                            _ => crate::RecoveryRequest::ForceIdr,
+                        };
+                        let meta = crate::EncodedVideoMeta {
+                            width: sw as u16,
+                            height: sh as u16,
+                            codec: venc.codec(),
+                            cursor_baked: cached.cursor_baked,
+                            ack_input_seq: last_input_seq.load(Ordering::Acquire),
+                            t_capture_ns: cached.t_capture_ns,
+                            region_tag: cached.region_tag,
+                            encoder_gen: encoder_gen.load(Ordering::Acquire),
+                        };
+                        match venc.submit_async(cached, rec, meta, &video_sink) {
+                            Ok(true) => {
+                                *needs_refresh = false;
+                                last_send = Instant::now();
+                                continue;
+                            }
+                            Ok(false) | Err(_) => {
+                                recovery_req.fetch_max(rec_code.max(RECOVERY_IDR), Ordering::AcqRel);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    capturer.request_static_capture();
+                }
             }
             // (b) 250 ms post-motion stillness crispness refinement (snaps text back to peak QP=18).
             #[cfg(target_os = "macos")]
@@ -1283,15 +1540,17 @@ fn serve_session(
                 cached.t_capture_ns = now_ns();
                 let (sw, sh) = cached.stream_size();
                 if let Some(ref venc) = video_encoder
-                    && video_dims != (sw, sh, venc.codec())
+                    && video_dims != (sw, sh, sw, sh, venc.codec())
                 {
                     let wc = venc.codec();
                     let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
                     encoder_gen.fetch_add(1, Ordering::AcqRel);
                     drop(video_encoder.take());
-                    sender_state.lock().last_idr = None;
+                    sender_state.lock().cached_idr.invalidate();
                     video_encoder = video_enc::open_video_encoder(
                         wc,
+                        cached.width,
+                        cached.height,
                         sw,
                         sh,
                         enc_fps,
@@ -1299,12 +1558,12 @@ fn serve_session(
                         Some(video_sink.clone()),
                         Some(ltr_tracker.clone()),
                     );
-                    video_dims = (sw, sh, wc);
+                    video_dims = (sw, sh, sw, sh, wc);
                     recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                 }
                 if let Some(ref mut venc) = video_encoder {
-                    let rec = if recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel) != RECOVERY_NONE
-                    {
+                    let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
+                    let rec = if rec_code != RECOVERY_NONE {
                         crate::RecoveryRequest::ForceIdr
                     } else {
                         crate::RecoveryRequest::None
@@ -1319,7 +1578,11 @@ fn serve_session(
                         region_tag: cached.region_tag,
                         encoder_gen: encoder_gen.load(Ordering::Acquire),
                     };
-                    let _ = venc.submit_async(cached, rec, meta, &video_sink);
+                    if !matches!(venc.submit_async(cached, rec, meta, &video_sink), Ok(true))
+                        && rec_code != RECOVERY_NONE
+                    {
+                        recovery_req.fetch_max(rec_code, Ordering::AcqRel);
+                    }
                 }
             }
             continue;
@@ -1414,20 +1677,28 @@ fn serve_session(
                 WireVideoCodec::H264
             };
             let (sw, sh) = frame.stream_size();
+            // On macOS, VtEncoder downscales arbitrary capture sizes dynamically via
+            // VTPixelTransferSession; on Linux, FFmpeg rawvideo stdin requires exact input dims.
+            #[cfg(target_os = "macos")]
+            let desired_dims = (sw, sh, sw, sh, wc);
+            #[cfg(not(target_os = "macos"))]
+            let desired_dims = (frame.width, frame.height, sw, sh, wc);
             let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
-            if video_encoder.is_none() || video_dims != (sw, sh, wc) {
+            if video_encoder.is_none() || video_dims != desired_dims {
                 // Bump generation and drop the previous encoder BEFORE opening the new one so
                 // any frames flushed during old session teardown are discarded instead of racing
                 // onto the wire with obsolete dimensions.
                 encoder_gen.fetch_add(1, Ordering::AcqRel);
                 drop(video_encoder.take());
-                sender_state.lock().last_idr = None;
+                sender_state.lock().cached_idr.invalidate();
                 #[cfg(target_os = "macos")]
                 let ltr_arg = Some(ltr_tracker.clone());
                 #[cfg(not(target_os = "macos"))]
                 let ltr_arg: Option<()> = None;
                 video_encoder = video_enc::open_video_encoder(
                     wc,
+                    frame.width,
+                    frame.height,
                     sw,
                     sh,
                     enc_fps,
@@ -1435,7 +1706,7 @@ fn serve_session(
                     Some(video_sink.clone()),
                     ltr_arg,
                 );
-                video_dims = (sw, sh, wc);
+                video_dims = desired_dims;
                 recovery = crate::RecoveryRequest::ForceIdr;
             }
             if let Some(ref mut venc) = video_encoder {
@@ -1542,4 +1813,35 @@ fn serve_session(
     let _ = ctrl_thread.join();
     let _ = cursor_thread.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CachedIdrState;
+    use crandesk_proto::message::WireVideoCodec;
+
+    #[test]
+    fn cached_idr_is_only_safe_to_retransmit_before_any_pframe_advances_dpb() {
+        let mut cache = CachedIdrState::new();
+        assert!(cache.retransmit_safe().is_none());
+
+        let idr = (vec![0, 0, 0, 1, 0x28], 640u16, 928u16, WireVideoCodec::Hevc, false, 2u8);
+        cache.note_encoded(true, Some(idr.clone()));
+        // Immediately after IDR (zero P-frames emitted), retransmit is DPB-safe.
+        assert_eq!(cache.retransmit_safe(), Some(idr.clone()));
+
+        // The instant ANY non-IDR P-frame is emitted, the encoder's DPB moves past `idr`,
+        // so retransmitting `idr` MUST be blocked to prevent wiping the viewer's DPB.
+        cache.note_encoded(false, None);
+        assert!(cache.retransmit_safe().is_none());
+
+        // Encoding a genuine fresh IDR re-arms the cache cleanly.
+        let idr2 = (vec![0, 0, 0, 1, 0x28, 9], 640u16, 928u16, WireVideoCodec::Hevc, false, 2u8);
+        cache.note_encoded(true, Some(idr2.clone()));
+        assert_eq!(cache.retransmit_safe(), Some(idr2));
+
+        // Reconfig invalidation clears cache.
+        cache.invalidate();
+        assert!(cache.retransmit_safe().is_none());
+    }
 }

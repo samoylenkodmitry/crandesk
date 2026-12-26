@@ -1,9 +1,10 @@
 //! Persistent node Ed25519 identity and trusted peer allowlist.
 
-use crandesk_proto::{Identity, KEY_LEN, identity};
+use crandesk_proto::{Identity, KEY_LEN, identity, message::PathKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +51,132 @@ struct IdentityFile {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PeersFile {
     peers: BTreeMap<String, TrustedPeer>,
+}
+
+/// One previously discovered or connected remote CranDesk host, caching its verified LAN and
+/// Tailscale endpoints so mobile devices can directly probe all known peers even across subnets
+/// or away from home over Tailscale without any hardcoded addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownPeer {
+    pub fingerprint_hex: String,
+    pub name: String,
+    pub endpoints: Vec<String>,
+    pub last_seen_unix_s: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct KnownPeersFile {
+    peers: BTreeMap<String, KnownPeer>,
+}
+
+/// Persistent cache of verified remote CranDesk peer endpoints (`<config>/known_peers.json`).
+#[derive(Clone, Debug, Default)]
+pub struct KnownPeersStore {
+    path: PathBuf,
+    peers: BTreeMap<String, KnownPeer>,
+}
+
+impl KnownPeersStore {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("known_peers.json");
+        let peers = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<KnownPeersFile>(&s).ok())
+            .map(|f| f.peers)
+            .unwrap_or_default();
+        Self { path, peers }
+    }
+
+    /// Records or refreshes a discovered/connected peer's verified non-loopback endpoints.
+    /// Keeps up to 8 unique endpoints per peer (prioritizing LAN over Tailscale) and 32 peers.
+    pub fn record(&mut self, fingerprint_hex: &str, name: &str, new_endpoints: &[SocketAddr]) {
+        if fingerprint_hex.is_empty() {
+            return;
+        }
+        let mut merged: Vec<SocketAddr> = self
+            .peers
+            .get(fingerprint_hex)
+            .map(|p| {
+                p.endpoints
+                    .iter()
+                    .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for &ep in new_endpoints {
+            if ep.ip().is_loopback() || ep.ip().is_unspecified() {
+                continue;
+            }
+            if !merged.contains(&ep) {
+                merged.push(ep);
+            }
+        }
+        if merged.is_empty() {
+            return;
+        }
+        merged.sort_by_key(|a| (PathKind::classify_ip(a.ip()), !a.ip().is_ipv4()));
+        merged.truncate(8);
+        let endpoints: Vec<String> = merged.into_iter().map(|a| a.to_string()).collect();
+        let entry = KnownPeer {
+            fingerprint_hex: fingerprint_hex.to_owned(),
+            name: name.to_owned(),
+            endpoints,
+            last_seen_unix_s: now_unix_s(),
+        };
+        let unchanged = self.peers.get(fingerprint_hex).is_some_and(|prev| {
+            prev.name == entry.name && prev.endpoints == entry.endpoints
+        });
+        self.peers.insert(fingerprint_hex.to_owned(), entry);
+        // Cap total stored peers by evicting oldest entries if > 32.
+        while self.peers.len() > 32 {
+            if let Some(oldest_key) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, p)| p.last_seen_unix_s)
+                .map(|(k, _)| k.clone())
+            {
+                self.peers.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        if !unchanged {
+            let _ = self.save();
+        }
+    }
+
+    /// Returns all deduplicated saved endpoints across known peers for direct unicast probing.
+    pub fn candidate_endpoints(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for peer in self.peers.values() {
+            for ep in &peer.endpoints {
+                if let Ok(sa) = ep.parse::<SocketAddr>()
+                    && !sa.ip().is_loopback()
+                    && !sa.ip().is_unspecified()
+                    && !out.contains(&sa)
+                {
+                    out.push(sa);
+                }
+            }
+        }
+        out.sort_by_key(|a| (PathKind::classify_ip(a.ip()), !a.ip().is_ipv4()));
+        out
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &KnownPeer> {
+        self.peers.values()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&KnownPeersFile {
+            peers: self.peers.clone(),
+        })
+        .map_err(std::io::Error::other)?;
+        write_private_file(&self.path, json.as_bytes())
+    }
 }
 
 /// Default configuration directory (`~/.config/crandesk`, `Library/Application Support/crandesk`
@@ -327,4 +454,31 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn known_peers_store_merges_prioritizes_lan_filters_loopback_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "crandesk-known-peers-test-{}",
+            crandesk_proto::now_ns()
+        ));
+        let mut store = KnownPeersStore::load(&dir);
+        let ts = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 10)), 9970);
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), 9970);
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9970);
+
+        store.record("0f8c392887bb9a11", "host-a", &[lo, ts]);
+        store.record("0f8c392887bb9a11", "host-a", &[lan, ts]);
+
+        let reloaded = KnownPeersStore::load(&dir);
+        let cands = reloaded.candidate_endpoints();
+        // Loopback excluded; LAN prioritized before Tailscale.
+        assert_eq!(cands, vec![lan, ts]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

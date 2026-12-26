@@ -134,6 +134,99 @@ impl Default for ViewerShared {
     }
 }
 
+/// Distinguishes genuine hardware decode failures (where `submitted` advances without `decoded`
+/// advancing and `dropped` increases) from harmless `FrameQueue`/`latest_frame` UI skips (where
+/// `decoded` DOES advance). Prevents false-positive IDR storms while recovering on the very first
+/// failed keystroke on a static desktop.
+#[derive(Default)]
+struct DecodeDropTracker {
+    last_decoded: u64,
+    last_dropped: u64,
+    stalled_submits: u64,
+    last_submit_at: Option<Instant>,
+}
+
+impl DecodeDropTracker {
+    fn reset(&mut self) {
+        self.last_decoded = 0;
+        self.last_dropped = 0;
+        self.stalled_submits = 0;
+        self.last_submit_at = None;
+    }
+
+    fn note_recovery_requested(&mut self) {
+        self.stalled_submits = 0;
+        self.last_submit_at = None;
+    }
+
+    /// Called right after `vdec.submit()` succeeds. Returns `(new_real_failures, should_request_idr)`.
+    fn on_submit(&mut self, submitted: u64, decoded: u64, dropped: u64, now: Instant) -> (u64, bool) {
+        if decoded < self.last_decoded || dropped < self.last_dropped {
+            self.reset();
+        }
+        self.last_submit_at = Some(now);
+        if decoded > self.last_decoded || decoded >= submitted {
+            self.last_decoded = decoded;
+            self.last_dropped = dropped;
+            self.stalled_submits = 0;
+            return (0, false);
+        }
+        // Only count as a stall when `submitted > decoded` (previous frames haven't produced
+        // output yet) and `dropped` rose with ZERO decoded progress.
+        if dropped > self.last_dropped && submitted > decoded {
+            let delta = (dropped - self.last_dropped).min(submitted - decoded);
+            self.last_dropped = dropped;
+            self.stalled_submits = self.stalled_submits.saturating_add(delta);
+            return (delta, self.stalled_submits >= 3);
+        }
+        if submitted.saturating_sub(decoded) >= 4 {
+            self.stalled_submits = self.stalled_submits.saturating_add(1);
+            return (0, self.stalled_submits >= 3);
+        }
+        (0, false)
+    }
+
+    /// Called on the 50 ms idle tick when no new frames arrived (e.g. static typing desktop).
+    /// Hardware decode completes in 1-5 ms, so if `submitted > decoded` AND a drop was observed
+    /// (either asynchronously since `on_submit` or synchronously inside `vdec.submit()`) after
+    /// >= 45 ms of silence, even a SINGLE failed keystroke frame is caught immediately!
+    fn on_idle_check(
+        &mut self,
+        submitted: u64,
+        decoded: u64,
+        dropped: u64,
+        now: Instant,
+    ) -> (u64, bool) {
+        if decoded < self.last_decoded || dropped < self.last_dropped {
+            self.reset();
+        }
+        if decoded > self.last_decoded || decoded >= submitted {
+            self.last_decoded = decoded;
+            self.last_dropped = dropped;
+            self.stalled_submits = 0;
+            return (0, false);
+        }
+        let Some(at) = self.last_submit_at else {
+            return (0, false);
+        };
+        if now.saturating_duration_since(at) >= Duration::from_millis(45) && submitted > decoded {
+            if dropped > self.last_dropped {
+                let delta = (dropped - self.last_dropped).min(submitted - decoded);
+                self.last_dropped = dropped;
+                self.stalled_submits = 0;
+                self.last_submit_at = None;
+                return (delta, true);
+            }
+            if self.stalled_submits > 0 {
+                self.stalled_submits = 0;
+                self.last_submit_at = None;
+                return (0, true);
+            }
+        }
+        (0, false)
+    }
+}
+
 /// Live connection handle owned by the app or benchmark harness.
 pub struct ViewerSession {
     pub shared: Arc<Mutex<ViewerShared>>,
@@ -322,15 +415,34 @@ impl ViewerSession {
                 let mut need_idr = false;
                 let mut need_full_idr = false;
                 let mut last_seen_seq = 0u32;
-                let mut last_dec_dropped = 0u64;
-                let mut last_dec_decoded = 0u64;
-                let mut consec_dec_drops = 0u64;
+                let mut drop_tracker = DecodeDropTracker::default();
                 let mut queued = std::collections::VecDeque::<VideoJob>::new();
                 while !vdec_stop.load(Ordering::Acquire) {
                     if queued.is_empty() {
                         match vdec_rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(j) => queued.push_back(j),
                             Err(_) => {
+                                // On a static/typing desktop, detect even a single async hardware
+                                // decode error (-12909) within ~50 ms without waiting for 3 frames.
+                                if !need_idr
+                                    && !need_full_idr
+                                    && let Some(ds) = vdec.stats()
+                                {
+                                    let (real_drops, req_idr) = drop_tracker.on_idle_check(
+                                        ds.submitted,
+                                        ds.decoded,
+                                        ds.dropped,
+                                        Instant::now(),
+                                    );
+                                    if real_drops > 0 {
+                                        vdec_hist.lock().record_dropped(real_drops);
+                                    }
+                                    if req_idr {
+                                        need_idr = true;
+                                        need_full_idr = true;
+                                        drop_tracker.note_recovery_requested();
+                                    }
+                                }
                                 // Keep retrying hard IDR recovery while decoder is stalled waiting
                                 // for a keyframe (prevents permanent freeze if one Feedback/IDR is
                                 // lost over Wi-Fi on a static desktop).
@@ -379,10 +491,10 @@ impl ViewerSession {
                     if job.is_key {
                         need_idr = false;
                         need_full_idr = false;
-                        consec_dec_drops = 0;
+                        drop_tracker.note_recovery_requested();
                     } else if job.is_ltr_refresh && !need_full_idr {
                         need_idr = false;
-                        consec_dec_drops = 0;
+                        drop_tracker.note_recovery_requested();
                     }
                     let au_len = job.au.len();
                     let t_dec0 = now_ns();
@@ -417,37 +529,37 @@ impl ViewerSession {
                         }
                     };
                     let t_dec1 = now_ns();
+                    if maybe_new_queue.is_some() {
+                        drop_tracker.reset();
+                    }
                     // Read true hardware decode time from Cranpose's DecoderStats when decoded
                     // frames are completing (falls back to submit time before first completion).
                     let dec_stats = vdec.stats();
                     if let Some(ds) = dec_stats {
-                        if ds.decoded > last_dec_decoded {
-                            last_dec_decoded = ds.decoded;
-                            consec_dec_drops = 0;
+                        let (real_drops, req_idr) = drop_tracker.on_submit(
+                            ds.submitted,
+                            ds.decoded,
+                            ds.dropped,
+                            Instant::now(),
+                        );
+                        if real_drops > 0 {
+                            vdec_hist.lock().record_dropped(real_drops);
                         }
-                        if ds.dropped > last_dec_dropped {
-                            let delta = ds.dropped - last_dec_dropped;
-                            last_dec_dropped = ds.dropped;
-                            vdec_hist.lock().record_dropped(delta);
-                            consec_dec_drops = consec_dec_drops.saturating_add(delta);
-                            // Async hardware decode errors (e.g. -12909 after a lost reference)
-                            // increment `dropped` without failing `submit()`: self-heal with an IDR.
-                            if consec_dec_drops >= 3 && last_fb.elapsed() > Duration::from_millis(150) {
-                                need_idr = true;
-                                need_full_idr = true;
-                                consec_dec_drops = 0;
-                                let fb = Feedback {
-                                    last_complete_frame: job.frame_seq,
-                                    request_keyframe: true,
-                                    lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
-                                };
-                                let mut raw = [0u8; FEEDBACK_LEN];
-                                fb.encode(&mut raw);
-                                if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
-                                    let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
-                                }
-                                last_fb = Instant::now();
+                        if req_idr && last_fb.elapsed() > Duration::from_millis(150) {
+                            need_idr = true;
+                            need_full_idr = true;
+                            drop_tracker.note_recovery_requested();
+                            let fb = Feedback {
+                                last_complete_frame: job.frame_seq,
+                                request_keyframe: true,
+                                lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                            };
+                            let mut raw = [0u8; FEEDBACK_LEN];
+                            fb.encode(&mut raw);
+                            if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
                             }
+                            last_fb = Instant::now();
                         }
                     }
                     let hw_dec_ns = dec_stats
@@ -1282,5 +1394,42 @@ mod tests {
         // On the exact VSync tag 2 presents, `stream_region` promotes atomically to `target`.
         assert_eq!(sh.note_presented_region_tag(tag2), Some(target));
         assert_eq!(sh.stream_region, target);
+    }
+
+    #[test]
+    fn decode_drop_tracker_ignores_ui_queue_skips_and_catches_real_static_decode_failure() {
+        use super::DecodeDropTracker;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut tr = DecodeDropTracker::default();
+
+        // Healthy decoding where `latest_frame()` / ring buffer evicts 10 unread frames while
+        // `decoded` keeps advancing: MUST NEVER trigger a spurious IDR request!
+        assert_eq!(tr.on_submit(1, 1, 0, t0), (0, false));
+        assert_eq!(tr.on_submit(20, 20, 10, t0 + Duration::from_millis(100)), (0, false));
+        assert_eq!(tr.on_idle_check(20, 20, 15, t0 + Duration::from_millis(200)), (0, false));
+
+        // Static desktop typing (async failure): 1 single keystroke P-frame fails decode
+        // (`submitted` goes 20->21, `decoded` stays 20, `dropped` rises 15->16 asynchronously).
+        // Within 50ms idle check, MUST trigger IDR!
+        assert_eq!(tr.on_submit(21, 20, 15, t0 + Duration::from_millis(250)), (0, false));
+        assert_eq!(tr.on_idle_check(21, 20, 16, t0 + Duration::from_millis(300)), (1, true));
+        tr.note_recovery_requested();
+
+        // Static desktop typing (synchronous failure inside submit): `dropped` rises 16->17 during
+        // `on_submit` itself; 50ms idle check MUST still trigger IDR!
+        assert_eq!(tr.on_submit(22, 20, 17, t0 + Duration::from_millis(310)), (1, false));
+        assert_eq!(tr.on_idle_check(22, 20, 17, t0 + Duration::from_millis(360)), (0, true));
+        tr.note_recovery_requested();
+
+        // Rapid continuous decode errors (3 consecutive failed submits): triggers immediate IDR.
+        assert_eq!(tr.on_submit(23, 20, 18, t0 + Duration::from_millis(370)), (1, false));
+        assert_eq!(tr.on_submit(24, 20, 19, t0 + Duration::from_millis(380)), (1, false));
+        assert_eq!(tr.on_submit(25, 20, 20, t0 + Duration::from_millis(390)), (1, true));
+
+        // Decoder recreation resets counters cleanly without false positives.
+        tr.reset();
+        assert_eq!(tr.on_submit(1, 1, 0, t0 + Duration::from_millis(450)), (0, false));
     }
 }

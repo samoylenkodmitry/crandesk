@@ -180,6 +180,9 @@ pub trait ScreenCapturer: Send {
     fn current_stream_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Requests the capturer to emit a fresh frame immediately even if the desktop is static
+    /// (used by recovery IDR requests on X11 when `XDamage` has no pending dirty regions).
+    fn request_static_capture(&mut self) {}
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 
@@ -277,5 +280,72 @@ pub fn open_native_backend(
             Box::new(synthetic::SyntheticInput::new(shared.clone())),
             Box::new(synthetic::SyntheticCursor::new(shared)),
         ))
+    }
+}
+
+/// Computes optimal GPU-scaled output dimensions `(out_w, out_h)` for a Linux X11 crop of
+/// `(crop_w, crop_h)` given optional `client_viewport_px`.
+///
+/// Caps ultrawide / multi-monitor desktops (e.g. `5760x2160`) to 4K HEVC Level 5.1 limits
+/// (`<= 4096` per axis and `<= 3840x2160` total pixels) AND scales down to exact 1:1 visible
+/// viewer pixels (e.g. phone screens) without ever upscaling past the captured source pixels.
+pub fn compute_linux_stream_size(
+    crop_w: u32,
+    crop_h: u32,
+    client_viewport_px: Option<(u32, u32)>,
+) -> (u32, u32) {
+    const MAX_DIM: f64 = 4096.0;
+    const MAX_PIXELS: f64 = (3840 * 2160) as f64;
+    let cw = crop_w.max(160) as f64;
+    let ch = crop_h.max(120) as f64;
+    let mut scale = (MAX_DIM / cw).min(MAX_DIM / ch).min(1.0);
+    let area = (cw * scale) * (ch * scale);
+    if area > MAX_PIXELS {
+        scale *= (MAX_PIXELS / area).sqrt();
+    }
+    if let Some((vw, vh)) = client_viewport_px
+        && vw >= 180
+        && vh >= 180
+    {
+        let fit = (vw as f64 / cw).min(vh as f64 / ch);
+        if fit < scale {
+            scale = fit.max(160.0 / cw).max(120.0 / ch);
+        }
+    }
+    if scale >= 0.999 {
+        return ((crop_w & !1).max(160), (crop_h & !1).max(120));
+    }
+    let out_w = (((cw * scale).round() as u32) & !1).clamp(160, crop_w.max(160));
+    let out_h = (((ch * scale).round() as u32) & !1).clamp(120, crop_h.max(120));
+    (out_w, out_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_linux_stream_size;
+
+    #[test]
+    fn linux_stream_size_caps_ultrawide_5760x2160_and_adapts_to_phone_viewport() {
+        // Without viewport hint, 5760x2160 (12.4 MP) scales down inside 4K Level 5.1 budget.
+        let (w_desk, h_desk) = compute_linux_stream_size(5760, 2160, None);
+        assert!(w_desk <= 4096 && h_desk <= 2160, "got {w_desk}x{h_desk}");
+        assert!((w_desk as u64) * (h_desk as u64) <= 3840 * 2160 + 8192);
+        assert_eq!(w_desk % 2, 0);
+        assert_eq!(h_desk % 2, 0);
+
+        // Unzoomed iPhone viewport (1320x2868) fits 5760x2160 width to 1320x494!
+        let (w_ph, h_ph) = compute_linux_stream_size(5760, 2160, Some((1320, 2868)));
+        assert_eq!((w_ph, h_ph), (1320, 494));
+
+        // 1080p host (1920x1080) with 4K desktop viewport never upscales past native 1920x1080.
+        assert_eq!(
+            compute_linux_stream_size(1920, 1080, Some((3840, 2160))),
+            (1920, 1080)
+        );
+        // 1080p host with portrait iPhone (1320x2868) scales cleanly to 1320x742.
+        assert_eq!(
+            compute_linux_stream_size(1920, 1080, Some((1320, 2868))),
+            (1320, 742)
+        );
     }
 }
