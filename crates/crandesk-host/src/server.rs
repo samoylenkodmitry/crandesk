@@ -261,16 +261,27 @@ fn collect_gossip_peer_hints(self_fp: [u8; 8]) -> Vec<PeerHint> {
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let out = std::process::Command::new("tailscale")
-            .args(["status", "--json"])
-            .output();
-        let Ok(out) = out else {
+        let mut bins: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("tailscale")];
+        #[cfg(target_os = "macos")]
+        {
+            bins.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
+            bins.push("/opt/homebrew/bin/tailscale".into());
+            bins.push("/usr/local/bin/tailscale".into());
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            bins.push(std::path::Path::new(&home).join(".local/bin/tailscale"));
+        }
+        let stdout = bins.into_iter().find_map(|bin| {
+            let out = std::process::Command::new(&bin)
+                .args(["status", "--json"])
+                .output()
+                .ok()?;
+            out.status.success().then_some(out.stdout)
+        });
+        let Some(stdout) = stdout else {
             return Vec::new();
         };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
             return Vec::new();
         };
         let Some(peers) = val.get("Peer").and_then(|p| p.as_object()) else {

@@ -97,21 +97,41 @@ pub fn local_hostname() -> String {
     }
 }
 
+/// Runs `tailscale status --json`, checking standard macOS/Linux install paths in addition to
+/// `PATH` so GUI `.app` bundles and `launchd` agents with a minimal `PATH` still find Tailscale.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn tailscale_status_json() -> Option<Vec<u8>> {
+    let mut candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("tailscale")];
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
+        candidates.push("/opt/homebrew/bin/tailscale".into());
+        candidates.push("/usr/local/bin/tailscale".into());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(std::path::Path::new(&home).join(".local/bin/tailscale"));
+    }
+    for bin in candidates {
+        if let Ok(out) = std::process::Command::new(&bin)
+            .args(["status", "--json"])
+            .output()
+            && out.status.success()
+        {
+            return Some(out.stdout);
+        }
+    }
+    None
+}
+
 /// Queries the local `tailscale` CLI (when installed on macOS/Linux) for online peer IPs.
 /// Returns an empty list on mobile or when Tailscale is absent/offline.
 pub fn tailscale_peers() -> Vec<TailscalePeer> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let out = std::process::Command::new("tailscale")
-            .args(["status", "--json"])
-            .output();
-        let Ok(out) = out else {
+        let Some(stdout) = tailscale_status_json() else {
             return Vec::new();
         };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
             return Vec::new();
         };
         let Some(peers) = val.get("Peer").and_then(|p| p.as_object()) else {
