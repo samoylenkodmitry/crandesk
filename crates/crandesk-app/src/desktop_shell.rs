@@ -7,7 +7,8 @@ use cranpose::{KeyShortcut, Menu, MenuBar};
 use cranpose::{
     AppLauncher, ApplicationPresence, CheckItem, DesktopIntegration, DesktopIntegrationContext,
     DesktopWaker, DesktopWindow, MenuEntry, MenuItem, Tray, TraySpec, WindowConfig, WindowFocus,
-    WindowModifierExt, prelude::*, set_application_presence,
+    WindowModifierExt, WindowState, composable, prelude::*, rememberWindowState,
+    set_application_presence,
 };
 use cranpose_core::{MutableState, SideEffect, mutableStateOf, remember};
 #[cfg(target_os = "macos")]
@@ -332,6 +333,7 @@ pub fn run(connect_ep: Option<String>, start_visible: bool, start_sharing: bool)
         ))
         .try_run(move || {
             let window_open = remember(|| mutableStateOf(start_visible)).with(|s| *s);
+            let window_state = rememberWindowState(1280.0, 760.0);
             let tray_rev = remember(|| mutableStateOf(0u64)).with(|s| *s);
             let _tick = tray_rev.get();
             root_bridge.bind_states(window_open, tray_rev);
@@ -443,24 +445,7 @@ pub fn run(connect_ep: Option<String>, start_visible: bool, start_sharing: bool)
                     .shortcut(KeyShortcut::new(Key::W, Modifiers::COMMAND)),
                 )]);
 
-                let h = host_handle.clone();
-                Box(
-                    Modifier::empty()
-                        .window(
-                            WindowConfig::new("CranDesk", 1280.0, 760.0)
-                                .with_resizable(true)
-                                .with_min_size(640.0, 480.0)
-                                .with_focus(WindowFocus::Always)
-                                .on_close_requested(move || {
-                                    window_open.set(false);
-                                }),
-                        )
-                        .fill_max_size(),
-                    BoxSpec::default(),
-                    move || {
-                        CranDeskRoot(h.clone());
-                    },
-                );
+                MainWindow(window_state, window_open, host_handle.clone());
             }
         });
 
@@ -469,6 +454,33 @@ pub fn run(connect_ep: Option<String>, start_visible: bool, start_sharing: bool)
     }
     bridge.shutdown();
     ctrl.stop_host();
+}
+
+/// Separate composable scope so `window_state` reads (size/position updates during drag or
+/// resize) recompose only the main window instead of rebuilding the tray icon and menu bar.
+#[composable]
+fn MainWindow(
+    window_state: WindowState,
+    window_open: MutableState<bool>,
+    host_handle: DeskHostHandle,
+) {
+    Box(
+        Modifier::empty()
+            .window(
+                WindowConfig::new_for_state("CranDesk", window_state)
+                    .with_resizable(true)
+                    .with_min_size(640.0, 480.0)
+                    .with_focus(WindowFocus::Always)
+                    .on_close_requested(move || {
+                        window_open.set(false);
+                    }),
+            )
+            .fill_max_size(),
+        BoxSpec::default(),
+        move || {
+            CranDeskRoot(host_handle.clone());
+        },
+    );
 }
 
 #[cfg(target_os = "macos")]
