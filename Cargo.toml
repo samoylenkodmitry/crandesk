@@ -6,6 +6,8 @@ members = [
     "crates/crandesk-ui",
     "crates/crandesk-host",
     "crates/crandesk-app",
+    "crates/crandesk-bt-hid",
+    "crates/crandesk-ios-broadcast",
 ]
 
 [workspace.package]

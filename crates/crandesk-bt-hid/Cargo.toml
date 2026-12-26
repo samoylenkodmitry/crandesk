@@ -1,0 +1,17 @@
+[package]
+name = "crandesk-bt-hid"
+description = "Low-latency Bluetooth HID mouse/keyboard bridge for stock iOS remote manipulation from macOS, Linux, and CranOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crandesk-bt-hid"
+path = "src/main.rs"
+
+[dependencies]
+crandesk-proto.workspace = true
+log.workspace = true
+env_logger.workspace = true
+postcard.workspace = true
+socket2.workspace = true

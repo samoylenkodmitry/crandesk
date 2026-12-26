@@ -3,6 +3,7 @@
 #[cfg(target_os = "android")]
 pub mod android_host_jni;
 pub mod client;
+pub mod ios_broadcast;
 pub mod ios_clip;
 pub mod sys_info;
 pub mod video_dec;
@@ -14,7 +15,7 @@ use crandesk_core::{
     ApprovalDecision, KnownPeersStore, TrustStore, default_config_dir, load_or_create_identity,
     read_pending_approvals, write_approval_decision,
 };
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
@@ -49,7 +50,7 @@ pub struct AppController {
     peers: Arc<Mutex<Vec<PeerCard>>>,
     shared: Arc<Mutex<client::ViewerShared>>,
     session: Arc<Mutex<Option<ViewerSession>>>,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     host: Arc<Mutex<Option<RunningHost>>>,
     last_bitmap: Arc<Mutex<(u64, Option<ImageBitmap>)>>,
     disk_cache: Arc<Mutex<DiskUiCache>>,
@@ -74,7 +75,7 @@ impl AppController {
             peers: Arc::new(Mutex::new(Vec::new())),
             shared: Arc::new(Mutex::new(client::ViewerShared::default())),
             session: Arc::new(Mutex::new(None)),
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             host: Arc::new(Mutex::new(None)),
             last_bitmap: Arc::new(Mutex::new((0, None))),
             disk_cache: Arc::new(Mutex::new(DiskUiCache {
@@ -456,7 +457,25 @@ impl AppController {
             }
             return;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        {
+            match ios_broadcast::trigger_broadcast_picker() {
+                Ok(()) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line =
+                        "Select CranDesk in the broadcast sheet to start iOS screen sharing."
+                            .into();
+                    sh.bump_ui();
+                }
+                Err(e) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = format!("iOS share failed: {e}");
+                    sh.bump_ui();
+                }
+            }
+            return;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let mut slot = self.host.lock();
             if let Some(h) = slot.take() {
@@ -523,7 +542,9 @@ impl DeskUiHost for AppController {
         };
         #[cfg(target_os = "android")]
         let host_running = android_host_jni::is_running();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        let host_running = false;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let host_running = self.host.lock().is_some();
         DeskUiState {
             self_name: self.self_name.clone(),

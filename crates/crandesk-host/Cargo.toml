@@ -11,6 +11,7 @@ crandesk-core.workspace = true
 cranvr-proto.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+postcard.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

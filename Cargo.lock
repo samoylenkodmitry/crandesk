@@ -902,6 +902,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crandesk-bt-hid"
+version = "0.1.0"
+dependencies = [
+ "crandesk-proto",
+ "env_logger",
+ "log",
+ "postcard",
+ "socket2",
+]
+
+[[package]]
 name = "crandesk-core"
 version = "0.1.0"
 dependencies = [
@@ -932,7 +943,18 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "parking_lot",
+ "postcard",
  "serde_json",
+]
+
+[[package]]
+name = "crandesk-ios-broadcast"
+version = "0.1.0"
+dependencies = [
+ "crandesk-core",
+ "crandesk-host",
+ "crandesk-proto",
+ "parking_lot",
 ]
 
 [[package]]

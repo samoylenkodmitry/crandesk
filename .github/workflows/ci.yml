@@ -19,7 +19,7 @@ jobs:
       - name: Install Linux X11 dev libs
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev
-      - name: Run protocol and core tests
-        run: cargo test -p crandesk-proto -p crandesk-core
+      - name: Run protocol, core, and HID bridge tests
+        run: cargo test -p crandesk-proto -p crandesk-core -p crandesk-bt-hid
       - name: Check workspace
-        run: cargo check -p crandesk-proto -p crandesk-core -p crandesk-ui -p crandesk-host
+        run: cargo check -p crandesk-proto -p crandesk-core -p crandesk-ui -p crandesk-host -p crandesk-bt-hid -p crandesk-ios-broadcast
