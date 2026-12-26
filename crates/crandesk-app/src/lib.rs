@@ -2,7 +2,10 @@
 
 #[cfg(target_os = "android")]
 pub mod android_host_jni;
+pub mod autostart;
 pub mod client;
+#[cfg(feature = "desktop")]
+pub mod desktop_shell;
 pub mod ios_broadcast;
 pub mod ios_clip;
 pub mod sys_info;
@@ -435,6 +438,63 @@ impl AppController {
             .ok();
     }
 
+    pub fn host_running(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            android_host_jni::is_running()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            false
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.host.lock().is_some()
+        }
+    }
+
+    pub fn stop_host(&self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Some(h) = self.host.lock().take() {
+                h.stop();
+                let mut sh = self.shared.lock();
+                sh.status_line = "Screen sharing stopped.".into();
+                sh.bump_ui();
+                self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    pub fn has_pending_approvals(&self) -> bool {
+        self.refresh_disk_cache_if_stale();
+        !self.disk_cache.lock().pending_approvals.is_empty()
+    }
+
+    pub fn autostart_enabled(&self) -> bool {
+        autostart::is_enabled()
+    }
+
+    pub fn set_autostart(&self, enable: bool) {
+        match autostart::set_enabled(enable) {
+            Ok(()) => {
+                let mut sh = self.shared.lock();
+                sh.status_line = if enable {
+                    "Autostart enabled (CranDesk will start in the system tray at login).".into()
+                } else {
+                    "Autostart disabled.".into()
+                };
+                sh.bump_ui();
+                self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(e) => {
+                let mut sh = self.shared.lock();
+                sh.status_line = format!("Autostart update failed: {e}");
+                sh.bump_ui();
+            }
+        }
+    }
+
     pub fn toggle_host(&self) {
         #[cfg(target_os = "android")]
         {
@@ -567,6 +627,8 @@ impl DeskUiHost for AppController {
             show_hud: true,
             safe_top_dp: if cfg!(target_os = "ios") { 44.0 } else { 0.0 },
             using_hw_video,
+            autostart_supported: autostart::is_supported(),
+            autostart_enabled: autostart::is_enabled(),
         }
     }
 
@@ -632,6 +694,10 @@ impl DeskUiHost for AppController {
 
     fn on_toggle_host(&self) {
         self.toggle_host();
+    }
+
+    fn on_toggle_autostart(&self) {
+        self.set_autostart(!self.autostart_enabled());
     }
 
     fn on_set_codec(&self, codec: CodecMode) {
