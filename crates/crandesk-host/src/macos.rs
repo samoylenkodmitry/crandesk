@@ -755,6 +755,7 @@ impl ScreenCapturer for MacCapturer {
             is_bgra: true,
             pixels: Vec::new(),
             native_pb: Some(pb),
+            pre_encoded: None,
             damage_rects: dirty,
             cursor_baked: false,
             t_capture_ns,

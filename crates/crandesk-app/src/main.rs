@@ -29,6 +29,7 @@ fn main() {
     let mut bench_region: Option<(f32, f32, f32, f32)> = None;
     let mut codec = CodecMode::Auto;
     let mut host_name: Option<String> = None;
+    let mut android_host_serial: Option<Option<String>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -51,6 +52,16 @@ fn main() {
             "--name" => {
                 i += 1;
                 host_name = args.get(i).cloned();
+            }
+            "--android-host" => {
+                let next = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with("--"))
+                    .cloned();
+                if next.is_some() {
+                    i += 1;
+                }
+                android_host_serial = Some(next);
             }
             "--connect" => {
                 i += 1;
@@ -87,6 +98,11 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(serial) = android_host_serial {
+        run_android_adb_host(serial.as_deref(), port, host_name.as_deref(), auto_trust);
+        return;
     }
 
     if host_mode {
@@ -240,4 +256,65 @@ fn run_bench(
     };
     println!("{out}");
     sess.disconnect();
+}
+
+/// Launches Variant 2 (`CranDeskShellMain` via `app_process`) on an ADB-connected Android device,
+/// pre-trusting this machine's Ed25519 identity so it immediately appears and accepts connections
+/// in the CranDesk lobby with zero on-device consent dialogs.
+fn run_android_adb_host(
+    serial: Option<&str>,
+    port: u16,
+    custom_name: Option<&str>,
+    auto_trust: bool,
+) {
+    use std::process::Command;
+    let dir = default_config_dir();
+    let id = load_or_create_identity(&dir).expect("load or create identity");
+    let pub_hex = crandesk_proto::identity::to_hex(&id.public_key());
+
+    let mut adb_prefix: Vec<String> = Vec::new();
+    if let Some(s) = serial {
+        adb_prefix.push("-s".into());
+        adb_prefix.push(s.into());
+    }
+    let path_out = Command::new("adb")
+        .args(&adb_prefix)
+        .args(["shell", "pm", "path", "dev.crandesk.app"])
+        .output()
+        .expect("run adb pm path");
+    if !path_out.status.success() {
+        eprintln!(
+            "adb pm path failed: {}",
+            String::from_utf8_lossy(&path_out.stderr)
+        );
+        std::process::exit(1);
+    }
+    let apk_line = String::from_utf8_lossy(&path_out.stdout);
+    let Some(apk_path) = apk_line
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("package:"))
+        .filter(|s| !s.is_empty())
+    else {
+        eprintln!("dev.crandesk.app is not installed on target Android device");
+        std::process::exit(1);
+    };
+
+    let mut remote_cmd = format!(
+        "CLASSPATH='{apk_path}' app_process /system/bin dev.crandesk.app.CranDeskShellMain --apk '{apk_path}' --port {port} --trust-pubkey '{pub_hex}'"
+    );
+    if let Some(n) = custom_name {
+        remote_cmd.push_str(&format!(" --name '{}'", n.replace('\'', "")));
+    }
+    if auto_trust {
+        remote_cmd.push_str(" --auto-trust");
+    }
+    log::info!("Starting Android CranDeskShellMain (port {port}, apk={apk_path})...");
+    let status = Command::new("adb")
+        .args(&adb_prefix)
+        .args(["shell", &remote_cmd])
+        .status()
+        .expect("launch adb shell host");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }

@@ -1386,6 +1386,7 @@ fn serve_session(
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
     let mut video_dims = (0u32, 0u32, 0u32, 0u32, WireVideoCodec::H264);
     let mut hw_video_available = true;
+    let mut sent_initial_sync = false;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     #[cfg(target_os = "macos")]
     let mut still_frame: Option<(crate::CapturedFrame, Instant, bool)> = None;
@@ -1396,6 +1397,11 @@ fn serve_session(
             thread::sleep(Duration::from_millis(2));
             continue;
         };
+        if !sent_initial_sync {
+            sent_initial_sync = true;
+            capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
+            capturer.request_keyframe();
+        }
 
         // 1. Apply any codec / bitrate / ROI updates immediately.
         let (codec_mode, fps, br) = *pref_state.lock();
@@ -1538,6 +1544,7 @@ fn serve_session(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
+                    capturer.request_keyframe();
                     capturer.request_static_capture();
                 }
             }
@@ -1613,12 +1620,46 @@ fn serve_session(
             recovery = crate::RecoveryRequest::ForceIdr;
         }
         let force = !matches!(recovery, crate::RecoveryRequest::None);
-        if !force && !frame.has_native_pb() && last_send.elapsed() < min_interval {
+        if !force
+            && !frame.has_native_pb()
+            && frame.pre_encoded.is_none()
+            && last_send.elapsed() < min_interval
+        {
             continue;
         }
         let ack_seq = last_input_seq.load(Ordering::Acquire);
 
         let want_video = cfg.allow_video && pref_codec != CodecMode::Tiles;
+
+        // Zero-copy pre-encoded hardware video fast path (Android MediaCodec / iOS ReplayKit):
+        // emit the Annex-B access unit straight onto the encrypted UDP+FEC wire without re-encoding.
+        if want_video && let Some(pre) = frame.pre_encoded.take() {
+            if force && !pre.is_key {
+                capturer.request_keyframe();
+                recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
+            }
+            let (sw, sh) = frame.stream_size();
+            video_sink(crate::EncodedVideoUnit {
+                au: pre.annex_b,
+                is_key: pre.is_key,
+                is_ltr_refresh: false,
+                ltr_token: None,
+                t_encode_ns: now_ns(),
+                meta: crate::EncodedVideoMeta {
+                    width: sw as u16,
+                    height: sh as u16,
+                    codec: pre.codec,
+                    cursor_baked: frame.cursor_baked,
+                    ack_input_seq: ack_seq,
+                    t_capture_ns: frame.t_capture_ns,
+                    region_tag: frame.region_tag,
+                    encoder_gen: encoder_gen.load(Ordering::Acquire),
+                },
+            });
+            last_send = Instant::now();
+            continue;
+        }
+
         let (stream_w, stream_h) = frame.stream_size();
         let needs_hw_scale = stream_w != frame.width || stream_h != frame.height;
         // Bypass CPU tile encoding when hardware video is preferred:
@@ -1759,6 +1800,7 @@ fn serve_session(
                                         is_bgra: frame.is_bgra,
                                         pixels: Vec::new(),
                                         native_pb: Some(pb.clone()),
+                                        pre_encoded: None,
                                         damage_rects: None,
                                         cursor_baked: frame.cursor_baked,
                                         t_capture_ns: frame.t_capture_ns,

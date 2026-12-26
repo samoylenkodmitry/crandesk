@@ -5,14 +5,25 @@ pub mod server;
 pub mod synthetic;
 pub mod video_enc;
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use crandesk_proto::message::{DisplayInfo, InputAction, WireVideoCodec};
+use crandesk_proto::message::{DisplayInfo, InputAction, Key, WireVideoCodec, mods};
 use crandesk_proto::wire::CursorPos;
 use std::time::Duration;
+
+/// Pre-encoded Annex-B hardware video access unit produced directly by an OS zero-copy
+/// capture->encode pipeline (e.g. Android `VirtualDisplay -> Surface -> MediaCodec` or iOS
+/// ReplayKit `RPBroadcastSampleHandler -> VideoToolbox`).
+pub struct PreEncodedVideo {
+    pub codec: WireVideoCodec,
+    pub is_key: bool,
+    pub annex_b: Vec<u8>,
+}
 
 /// One captured display frame ready for dirty-tile or hardware video encoding.
 pub struct CapturedFrame {
@@ -28,6 +39,8 @@ pub struct CapturedFrame {
     /// Native zero-copy GPU pixel buffer on macOS (`IOSurface` from ScreenCaptureKit).
     #[cfg(target_os = "macos")]
     pub native_pb: Option<cranvr_vt::PixelBuffer>,
+    /// Pre-encoded Annex-B access unit bypassing host software/subprocess encoding.
+    pub pre_encoded: Option<PreEncodedVideo>,
     /// Optional OS-reported dirty rectangles `(x, y, w, h)` (e.g. XDamage).
     pub damage_rects: Option<Vec<(u32, u32, u32, u32)>>,
     /// True when the OS cursor is already composited into `pixels`.
@@ -183,6 +196,10 @@ pub trait ScreenCapturer: Send {
     /// Requests the capturer to emit a fresh frame immediately even if the desktop is static
     /// (used by recovery IDR requests on X11 when `XDamage` has no pending dirty regions).
     fn request_static_capture(&mut self) {}
+    /// Requests an immediate hardware IDR keyframe from capturers that produce pre-encoded
+    /// hardware video streams (e.g. Android `MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME` or
+    /// iOS ReplayKit `VideoToolbox`).
+    fn request_keyframe(&mut self) {}
     fn capture(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, String>;
 }
 
@@ -271,7 +288,12 @@ pub fn open_native_backend(
         return Ok((Box::new(cap), Box::new(inj), Box::new(cur)));
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        return android::open_backend();
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let cap = synthetic::SyntheticCapturer::new(width, height, fps);
         let shared = cap.shared_cursor();
@@ -281,6 +303,92 @@ pub fn open_native_backend(
             Box::new(synthetic::SyntheticCursor::new(shared)),
         ))
     }
+}
+
+/// Maps a platform-independent [`Key`] to an Android `KeyEvent.KEYCODE_*` constant.
+pub fn map_key_to_android_keycode(key: Key) -> Option<i32> {
+    Some(match key {
+        Key::Char(b) => match b.to_ascii_lowercase() {
+            b'0' => 7,
+            b'1' => 8,
+            b'2' => 9,
+            b'3' => 10,
+            b'4' => 11,
+            b'5' => 12,
+            b'6' => 13,
+            b'7' => 14,
+            b'8' => 15,
+            b'9' => 16,
+            b'a'..=b'z' => 29 + (b.to_ascii_lowercase() - b'a') as i32,
+            b',' => 55,
+            b'.' => 56,
+            b' ' => 62,
+            b'`' => 68,
+            b'-' => 69,
+            b'=' => 70,
+            b'[' => 71,
+            b']' => 72,
+            b'\\' => 73,
+            b';' => 74,
+            b'\'' => 75,
+            b'/' => 76,
+            _ => return None,
+        },
+        Key::Enter => 66,
+        Key::Escape => 111,
+        Key::Backspace => 67,
+        Key::Tab => 61,
+        Key::Space => 62,
+        Key::Delete => 112,
+        Key::Home => 122,
+        Key::End => 123,
+        Key::PageUp => 92,
+        Key::PageDown => 93,
+        Key::Left => 21,
+        Key::Right => 22,
+        Key::Up => 19,
+        Key::Down => 20,
+        Key::ShiftLeft => 59,
+        Key::ShiftRight => 60,
+        Key::ControlLeft => 113,
+        Key::ControlRight => 114,
+        Key::AltLeft => 57,
+        Key::AltRight => 58,
+        Key::MetaLeft => 117,
+        Key::MetaRight => 118,
+        Key::CapsLock => 115,
+        Key::F1 => 131,
+        Key::F2 => 132,
+        Key::F3 => 133,
+        Key::F4 => 134,
+        Key::F5 => 135,
+        Key::F6 => 136,
+        Key::F7 => 137,
+        Key::F8 => 138,
+        Key::F9 => 139,
+        Key::F10 => 140,
+        Key::F11 => 141,
+        Key::F12 => 142,
+        Key::Raw(code) => code as i32,
+    })
+}
+
+/// Maps CranDesk modifier bits (`mods::*`) to Android `KeyEvent.META_*` flags.
+pub fn map_mods_to_android_meta(modifiers: u8) -> i32 {
+    let mut meta = 0i32;
+    if modifiers & mods::SHIFT != 0 {
+        meta |= 0x0000_0001 | 0x0000_0040; // META_SHIFT_ON | META_SHIFT_LEFT_ON
+    }
+    if modifiers & mods::ALT != 0 {
+        meta |= 0x0000_0002 | 0x0000_0010; // META_ALT_ON | META_ALT_LEFT_ON
+    }
+    if modifiers & mods::CTRL != 0 {
+        meta |= 0x0000_1000 | 0x0000_2000; // META_CTRL_ON | META_CTRL_LEFT_ON
+    }
+    if modifiers & mods::META != 0 {
+        meta |= 0x0001_0000 | 0x0002_0000; // META_META_ON | META_META_LEFT_ON
+    }
+    meta
 }
 
 /// Computes optimal GPU-scaled output dimensions `(out_w, out_h)` for a Linux X11 crop of
@@ -347,5 +455,21 @@ mod tests {
             compute_linux_stream_size(1920, 1080, Some((1320, 2868))),
             (1320, 742)
         );
+    }
+
+    #[test]
+    fn android_keycode_and_modifier_mapping_covers_typing_and_navigation() {
+        use super::{map_key_to_android_keycode, map_mods_to_android_meta};
+        use crandesk_proto::message::{Key, mods};
+
+        assert_eq!(map_key_to_android_keycode(Key::Char(b'a')), Some(29));
+        assert_eq!(map_key_to_android_keycode(Key::Char(b'Z')), Some(54));
+        assert_eq!(map_key_to_android_keycode(Key::Enter), Some(66));
+        assert_eq!(map_key_to_android_keycode(Key::Backspace), Some(67));
+        assert_eq!(map_key_to_android_keycode(Key::Escape), Some(111));
+        assert_eq!(map_key_to_android_keycode(Key::Home), Some(122));
+        let meta = map_mods_to_android_meta(mods::SHIFT | mods::CTRL);
+        assert_ne!(meta & 0x0000_0001, 0);
+        assert_ne!(meta & 0x0000_1000, 0);
     }
 }
