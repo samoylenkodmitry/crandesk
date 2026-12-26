@@ -1,5 +1,7 @@
 //! CranDesk multiplatform Cranpose app (`desktop`, `android`, `ios`).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod adb_usb;
 #[cfg(target_os = "android")]
 pub mod android_host_jni;
 pub mod autostart;
@@ -29,7 +31,7 @@ use crandesk_proto::{
 };
 use crandesk_ui::{
     CranDeskApp, DeskHostHandle, DeskUiHost, DeskUiState, PeerCard, PendingApprovalUi,
-    TrustedPeerUi,
+    TrustedPeerUi, UsbAndroidCard,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -42,15 +44,22 @@ struct DiskUiCache {
     last_refresh: Instant,
     pending_approvals: Vec<PendingApprovalUi>,
     trusted_peers: Vec<TrustedPeerUi>,
+    #[cfg(target_os = "android")]
+    android_a11y_enabled: bool,
+    #[cfg(target_os = "android")]
+    android_bt_hid_running: bool,
 }
 
 pub struct AppController {
     self_name: String,
+    self_ip: Arc<Mutex<String>>,
     config_dir: std::path::PathBuf,
     identity: Identity,
     trust_store: Arc<Mutex<TrustStore>>,
     known_peers: Arc<Mutex<KnownPeersStore>>,
     peers: Arc<Mutex<Vec<PeerCard>>>,
+    usb_android_devices: Arc<Mutex<Vec<UsbAndroidCard>>>,
+    ios_hid_bridge: Arc<Mutex<Option<String>>>,
     shared: Arc<Mutex<client::ViewerShared>>,
     session: Arc<Mutex<Option<ViewerSession>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -58,6 +67,35 @@ pub struct AppController {
     last_bitmap: Arc<Mutex<(u64, Option<ImageBitmap>)>>,
     disk_cache: Arc<Mutex<DiskUiCache>>,
     lobby_epoch: Arc<AtomicU64>,
+}
+
+fn primary_local_ipv4() -> String {
+    let mut cands = local_candidates(DEFAULT_PORT);
+    // Prefer home/office Wi-Fi & Ethernet subnets (192.168.*, 172.16-31.*) ahead of carrier-NAT
+    // 10.* cellular interfaces on Android phones, then fall back to Tailscale / other IPv4.
+    cands.sort_by_key(|c| {
+        let subnet_rank = match c.ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                if o[0] == 192 && o[1] == 168 {
+                    0u8
+                } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                    1u8
+                } else if o[0] == 10 {
+                    2u8
+                } else {
+                    3u8
+                }
+            }
+            std::net::IpAddr::V6(_) => 9u8,
+        };
+        (c.kind, subnet_rank)
+    });
+    cands
+        .into_iter()
+        .find(|c| c.ip.is_ipv4() && !c.ip.is_loopback() && !c.ip.is_unspecified())
+        .map(|c| c.ip.to_string())
+        .unwrap_or_default()
 }
 
 impl AppController {
@@ -68,14 +106,18 @@ impl AppController {
         let trust_store = Arc::new(Mutex::new(TrustStore::load(&dir)));
         let known_peers = Arc::new(Mutex::new(KnownPeersStore::load(&dir)));
         let self_name = sys_info::local_hostname();
+        let initial_ip = primary_local_ipv4();
 
         let ctrl = Self {
             self_name,
+            self_ip: Arc::new(Mutex::new(initial_ip)),
             config_dir: dir,
             identity,
             trust_store,
             known_peers,
             peers: Arc::new(Mutex::new(Vec::new())),
+            usb_android_devices: Arc::new(Mutex::new(Vec::new())),
+            ios_hid_bridge: Arc::new(Mutex::new(None)),
             shared: Arc::new(Mutex::new(client::ViewerShared::default())),
             session: Arc::new(Mutex::new(None)),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -85,6 +127,10 @@ impl AppController {
                 last_refresh: Instant::now() - Duration::from_secs(10),
                 pending_approvals: Vec::new(),
                 trusted_peers: Vec::new(),
+                #[cfg(target_os = "android")]
+                android_a11y_enabled: false,
+                #[cfg(target_os = "android")]
+                android_bt_hid_running: false,
             })),
             lobby_epoch: Arc::new(AtomicU64::new(1)),
         };
@@ -130,7 +176,18 @@ impl AppController {
                 })
                 .collect()
         };
-        let changed = pending != cache.pending_approvals || trusted != cache.trusted_peers;
+        #[allow(unused_mut)]
+        let mut changed = pending != cache.pending_approvals || trusted != cache.trusted_peers;
+        #[cfg(target_os = "android")]
+        {
+            let a11y = crandesk_host::android::is_accessibility_enabled();
+            let bt = crandesk_host::android::is_bt_hid_running();
+            if a11y != cache.android_a11y_enabled || bt != cache.android_bt_hid_running {
+                cache.android_a11y_enabled = a11y;
+                cache.android_bt_hid_running = bt;
+                changed = true;
+            }
+        }
         if changed {
             cache.pending_approvals = pending;
             cache.trusted_peers = trusted;
@@ -141,6 +198,9 @@ impl AppController {
 
     pub fn refresh_peers(&self) {
         let peers = self.peers.clone();
+        let self_ip = self.self_ip.clone();
+        let usb_android_devices = self.usb_android_devices.clone();
+        let ios_hid_bridge = self.ios_hid_bridge.clone();
         let shared = self.shared.clone();
         let trust = self.trust_store.clone();
         let known = self.known_peers.clone();
@@ -150,6 +210,32 @@ impl AppController {
         std::thread::Builder::new()
             .name("crandesk-scan".into())
             .spawn(move || {
+                *self_ip.lock() = primary_local_ipv4();
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let found_usb: Vec<UsbAndroidCard> = crate::adb_usb::discover_adb_devices()
+                        .into_iter()
+                        .map(|d| UsbAndroidCard {
+                            serial: d.serial,
+                            model: d.model,
+                            transport: d.transport,
+                        })
+                        .collect();
+                    *usb_android_devices.lock() = found_usb;
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let _ = &usb_android_devices;
+                #[cfg(target_os = "ios")]
+                {
+                    let found_bt = crandesk_host::ios::active_hid_bridge()
+                        .or_else(|| {
+                            crandesk_bt_hid::discover_hid_bridge(Duration::from_millis(550))
+                        })
+                        .map(|a| a.to_string());
+                    *ios_hid_bridge.lock() = found_bt;
+                }
+                #[cfg(not(target_os = "ios"))]
+                let _ = &ios_hid_bridge;
                 {
                     let mut sh = shared.lock();
                     sh.status_line = "Scanning LAN & Tailscale for CranDesk peers...".into();
@@ -389,7 +475,7 @@ impl AppController {
                         || local_candidates(DEFAULT_PORT)
                             .iter()
                             .any(|c| c.ip == addr.ip());
-                    if is_local {
+                    if is_local && addr.port() == DEFAULT_PORT {
                         let mut sh = shared.lock();
                         sh.status_line = "Cannot connect to this device itself.".into();
                         sh.bump_ui();
@@ -601,16 +687,26 @@ impl DeskUiHost for AppController {
             (cache.pending_approvals.clone(), cache.trusted_peers.clone())
         };
         #[cfg(target_os = "android")]
-        let host_running = android_host_jni::is_running();
+        let (host_running, android_control_ready, android_bt_hid_running) = {
+            let cache = self.disk_cache.lock();
+            (
+                android_host_jni::is_running(),
+                Some(cache.android_a11y_enabled),
+                Some(cache.android_bt_hid_running),
+            )
+        };
         #[cfg(target_os = "ios")]
-        let host_running = false;
+        let (host_running, android_control_ready, android_bt_hid_running) = (false, None, None);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let host_running = self.host.lock().is_some();
+        let (host_running, android_control_ready, android_bt_hid_running) =
+            (self.host.lock().is_some(), None, None);
         DeskUiState {
             self_name: self.self_name.clone(),
+            self_ip: self.self_ip.lock().clone(),
             host_running,
             host_port: DEFAULT_PORT,
             peers: self.peers.lock().clone(),
+            usb_android_devices: self.usb_android_devices.lock().clone(),
             pending_approvals,
             trusted_peers,
             connected_name: sh.connected_name.clone(),
@@ -629,6 +725,10 @@ impl DeskUiHost for AppController {
             using_hw_video,
             autostart_supported: autostart::is_supported(),
             autostart_enabled: autostart::is_enabled(),
+            android_control_ready,
+            android_bt_hid_running,
+            is_ios: cfg!(target_os = "ios"),
+            ios_hid_bridge: self.ios_hid_bridge.lock().clone(),
         }
     }
 
@@ -684,6 +784,118 @@ impl DeskUiHost for AppController {
 
     fn on_connect(&self, endpoint: String) {
         self.connect(endpoint);
+    }
+
+    fn on_connect_usb_android(&self, serial: String) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let model = self
+                .usb_android_devices
+                .lock()
+                .iter()
+                .find(|d| d.serial == serial)
+                .map(|d| d.model.clone())
+                .unwrap_or_else(|| serial.clone());
+            let shared = self.shared.clone();
+            let session = self.session.clone();
+            let known = self.known_peers.clone();
+            let id = self.identity.clone();
+            let self_name = self.self_name.clone();
+            let self_pub_hex = to_hex(&self.identity.public_key());
+            let self_fp = fingerprint(&self.identity.public_key());
+            {
+                let mut sh = shared.lock();
+                sh.status_line = format!("Launching native ADB control host on {model}...");
+                sh.bump_ui();
+            }
+            if let Some(prev) = session.lock().take() {
+                prev.disconnect();
+            }
+            std::thread::Builder::new()
+                .name("crandesk-adb-connect".into())
+                .spawn(move || {
+                    match crate::adb_usb::launch_shell_host(&serial, &model, &self_pub_hex) {
+                        Ok(ep) => {
+                            {
+                                let mut sh = shared.lock();
+                                sh.status_line = format!("Connecting to {model} ({ep})...");
+                                sh.bump_ui();
+                            }
+                            match ViewerSession::connect(
+                                &ep,
+                                &self_name,
+                                &id,
+                                CodecMode::Auto,
+                                120,
+                                20_000_000,
+                                shared.clone(),
+                            ) {
+                                Ok(s) => {
+                                    *session.lock() = Some(s);
+                                    if let Ok(addr) = client::parse_endpoint(&ep)
+                                        && let Some((src, ans)) =
+                                            probe_direct(addr, Duration::from_millis(250))
+                                        && ans.fingerprint != self_fp
+                                    {
+                                        known.lock().record(
+                                            &format_fp_hex(&ans.fingerprint),
+                                            &ans.name,
+                                            &[SocketAddr::new(src.ip(), ans.port)],
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut sh = shared.lock();
+                                    sh.status_line = format!("Connect to {model} failed: {e}");
+                                    sh.bump_ui();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let mut sh = shared.lock();
+                            sh.status_line = e;
+                            sh.bump_ui();
+                        }
+                    }
+                })
+                .ok();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = serial;
+    }
+
+    fn on_open_android_control_settings(&self) {
+        #[cfg(target_os = "android")]
+        {
+            if let Err(e) = crandesk_host::android::open_accessibility_settings() {
+                let mut sh = self.shared.lock();
+                sh.status_line = format!("Could not open Accessibility Settings: {e}");
+                sh.bump_ui();
+            }
+        }
+    }
+
+    fn on_toggle_android_bt_hid(&self) {
+        #[cfg(target_os = "android")]
+        {
+            match crandesk_host::android::toggle_bt_hid() {
+                Ok(()) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = if crandesk_host::android::is_bt_hid_running() {
+                        "Stopping iOS Bluetooth HID bridge...".into()
+                    } else {
+                        "Starting iOS Bluetooth HID bridge on UDP :9971...".into()
+                    };
+                    sh.bump_ui();
+                    self.invalidate_disk_cache();
+                }
+                Err(e) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = format!("Bluetooth HID bridge failed: {e}");
+                    sh.bump_ui();
+                }
+            }
+        }
     }
 
     fn on_disconnect(&self) {

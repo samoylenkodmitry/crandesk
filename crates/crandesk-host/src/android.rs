@@ -62,6 +62,10 @@ struct JniCallbacks {
     m_text: jmethodID,
     m_global: jmethodID,
     m_toggle_in_app: jmethodID,
+    m_is_a11y_enabled: jmethodID,
+    m_open_a11y_settings: jmethodID,
+    m_is_bt_hid_running: jmethodID,
+    m_toggle_bt_hid: jmethodID,
 }
 
 // SAFETY: JavaVM*, GlobalRef jclass, and static jmethodIDs are process-global and thread-safe.
@@ -158,6 +162,10 @@ pub unsafe fn register_jni_bridge(env: *mut JNIEnv, bridge_cls: jclass) {
         m_text: find_m("onTextInput", "(Ljava/lang/String;)V"),
         m_global: find_m("onGlobalAction", "(I)V"),
         m_toggle_in_app: find_m("toggleInAppShare", "(Landroid/content/Context;)V"),
+        m_is_a11y_enabled: find_m("isAccessibilityEnabled", "(Landroid/content/Context;)Z"),
+        m_open_a11y_settings: find_m("openAccessibilitySettings", "(Landroid/content/Context;)V"),
+        m_is_bt_hid_running: find_m("isBtHidRunning", "()Z"),
+        m_toggle_bt_hid: find_m("toggleBtHid", "(Landroid/content/Context;)V"),
     };
     bridge().inner.lock().jni = Some(cbs);
     log::info!("android host JNI bridge registered");
@@ -183,6 +191,10 @@ where
         m_text: jni.m_text,
         m_global: jni.m_global,
         m_toggle_in_app: jni.m_toggle_in_app,
+        m_is_a11y_enabled: jni.m_is_a11y_enabled,
+        m_open_a11y_settings: jni.m_open_a11y_settings,
+        m_is_bt_hid_running: jni.m_is_bt_hid_running,
+        m_toggle_bt_hid: jni.m_toggle_bt_hid,
     };
     drop(guard);
 
@@ -215,32 +227,16 @@ where
     }
 }
 
-/// Triggers Variant 1 (in-app `MediaProjection` screen share) from the Android CranDesk UI.
-pub fn toggle_in_app_share() -> Result<(), String> {
+/// Ensures `CranDeskHostBridge` is loaded and registered via the Android Activity's ClassLoader.
+fn ensure_bridge_registered_from_activity() -> Result<jobject, String> {
     let ctx = ndk_context::android_context();
     let vm = ctx.vm() as *mut JavaVM;
     let activity = ctx.context() as jobject;
     if vm.is_null() || activity.is_null() {
         return Err("Android Activity context unavailable".into());
     }
-    // Prefer already-registered bridge class; otherwise resolve via Activity's ClassLoader.
-    let mut called = false;
-    with_jni(|env, cbs| {
-        if !cbs.m_toggle_in_app.is_null() {
-            unsafe {
-                let args = [jvalue { l: activity }];
-                (**env).CallStaticVoidMethodA.unwrap()(
-                    env,
-                    cbs.bridge_cls,
-                    cbs.m_toggle_in_app,
-                    args.as_ptr(),
-                );
-            }
-            called = true;
-        }
-    });
-    if called {
-        return Ok(());
+    if bridge().inner.lock().jni.is_some() {
+        return Ok(activity);
     }
     unsafe {
         let mut env_ptr: *mut c_void = std::ptr::null_mut();
@@ -286,32 +282,132 @@ pub fn toggle_in_app_share() -> Result<(), String> {
                 return Err("CranDeskHostBridge class not found".into());
             }
             register_jni_bridge(env, bridge_cls);
-            let toggle_m = (**env).GetStaticMethodID.unwrap()(
-                env,
-                bridge_cls,
-                c"toggleInAppShare".as_ptr(),
-                c"(Landroid/content/Context;)V".as_ptr(),
-            );
-            if toggle_m.is_null() {
-                return Err("toggleInAppShare method missing".into());
-            }
-            let toggle_args = [jvalue { l: activity }];
-            (**env).CallStaticVoidMethodA.unwrap()(
-                env,
-                bridge_cls,
-                toggle_m,
-                toggle_args.as_ptr(),
-            );
-            if (**env).ExceptionCheck.unwrap()(env) != 0 {
-                (**env).ExceptionClear.unwrap()(env);
-                return Err("toggleInAppShare threw exception".into());
-            }
             Ok(())
         })();
         if attached {
             let _ = (**vm).DetachCurrentThread.unwrap()(vm);
         }
-        res
+        res.map(|()| activity)
+    }
+}
+
+/// Triggers Variant 1 (in-app `MediaProjection` screen share) from the Android CranDesk UI.
+pub fn toggle_in_app_share() -> Result<(), String> {
+    let activity = ensure_bridge_registered_from_activity()?;
+    let mut called = false;
+    with_jni(|env, cbs| {
+        if !cbs.m_toggle_in_app.is_null() {
+            unsafe {
+                let args = [jvalue { l: activity }];
+                (**env).CallStaticVoidMethodA.unwrap()(
+                    env,
+                    cbs.bridge_cls,
+                    cbs.m_toggle_in_app,
+                    args.as_ptr(),
+                );
+            }
+            called = true;
+        }
+    });
+    if called {
+        Ok(())
+    } else {
+        Err("toggleInAppShare method unavailable".into())
+    }
+}
+
+/// Returns whether Android's `CranDeskAccessibilityService` is currently enabled for remote input.
+pub fn is_accessibility_enabled() -> bool {
+    let Ok(activity) = ensure_bridge_registered_from_activity() else {
+        return false;
+    };
+    let mut enabled = false;
+    with_jni(|env, cbs| {
+        if !cbs.m_is_a11y_enabled.is_null() {
+            unsafe {
+                let args = [jvalue { l: activity }];
+                let v = (**env).CallStaticBooleanMethodA.unwrap()(
+                    env,
+                    cbs.bridge_cls,
+                    cbs.m_is_a11y_enabled,
+                    args.as_ptr(),
+                );
+                enabled = v != 0;
+            }
+        }
+    });
+    enabled
+}
+
+/// Opens Android's Accessibility Settings screen so the user can enable CranDesk Remote Control.
+pub fn open_accessibility_settings() -> Result<(), String> {
+    let activity = ensure_bridge_registered_from_activity()?;
+    let mut called = false;
+    with_jni(|env, cbs| {
+        if !cbs.m_open_a11y_settings.is_null() {
+            unsafe {
+                let args = [jvalue { l: activity }];
+                (**env).CallStaticVoidMethodA.unwrap()(
+                    env,
+                    cbs.bridge_cls,
+                    cbs.m_open_a11y_settings,
+                    args.as_ptr(),
+                );
+            }
+            called = true;
+        }
+    });
+    if called {
+        Ok(())
+    } else {
+        Err("openAccessibilitySettings unavailable".into())
+    }
+}
+
+/// Returns whether the built-in Android Bluetooth HID bridge (for iOS remote control) is active.
+pub fn is_bt_hid_running() -> bool {
+    if ensure_bridge_registered_from_activity().is_err() {
+        return false;
+    }
+    let mut running = false;
+    with_jni(|env, cbs| {
+        if !cbs.m_is_bt_hid_running.is_null() {
+            unsafe {
+                let v = (**env).CallStaticBooleanMethodA.unwrap()(
+                    env,
+                    cbs.bridge_cls,
+                    cbs.m_is_bt_hid_running,
+                    std::ptr::null(),
+                );
+                running = v != 0;
+            }
+        }
+    });
+    running
+}
+
+/// Toggles the built-in Android Bluetooth HID bridge (UDP :9971 -> Bluetooth HID Mouse+Keyboard).
+pub fn toggle_bt_hid() -> Result<(), String> {
+    let activity = ensure_bridge_registered_from_activity()?;
+    let mut called = false;
+    with_jni(|env, cbs| {
+        if !cbs.m_toggle_bt_hid.is_null() {
+            unsafe {
+                let args = [jvalue { l: activity }];
+                (**env).CallStaticVoidMethodA.unwrap()(
+                    env,
+                    cbs.bridge_cls,
+                    cbs.m_toggle_bt_hid,
+                    args.as_ptr(),
+                );
+            }
+            called = true;
+        }
+    });
+    if called {
+        Ok(())
+    } else {
+        Err("toggleBtHid unavailable".into())
     }
 }
 

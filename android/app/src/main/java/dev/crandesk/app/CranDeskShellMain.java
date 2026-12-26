@@ -43,6 +43,7 @@ public final class CranDeskShellMain {
 
     private static Object inputManagerObj;
     private static Method injectInputMethod;
+    private static Method setDisplayIdMethod;
     private static KeyCharacterMap keyCharMap;
     private static long pointerDownTime = 0L;
 
@@ -174,6 +175,8 @@ public final class CranDeskShellMain {
                 + " enc=" + encoder.getWidth() + "x" + encoder.getHeight());
         System.out.flush();
 
+        startRotationWatcher();
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             CranDeskHostBridge.nativeStopHost();
             stopMirrorDisplay();
@@ -287,7 +290,34 @@ public final class CranDeskShellMain {
         }
     }
 
+    private static void startRotationWatcher() {
+        Thread t = new Thread(() -> {
+            while (CranDeskHostBridge.nativeIsHostRunning()) {
+                try {
+                    Thread.sleep(750);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                int prevW = dispWidth;
+                int prevH = dispHeight;
+                initDisplayInfo();
+                if (dispWidth != prevW || dispHeight != prevH) {
+                    System.out.println("[CranDeskShell] display rotated -> "
+                            + dispWidth + "x" + dispHeight + "@" + dispRefreshHz + "Hz");
+                    CranDeskHostBridge.nativeOnDisplayInfo(dispWidth, dispHeight, dispRefreshHz);
+                }
+            }
+        }, "crandesk-shell-rot");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static void initInputManager() {
+        try {
+            setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {
+            setDisplayIdMethod = null;
+        }
         String[] candidates = new String[] {
                 "android.hardware.input.InputManagerGlobal",
                 "android.hardware.input.InputManager",
@@ -299,7 +329,8 @@ public final class CranDeskShellMain {
                 Method m = cls.getMethod("injectInputEvent", InputEvent.class, int.class);
                 inputManagerObj = inst;
                 injectInputMethod = m;
-                System.out.println("[CranDeskShell] input backend: " + clsName);
+                System.out.println("[CranDeskShell] input backend: " + clsName
+                        + (setDisplayIdMethod != null ? " (displayId=0)" : ""));
                 return;
             } catch (Throwable ignored) {
             }
@@ -312,6 +343,9 @@ public final class CranDeskShellMain {
             return;
         }
         try {
+            if (setDisplayIdMethod != null) {
+                setDisplayIdMethod.invoke(ev, 0);
+            }
             injectInputMethod.invoke(inputManagerObj, ev, INJECT_INPUT_EVENT_MODE_ASYNC);
         } catch (Throwable t) {
             System.err.println("[CranDeskShell] injectInputEvent error: " + t);

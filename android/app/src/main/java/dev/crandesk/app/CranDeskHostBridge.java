@@ -76,7 +76,7 @@ public final class CranDeskHostBridge {
         return activeDelegate;
     }
 
-    // --- Called from Rust AppController::toggle_host() on Android ---
+    // --- Called from Rust AppController on Android ---
     @SuppressWarnings("unused")
     public static void toggleInAppShare(Context context) {
         if (context == null) {
@@ -86,6 +86,39 @@ public final class CranDeskHostBridge {
             CranDeskCaptureService.stop(context);
         } else {
             Intent intent = new Intent(context, CranDeskShareActivity.class);
+            intent.setAction(CranDeskShareActivity.ACTION_START_CAPTURE);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    public static boolean isAccessibilityEnabled(Context context) {
+        return CranDeskAccessibilityService.isEnabled(context);
+    }
+
+    @SuppressWarnings("unused")
+    public static void openAccessibilitySettings(Context context) {
+        CranDeskAccessibilityService.openSettings(context);
+    }
+
+    @SuppressWarnings("unused")
+    public static boolean isBtHidRunning() {
+        return CranDeskBtHidService.isRunning();
+    }
+
+    @SuppressWarnings("unused")
+    public static void toggleBtHid(Context context) {
+        if (context == null) {
+            return;
+        }
+        if (CranDeskBtHidService.isRunning()) {
+            CranDeskBtHidService.stop(context);
+        } else if (CranDeskBtHidService.hasBluetoothPermission(context)) {
+            CranDeskBtHidService.start(context);
+        } else {
+            Intent intent = new Intent(context, CranDeskShareActivity.class);
+            intent.setAction(CranDeskShareActivity.ACTION_REQUEST_BT_HID);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
         }
@@ -181,4 +214,8 @@ public final class CranDeskHostBridge {
             int stride,
             byte[] rgba,
             long tCaptureNs);
+
+    public static native void nativeNotifyStateChanged();
+
+    public static native byte[] nativeTranslateHidPacket(byte[] crhdPacket);
 }

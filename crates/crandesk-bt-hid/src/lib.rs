@@ -502,10 +502,28 @@ pub fn discover_hid_bridge(timeout: Duration) -> Option<SocketAddr> {
         HID_MAGIC[3],
         KIND_HID_QUERY,
     ];
-    let _ = udp.send_to(
-        &query,
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, HID_BRIDGE_PORT)),
-    );
+    let mut targets: Vec<SocketAddr> = vec![SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::BROADCAST,
+        HID_BRIDGE_PORT,
+    ))];
+    for cand in crandesk_proto::discovery::local_candidates(HID_BRIDGE_PORT) {
+        if let std::net::IpAddr::V4(v4) = cand.ip
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+        {
+            let o = v4.octets();
+            let bcast = SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(o[0], o[1], o[2], 255),
+                HID_BRIDGE_PORT,
+            ));
+            if !targets.contains(&bcast) {
+                targets.push(bcast);
+            }
+        }
+    }
+    for target in targets {
+        let _ = udp.send_to(&query, target);
+    }
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 128];
     while Instant::now() < deadline {

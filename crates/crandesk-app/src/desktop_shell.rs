@@ -534,6 +534,15 @@ impl DeskUiHost for ArcControllerAdapter {
     fn on_connect(&self, endpoint: String) {
         self.0.on_connect(endpoint);
     }
+    fn on_connect_usb_android(&self, serial: String) {
+        self.0.on_connect_usb_android(serial);
+    }
+    fn on_open_android_control_settings(&self) {
+        self.0.on_open_android_control_settings();
+    }
+    fn on_toggle_android_bt_hid(&self) {
+        self.0.on_toggle_android_bt_hid();
+    }
     fn on_disconnect(&self) {
         self.0.on_disconnect();
     }

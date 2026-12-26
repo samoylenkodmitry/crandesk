@@ -4,12 +4,18 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Path;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.Log;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -18,8 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * AccessibilityService providing touch, drag, scroll, Back/Home/Recents, and text input injection
- * for Variant 1 (standalone in-app Android host without USB/ADB).
+ * AccessibilityService providing touch, drag, scroll, Back/Home/Recents, and keyboard/text
+ * injection for Variant 1 (standalone in-app Android host without USB/ADB).
  */
 public final class CranDeskAccessibilityService extends AccessibilityService {
     private static final String TAG = "CranDeskA11y";
@@ -28,15 +34,62 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<float[]> dragPoints = new ArrayList<>();
     private long dragDownMs = 0L;
+    private KeyCharacterMap keyCharMap;
 
     public static CranDeskAccessibilityService getInstance() {
         return instance;
+    }
+
+    public static boolean isEnabled(Context context) {
+        if (instance != null) {
+            return true;
+        }
+        if (context == null) {
+            return false;
+        }
+        try {
+            String enabled = Settings.Secure.getString(
+                    context.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (TextUtils.isEmpty(enabled)) {
+                return false;
+            }
+            String expectedFlat = new ComponentName(context, CranDeskAccessibilityService.class)
+                    .flattenToString();
+            String expectedShort = new ComponentName(context, CranDeskAccessibilityService.class)
+                    .flattenToShortString();
+            for (String item : enabled.split(":")) {
+                if (expectedFlat.equalsIgnoreCase(item) || expectedShort.equalsIgnoreCase(item)
+                        || item.endsWith("/.CranDeskAccessibilityService")
+                        || item.endsWith("/dev.crandesk.app.CranDeskAccessibilityService")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    public static void openSettings(Context context) {
+        if (context == null) {
+            return;
+        }
+        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        context.startActivity(intent);
     }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        try {
+            keyCharMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        } catch (Throwable ignored) {
+        }
+        if (CranDeskHostBridge.ensureNativeLoaded(null)) {
+            CranDeskHostBridge.nativeNotifyStateChanged();
+        }
         Log.i(TAG, "CranDeskAccessibilityService connected");
     }
 
@@ -53,6 +106,9 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
         if (instance == this) {
             instance = null;
         }
+        if (CranDeskHostBridge.ensureNativeLoaded(null)) {
+            CranDeskHostBridge.nativeNotifyStateChanged();
+        }
         super.onDestroy();
     }
 
@@ -60,8 +116,8 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
         if (Build.VERSION.SDK_INT < 24) {
             return;
         }
-        final float cx = Math.max(0f, x);
-        final float cy = Math.max(0f, y);
+        final float cx = Math.max(1f, x);
+        final float cy = Math.max(1f, y);
         mainHandler.post(() -> {
             if (action == CranDeskHostBridge.TOUCH_DOWN) {
                 dragPoints.clear();
@@ -75,7 +131,7 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
                     float[] last = dragPoints.get(dragPoints.size() - 1);
                     float dx = cx - last[0];
                     float dy = cy - last[1];
-                    if (dx * dx + dy * dy >= 64f && dragPoints.size() < 48) {
+                    if (dx * dx + dy * dy >= 36f && dragPoints.size() < 64) {
                         dragPoints.add(new float[] { cx, cy });
                     }
                 }
@@ -92,20 +148,36 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
                 float[] first = dragPoints.get(0);
                 path.moveTo(first[0], first[1]);
                 double totalDist = 0.0;
-                for (int i = 1; i < dragPoints.size(); i++) {
-                    float[] prev = dragPoints.get(i - 1);
-                    float[] pt = dragPoints.get(i);
-                    totalDist += Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
-                    path.lineTo(pt[0], pt[1]);
+                if (dragPoints.size() == 1) {
+                    // Non-zero subpixel line guarantees tap delivery across all Android OEMs.
+                    path.lineTo(first[0] + 0.1f, first[1]);
+                } else {
+                    for (int i = 1; i < dragPoints.size(); i++) {
+                        float[] prev = dragPoints.get(i - 1);
+                        float[] pt = dragPoints.get(i);
+                        totalDist += Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+                        path.lineTo(pt[0], pt[1]);
+                    }
                 }
                 long held = Math.max(0L, System.currentTimeMillis() - dragDownMs);
                 long durationMs = totalDist < 12.0
-                        ? Math.max(25L, Math.min(held, 600L))
-                        : Math.max(80L, Math.min(held > 0 ? held : 180L, 450L));
+                        ? Math.max(40L, Math.min(held > 0 ? held : 50L, 800L))
+                        : Math.max(90L, Math.min(held > 0 ? held : 180L, 480L));
                 dragPoints.clear();
                 GestureDescription.StrokeDescription stroke =
                         new GestureDescription.StrokeDescription(path, 0L, durationMs);
-                dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(), null, null);
+                boolean ok = dispatchGesture(
+                        new GestureDescription.Builder().addStroke(stroke).build(),
+                        new GestureResultCallback() {
+                            @Override
+                            public void onCancelled(GestureDescription gestureDescription) {
+                                Log.w(TAG, "Touch gesture cancelled");
+                            }
+                        },
+                        null);
+                if (!ok) {
+                    Log.w(TAG, "dispatchGesture returned false at (" + cx + "," + cy + ")");
+                }
             }
         });
     }
@@ -117,8 +189,8 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
         mainHandler.post(() -> {
             float sx = Math.max(20f, x);
             float sy = Math.max(20f, y);
-            float ex = Math.max(10f, sx + clamp(dx * 3.0f, -450f, 450f));
-            float ey = Math.max(10f, sy + clamp(dy * 3.0f, -450f, 450f));
+            float ex = Math.max(10f, sx + clamp(dx * 3.2f, -520f, 520f));
+            float ey = Math.max(10f, sy + clamp(dy * 3.2f, -520f, 520f));
             if (Math.hypot(ex - sx, ey - sy) < 4.0) {
                 return;
             }
@@ -143,7 +215,7 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
         });
     }
 
-    public void handleKey(int androidKeyCode, boolean down) {
+    public void handleKey(int androidKeyCode, boolean down, int metaState) {
         if (!down) {
             return;
         }
@@ -153,6 +225,10 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
         }
         if (androidKeyCode == KeyEvent.KEYCODE_HOME) {
             handleGlobal(CranDeskHostBridge.GLOBAL_HOME);
+            return;
+        }
+        if (androidKeyCode == KeyEvent.KEYCODE_APP_SWITCH) {
+            handleGlobal(CranDeskHostBridge.GLOBAL_RECENTS);
             return;
         }
         if (androidKeyCode == KeyEvent.KEYCODE_DEL) {
@@ -176,18 +252,49 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
             });
             return;
         }
-        if (androidKeyCode == KeyEvent.KEYCODE_ENTER && Build.VERSION.SDK_INT >= 30) {
-            mainHandler.post(() -> {
-                AccessibilityNodeInfo node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                if (node == null) {
-                    return;
-                }
-                try {
-                    node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
-                } finally {
-                    node.recycle();
-                }
-            });
+        if (androidKeyCode == KeyEvent.KEYCODE_ENTER) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                mainHandler.post(() -> {
+                    AccessibilityNodeInfo node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                    if (node == null) {
+                        return;
+                    }
+                    try {
+                        if (!node.performAction(
+                                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                            appendTextToNode(node, "\n");
+                        }
+                    } finally {
+                        node.recycle();
+                    }
+                });
+            } else {
+                handleText("\n");
+            }
+            return;
+        }
+        if (androidKeyCode == KeyEvent.KEYCODE_SPACE) {
+            handleText(" ");
+            return;
+        }
+        if (androidKeyCode == KeyEvent.KEYCODE_TAB) {
+            handleText("\t");
+            return;
+        }
+        // Translate printable desktop keyboard keys (letters, digits, punctuation) into text!
+        KeyCharacterMap map = keyCharMap;
+        if (map == null) {
+            try {
+                map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+                keyCharMap = map;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (map != null) {
+            int ch = map.get(androidKeyCode, metaState);
+            if (ch > 0 && !Character.isISOControl(ch)) {
+                handleText(new String(Character.toChars(ch)));
+            }
         }
     }
 
@@ -201,23 +308,27 @@ public final class CranDeskAccessibilityService extends AccessibilityService {
                 return;
             }
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("crandesk", text));
-                    if (node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
-                        return;
-                    }
-                }
-                CharSequence cur = node.getText();
-                String next = (cur != null ? cur.toString() : "") + text;
-                Bundle args = new Bundle();
-                args.putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                appendTextToNode(node, text);
             } finally {
                 node.recycle();
             }
         });
+    }
+
+    private void appendTextToNode(AccessibilityNodeInfo node, String text) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("crandesk", text));
+            if (node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                return;
+            }
+        }
+        CharSequence cur = node.getText();
+        String next = (cur != null ? cur.toString() : "") + text;
+        Bundle args = new Bundle();
+        args.putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
     }
 
     private static float clamp(float v, float lo, float hi) {

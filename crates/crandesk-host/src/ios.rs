@@ -7,12 +7,13 @@
 use crate::{
     CapturedFrame, CursorBitmapData, CursorCapturer, InputInjector, PreEncodedVideo, ScreenCapturer,
 };
+use crandesk_proto::discovery::local_candidates;
 use crandesk_proto::message::{DisplayInfo, InputAction, WireVideoCodec};
 use crandesk_proto::now_ns;
 use crandesk_proto::wire::CursorPos;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,8 @@ struct IosBridgeInner {
     on_request_kf: Option<RequestKeyframeCb>,
     on_set_video_mode: Option<SetVideoModeCb>,
     explicit_hid_bridge: Option<SocketAddr>,
+    viewer_ip: Option<IpAddr>,
+    discovered_hid_bridge: Option<SocketAddr>,
 }
 
 struct IosBridge {
@@ -83,6 +86,8 @@ fn bridge() -> &'static Arc<IosBridge> {
                 on_request_kf: None,
                 on_set_video_mode: None,
                 explicit_hid_bridge: None,
+                viewer_ip: None,
+                discovered_hid_bridge: None,
             }),
             frame_cv: Condvar::new(),
         })
@@ -98,6 +103,15 @@ pub fn register_callbacks(
     inner.on_request_kf = on_request_kf;
     inner.on_set_video_mode = on_set_video_mode;
     inner.explicit_hid_bridge = hid_bridge;
+}
+
+pub fn note_viewer_ip(ip: IpAddr) {
+    bridge().inner.lock().viewer_ip = Some(ip);
+}
+
+pub fn active_hid_bridge() -> Option<SocketAddr> {
+    let inner = bridge().inner.lock();
+    inner.explicit_hid_bridge.or(inner.discovered_hid_bridge)
 }
 
 pub fn update_display_info(width: u32, height: u32, refresh_hz: u32) {
@@ -287,6 +301,7 @@ impl IosInput {
 
     fn ensure_bridge(&mut self) -> Option<SocketAddr> {
         if let Some(addr) = self.bridge_addr {
+            // Re-probe periodically in the background if a new bridge appeared.
             return Some(addr);
         }
         let udp = self.udp.as_ref()?;
@@ -295,6 +310,7 @@ impl IosInput {
             if n >= 5 && buf[0..4] == HID_MAGIC && buf[4] == KIND_HID_ANSWER {
                 let found = SocketAddr::new(src.ip(), HID_BRIDGE_PORT);
                 self.bridge_addr = Some(found);
+                bridge().inner.lock().discovered_hid_bridge = Some(found);
                 log::info!("iOS host discovered Bluetooth HID bridge at {found}");
                 return Some(found);
             }
@@ -308,10 +324,38 @@ impl IosInput {
                 HID_MAGIC[3],
                 KIND_HID_QUERY,
             ];
-            let _ = udp.send_to(
-                &q,
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, HID_BRIDGE_PORT)),
-            );
+            let mut targets: Vec<SocketAddr> = vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::BROADCAST,
+                HID_BRIDGE_PORT,
+            ))];
+            // iOS Wi-Fi often drops limited broadcast `255.255.255.255`; send directed `/24`
+            // subnet broadcasts for every local IPv4 interface plus direct unicast to the viewer.
+            for cand in local_candidates(HID_BRIDGE_PORT) {
+                if let IpAddr::V4(v4) = cand.ip
+                    && !v4.is_loopback()
+                    && !v4.is_unspecified()
+                {
+                    let o = v4.octets();
+                    let bcast = SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::new(o[0], o[1], o[2], 255),
+                        HID_BRIDGE_PORT,
+                    ));
+                    if !targets.contains(&bcast) {
+                        targets.push(bcast);
+                    }
+                }
+            }
+            if let Some(IpAddr::V4(vip)) = bridge().inner.lock().viewer_ip
+                && !vip.is_loopback()
+            {
+                let vaddr = SocketAddr::V4(SocketAddrV4::new(vip, HID_BRIDGE_PORT));
+                if !targets.contains(&vaddr) {
+                    targets.push(vaddr);
+                }
+            }
+            for t in targets {
+                let _ = udp.send_to(&q, t);
+            }
         }
         None
     }

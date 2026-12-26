@@ -44,6 +44,11 @@ public final class CranDeskCaptureService extends Service {
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
     private CranDeskEncoder encoder;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private int currentDispW;
+    private int currentDispH;
+    private long lastMissingA11yWarnMs;
 
     public static boolean isRunning() {
         return running;
@@ -100,12 +105,17 @@ public final class CranDeskCaptureService extends Service {
                 : PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags);
 
+        boolean hasControl = CranDeskAccessibilityService.isEnabled(this);
+        String subtitle = hasControl
+                ? "Sharing screen & remote control on port 9970"
+                : "Sharing screen (view-only — enable Accessibility for remote control)";
+
         Notification.Builder nb = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         Notification notif = nb
                 .setContentTitle("CranDesk Screen Sharing")
-                .setContentText("Sharing this Android screen on port 9970")
+                .setContentText(subtitle)
                 .setSmallIcon(android.R.drawable.presence_video_online)
                 .addAction(new Notification.Action.Builder(
                         android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi).build())
@@ -115,6 +125,31 @@ public final class CranDeskCaptureService extends Service {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         } else {
             startForeground(NOTIF_ID, notif);
+        }
+    }
+
+    private int[] queryDisplayMetrics() {
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        DisplayMetrics dm = new DisplayMetrics();
+        int refreshHz = 60;
+        if (wm != null) {
+            Display disp = wm.getDefaultDisplay();
+            if (disp != null) {
+                disp.getRealMetrics(dm);
+                refreshHz = Math.max(30, Math.round(disp.getRefreshRate()));
+            }
+        }
+        int dispW = Math.max(160, dm.widthPixels);
+        int dispH = Math.max(160, dm.heightPixels);
+        int dpi = Math.max(120, dm.densityDpi);
+        return new int[] { dispW, dispH, refreshHz, dpi };
+    }
+
+    private void warnMissingA11y() {
+        long now = System.currentTimeMillis();
+        if (now - lastMissingA11yWarnMs > 3000L) {
+            lastMissingA11yWarnMs = now;
+            Log.w(TAG, "Remote input dropped: CranDeskAccessibilityService is not enabled");
         }
     }
 
@@ -137,20 +172,15 @@ public final class CranDeskCaptureService extends Service {
             return;
         }
 
-        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        DisplayMetrics dm = new DisplayMetrics();
-        int refreshHz = 60;
-        if (wm != null) {
-            Display disp = wm.getDefaultDisplay();
-            if (disp != null) {
-                disp.getRealMetrics(dm);
-                refreshHz = Math.max(30, Math.round(disp.getRefreshRate()));
-            }
-        }
-        final int dispW = Math.max(160, dm.widthPixels);
-        final int dispH = Math.max(160, dm.heightPixels);
-        final int dpi = Math.max(120, dm.densityDpi);
+        int[] metrics = queryDisplayMetrics();
+        final int dispW = metrics[0];
+        final int dispH = metrics[1];
+        final int refreshHz = metrics[2];
+        final int dpi = metrics[3];
+        currentDispW = dispW;
+        currentDispH = dispH;
 
+        Handler mainHandler = new Handler(Looper.getMainLooper());
         projection.registerCallback(new MediaProjection.Callback() {
             @Override
             public void onStop() {
@@ -158,7 +188,31 @@ public final class CranDeskCaptureService extends Service {
                 stopEverything();
                 stopSelf();
             }
-        }, new Handler(Looper.getMainLooper()));
+        }, mainHandler);
+
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            displayListener = new DisplayManager.DisplayListener() {
+                @Override
+                public void onDisplayAdded(int displayId) {}
+                @Override
+                public void onDisplayRemoved(int displayId) {}
+                @Override
+                public void onDisplayChanged(int displayId) {
+                    if (displayId != Display.DEFAULT_DISPLAY || !running) {
+                        return;
+                    }
+                    int[] m = queryDisplayMetrics();
+                    if (m[0] != currentDispW || m[1] != currentDispH) {
+                        currentDispW = m[0];
+                        currentDispH = m[1];
+                        CranDeskHostBridge.nativeOnDisplayInfo(m[0], m[1], m[2]);
+                        Log.i(TAG, "Display rotated -> " + m[0] + "x" + m[1] + "@" + m[2] + "Hz");
+                    }
+                }
+            };
+            displayManager.registerDisplayListener(displayListener, mainHandler);
+        }
 
         try {
             encoder = new CranDeskEncoder(dispW, dispH, refreshHz, 16_000_000, (newSurface, w, h) -> {
@@ -206,6 +260,8 @@ public final class CranDeskCaptureService extends Service {
                 CranDeskAccessibilityService svc = CranDeskAccessibilityService.getInstance();
                 if (svc != null) {
                     svc.handleTouch(action, x, y);
+                } else {
+                    warnMissingA11y();
                 }
             }
 
@@ -214,6 +270,8 @@ public final class CranDeskCaptureService extends Service {
                 CranDeskAccessibilityService svc = CranDeskAccessibilityService.getInstance();
                 if (svc != null) {
                     svc.handleScroll(x, y, dx, dy);
+                } else {
+                    warnMissingA11y();
                 }
             }
 
@@ -221,7 +279,9 @@ public final class CranDeskCaptureService extends Service {
             public void onKeyEvent(int androidKeyCode, boolean down, int metaState) {
                 CranDeskAccessibilityService svc = CranDeskAccessibilityService.getInstance();
                 if (svc != null) {
-                    svc.handleKey(androidKeyCode, down);
+                    svc.handleKey(androidKeyCode, down, metaState);
+                } else {
+                    warnMissingA11y();
                 }
             }
 
@@ -230,6 +290,8 @@ public final class CranDeskCaptureService extends Service {
                 CranDeskAccessibilityService svc = CranDeskAccessibilityService.getInstance();
                 if (svc != null) {
                     svc.handleText(text);
+                } else {
+                    warnMissingA11y();
                 }
             }
 
@@ -238,6 +300,8 @@ public final class CranDeskCaptureService extends Service {
                 CranDeskAccessibilityService svc = CranDeskAccessibilityService.getInstance();
                 if (svc != null) {
                     svc.handleGlobal(action);
+                } else {
+                    warnMissingA11y();
                 }
             }
         });
@@ -254,11 +318,19 @@ public final class CranDeskCaptureService extends Service {
         }
         running = true;
         Log.i(TAG, "In-app CranDesk host running (" + dispW + "x" + dispH + " enc="
-                + encoder.getWidth() + "x" + encoder.getHeight() + ")");
+                + encoder.getWidth() + "x" + encoder.getHeight()
+                + " a11y=" + (CranDeskAccessibilityService.getInstance() != null) + ")");
     }
 
     private void stopEverything() {
         running = false;
+        if (displayManager != null && displayListener != null) {
+            try {
+                displayManager.unregisterDisplayListener(displayListener);
+            } catch (Exception ignored) {
+            }
+            displayListener = null;
+        }
         CranDeskHostBridge.setDelegate(null);
         if (CranDeskHostBridge.ensureNativeLoaded(null)) {
             CranDeskHostBridge.nativeStopHost();

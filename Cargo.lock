@@ -897,6 +897,7 @@ dependencies = [
 name = "crandesk-app"
 version = "0.1.0"
 dependencies = [
+ "crandesk-bt-hid",
  "crandesk-core",
  "crandesk-host",
  "crandesk-proto",
