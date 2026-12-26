@@ -155,26 +155,6 @@ fn fit_rect(vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
     ((vw - rw) * 0.5, (vh - rh) * 0.5, rw, rh)
 }
 
-fn map_pointer(px: f32, py: f32, vw: f32, vh: f32, fw: f32, fh: f32) -> (f32, f32) {
-    let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
-    // Tiny 4 dp edge snap so mice and mobile fingers hit exact edges (0.0 / 1.0) effortlessly.
-    let nx = if px - ox <= 4.0 {
-        0.0
-    } else if ox + rw - px <= 4.0 {
-        1.0
-    } else {
-        ((px - ox) / rw).clamp(0.0, 1.0)
-    };
-    let ny = if py - oy <= 4.0 {
-        0.0
-    } else if oy + rh - py <= 4.0 {
-        1.0
-    } else {
-        ((py - oy) / rh).clamp(0.0, 1.0)
-    };
-    (nx, ny)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewerTool {
     Pointer,
@@ -184,6 +164,128 @@ enum ViewerTool {
 
 fn sanitize_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
     crandesk_proto::message::sanitize_region(x, y, w, h)
+}
+
+/// Allows panning the virtual camera past display borders (up to 75% overscroll on each axis,
+/// always keeping at least 25% of the remote display in view) so edges like the macOS top menu
+/// bar or Dock can be pulled cleanly clear of the iPhone status bar, Dynamic Island, and HUD.
+fn sanitize_view_region(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let w = if w.is_finite() { w.clamp(0.08, 1.0) } else { 1.0 };
+    let h = if h.is_finite() { h.clamp(0.08, 1.0) } else { 1.0 };
+    let min_x = -0.75 * w;
+    let max_x = 1.0 - 0.25 * w;
+    let min_y = -0.75 * h;
+    let max_y = 1.0 - 0.25 * h;
+    let x = if x.is_finite() { x.clamp(min_x, max_x) } else { 0.0 };
+    let y = if y.is_finite() { y.clamp(min_y, max_y) } else { 0.0 };
+    (x, y, w, h)
+}
+
+/// Intersects an overscrolled `view_reg` with the physical host display `[0, 1] × [0, 1]` so the
+/// host only captures and transmits visible display pixels while the client GPU positions them at
+/// the overscrolled viewport coordinates.
+fn clamp_region_to_display(reg: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let x0 = reg.0.clamp(0.0, 1.0);
+    let y0 = reg.1.clamp(0.0, 1.0);
+    let x1 = (reg.0 + reg.2).clamp(0.0, 1.0);
+    let y1 = (reg.1 + reg.3).clamp(0.0, 1.0);
+    let w = (x1 - x0).max(0.08);
+    let h = (y1 - y0).max(0.08);
+    sanitize_region(x0.min(1.0 - w), y0.min(1.0 - h), w, h)
+}
+
+/// Computes the screen-space `(ox, oy, rw, rh)` occupied by `view_reg` inside `(vw, vh)` for a
+/// remote display of size `(dw, dh)`. Exact for both normal and overscrolled regions.
+fn view_fit_rect(
+    vw: f32,
+    vh: f32,
+    dw: f32,
+    dh: f32,
+    view_reg: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    fit_rect(
+        vw,
+        vh,
+        view_reg.2.max(0.01) * dw.max(1.0),
+        view_reg.3.max(0.01) * dh.max(1.0),
+    )
+}
+
+/// Maps screen pointer `(px, py)` through `view_reg` into:
+/// - `(vx, vy)` normalized position inside `view_reg` (unclamped outside `[0, 1]` when on backdrop),
+/// - `(dx, dy)` clamped host display coordinate in `[0.0, 1.0] × [0.0, 1.0]` with 4 dp edge snap
+///   at the actual remote display borders.
+fn map_pointer_in_view(
+    px: f32,
+    py: f32,
+    vw: f32,
+    vh: f32,
+    dw: f32,
+    dh: f32,
+    view_reg: (f32, f32, f32, f32),
+) -> ((f32, f32), (f32, f32)) {
+    let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, view_reg);
+    let vx = (px - ox) / rw.max(1.0);
+    let vy = (py - oy) / rh.max(1.0);
+    let snap_x = (4.0 / rw.max(1.0)) * view_reg.2;
+    let snap_y = (4.0 / rh.max(1.0)) * view_reg.3;
+    let raw_dx = view_reg.0 + vx * view_reg.2;
+    let raw_dy = view_reg.1 + vy * view_reg.3;
+    let dx = if raw_dx <= snap_x {
+        0.0
+    } else if raw_dx >= 1.0 - snap_x {
+        1.0
+    } else {
+        raw_dx.clamp(0.0, 1.0)
+    };
+    let dy = if raw_dy <= snap_y {
+        0.0
+    } else if raw_dy >= 1.0 - snap_y {
+        1.0
+    } else {
+        raw_dy.clamp(0.0, 1.0)
+    };
+    ((vx, vy), (dx, dy))
+}
+
+/// Returns true when the live mid-gesture zoom throttle should push a fresh `SetRegion` to the
+/// host without waiting for fingers to lift.
+fn should_commit_live_zoom(
+    last_sent_host: Option<(f32, f32, f32, f32)>,
+    last_sent_elapsed: Option<Duration>,
+    next_host: (f32, f32, f32, f32),
+    interval: Duration,
+) -> bool {
+    let elapsed_ok = last_sent_elapsed.is_some_and(|e| e >= interval);
+    let changed = last_sent_host.is_none_or(|prev| !regions_approx_eq(prev, next_host));
+    elapsed_ok && changed
+}
+
+/// Auto-pans a zoomed/overscrolled viewport when the remote cursor approaches an edge, reserving
+/// `top_clear_dp` at the top of the screen so pushing the cursor to the macOS menu bar (`ny = 0`)
+/// pulls it cleanly below the iPhone status bar and CranDesk HUD controls.
+fn auto_pan_region_for_cursor(
+    reg: (f32, f32, f32, f32),
+    nx: f32,
+    ny: f32,
+    oy: f32,
+    rh_px: f32,
+    top_clear_dp: f32,
+) -> (f32, f32, f32, f32) {
+    let mut rx = reg.0;
+    let mut ry = reg.1;
+    if nx < rx {
+        rx = nx;
+    } else if nx > rx + reg.2 {
+        rx = nx - reg.2;
+    }
+    let top_margin_y = ((top_clear_dp - oy).max(0.0) / rh_px.max(1.0)).min(0.45) * reg.3;
+    if ny < ry + top_margin_y {
+        ry = ny - top_margin_y;
+    } else if ny > ry + reg.3 {
+        ry = ny - reg.3;
+    }
+    sanitize_view_region(rx, ry, reg.2, reg.3)
 }
 
 fn regions_approx_eq(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
@@ -243,8 +345,8 @@ fn zoom_region_fill(
     let factor = factor.clamp(0.25, 4.0);
     let disp_aspect = disp_aspect.clamp(0.25, 4.0);
     let view_aspect = view_aspect.clamp(0.25, 4.0);
-    let anchor_x = rx + ax.clamp(0.0, 1.0) * rw;
-    let anchor_y = ry + ay.clamp(0.0, 1.0) * rh;
+    let anchor_x = rx + ax.clamp(-0.5, 1.5) * rw;
+    let anchor_y = ry + ay.clamp(-0.5, 1.5) * rh;
     let (nw, nh) = if view_aspect < disp_aspect {
         let cur_z = (1.0 / rw.max(0.08)).max(1.0);
         let next_z = (cur_z * factor).clamp(1.0, 12.5);
@@ -258,9 +360,13 @@ fn zoom_region_fill(
         let nw = (nh * (view_aspect / disp_aspect)).clamp(0.08, 1.0);
         (nw, nh)
     };
-    let nx = anchor_x - ax.clamp(0.0, 1.0) * nw;
-    let ny = anchor_y - ay.clamp(0.0, 1.0) * nh;
-    sanitize_region(nx, ny, nw, nh)
+    // Pinching all the way back out to 1.0x re-centers cleanly to full display.
+    if factor < 1.0 && nw >= 0.995 && nh >= 0.995 {
+        return (0.0, 0.0, 1.0, 1.0);
+    }
+    let nx = anchor_x - ax.clamp(-0.5, 1.5) * nw;
+    let ny = anchor_y - ay.clamp(-0.5, 1.5) * nh;
+    sanitize_view_region(nx, ny, nw, nh)
 }
 
 /// Expands a user-drawn ROI rectangle to match `view_aspect` at 1:1 square pixels so the zoomed
@@ -310,7 +416,7 @@ fn compute_zoom_preview_layer(
     let vh_n = (preview_reg.3 / hh).max(0.01);
     let sx = vw / (uw * rw).max(1.0);
     let sy = vh / (vh_n * rh).max(1.0);
-    let scale = sx.min(sy).clamp(0.25, 16.0);
+    let scale = sx.min(sy).clamp(0.10, 16.0);
     let src_cx = ox + (u0 + uw * 0.5) * rw;
     let src_cy = oy + (v0 + vh_n * 0.5) * rh;
     let tx = (vw * 0.5 - src_cx) * scale;
@@ -324,10 +430,11 @@ fn compute_zoom_preview_layer(
     }
 }
 
-/// Pans `region` so content follows a drag delta `(dvx, dvy)` in normalized viewport units.
+/// Pans `region` so content follows a drag delta `(dvx, dvy)` in normalized viewport units,
+/// allowing overscroll past display borders so top/bottom/corner bars can be moved into clear view.
 fn pan_region(reg: (f32, f32, f32, f32), dvx: f32, dvy: f32) -> (f32, f32, f32, f32) {
     let (rx, ry, rw, rh) = reg;
-    sanitize_region(rx - dvx * rw, ry - dvy * rh, rw, rh)
+    sanitize_view_region(rx - dvx * rw, ry - dvy * rh, rw, rh)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -411,8 +518,13 @@ struct GestureState {
     last_tap_up: Option<std::time::Instant>,
     pending_drag: bool,
     dragging_left: bool,
-    /// Pending final ROI from an active 2-finger pinch (committed to host once fingers lift).
+    /// Pending live ROI from an active 2-finger pinch (progressively committed mid-pinch and
+    /// finalized when fingers lift).
     pinch_pending_region: Option<(f32, f32, f32, f32)>,
+    /// Last clamped host crop sent during an active pinch/trackpad zoom + timestamp for 150 ms
+    /// live streaming without waiting for finger release.
+    live_zoom_sent_host: Option<(f32, f32, f32, f32)>,
+    live_zoom_sent_at: Option<std::time::Instant>,
 }
 
 fn ui_mods_to_desk(m: cranpose_ui::Modifiers) -> u8 {
@@ -1295,6 +1407,7 @@ fn ViewerScreen(
     let preview_region = rememberMutableStateOf(|| None::<(f32, f32, f32, f32)>);
     let trackpad_zoom_gen = rememberMutableStateOf(|| 0u64);
     let preview_fallback_gen = rememberMutableStateOf(|| 0u64);
+    let top_clear_cell = remember(|| std::rc::Rc::new(std::cell::Cell::new(0.0f32)));
     let density = local_density().current().density().max(1.0);
     let ime_bottom = local_ime_insets().current().bottom.max(0.0);
     let safe_top = local_safe_area_insets().current().top.max(state.safe_top_dp);
@@ -1472,30 +1585,40 @@ fn ViewerScreen(
         }
     });
 
-    // Debounced single commit for desktop trackpad/wheel smooth zoom (silky local GPU preview
-    // during gesture, ONE clean host SetRegion 140ms after zoom settles; preview holds until
-    // the exact region-tagged frame presents on GPU).
+    // Live settle commit for both 2-finger touch pinch and desktop trackpad/wheel smooth zoom:
+    // sharpens to native host resolution ~120 ms after pausing fingers even BEFORE release,
+    // without duplicating any host crop already committed by the 150 ms live throttle.
     let zoom_gen = trackpad_zoom_gen.get();
     LaunchedEffect(zoom_gen, {
         let h_zoom = host.clone();
         let pr_zoom = preview_region.clone();
         let rc_zoom = region_cell.with(Clone::clone);
         let pf_zoom = preview_fallback_gen.clone();
+        let gs_zoom = gestures.with(Clone::clone);
         move |_| async move {
             if zoom_gen == 0 {
                 return;
             }
-            delay(Duration::from_millis(140)).await;
+            delay(Duration::from_millis(120)).await;
             if let Some(target) = pr_zoom.get() {
                 rc_zoom.set(target);
-                h_zoom.0.on_set_region(target.0, target.1, target.2, target.3);
+                let host_crop = clamp_region_to_display(target);
+                {
+                    let mut g = gs_zoom.borrow_mut();
+                    g.live_zoom_sent_host = Some(host_crop);
+                    g.live_zoom_sent_at = Some(std::time::Instant::now());
+                }
+                h_zoom
+                    .0
+                    .on_set_region(host_crop.0, host_crop.1, host_crop.2, host_crop.3);
                 pf_zoom.set(pf_zoom.get().wrapping_add(1));
             }
         }
     });
 
-    // Safety fallback for legacy hosts (without region_tag) or extreme Wi-Fi stalls: never fires
-    // duplicate SetRegion and never drops preview early while a pinch is active.
+    // Safety fallback for legacy hosts (without region_tag) or extreme Wi-Fi stalls: compares
+    // against `clamp_region_to_display(expected)` so overscrolled regions stay positioned cleanly
+    // after the host's crisp cropped frame lands!
     let fb_gen = preview_fallback_gen.get();
     LaunchedEffect(fb_gen, {
         let h_fb = host.clone();
@@ -1509,17 +1632,20 @@ fn ViewerScreen(
             let Some(expected) = pr_fb.get() else {
                 return;
             };
+            let expected_host = clamp_region_to_display(expected);
             delay(Duration::from_millis(750)).await;
             if gs_fb.borrow().pinch_pending_region.is_some() {
                 return;
             }
-            if pr_fb.get() == Some(expected) && !regions_approx_eq(sr_fb.get(), expected) {
+            if pr_fb.get() == Some(expected) && !regions_approx_eq(sr_fb.get(), expected_host) {
                 // Ask host for a fresh IDR in case the SetRegion IDR was dropped over Wi-Fi.
                 h_fb.0.on_request_keyframe();
                 delay(Duration::from_millis(750)).await;
                 if gs_fb.borrow().pinch_pending_region.is_none() && pr_fb.get() == Some(expected) {
-                    sr_fb.set(expected);
-                    pr_fb.set(None);
+                    sr_fb.set(expected_host);
+                    if regions_approx_eq(expected, expected_host) {
+                        pr_fb.set(None);
+                    }
                 }
             }
         }
@@ -1528,8 +1654,17 @@ fn ViewerScreen(
     let active_tool = tool.get();
     let display_reg = preview_region.get().unwrap_or(initial_reg);
     let zoom_factor = (1.0 / display_reg.2.max(0.08)).max(1.0 / display_reg.3.max(0.08));
+    let is_overscrolled = !regions_approx_eq(display_reg, clamp_region_to_display(display_reg));
     let show_hud = hud_visible.get();
     let top_pad = 10.0 + safe_top;
+    // Clearance height of iPhone status bar + HUD bar so edge auto-pan automatically pulls the
+    // macOS top menu bar cleanly below system chrome and CranDesk buttons.
+    let top_clear_dp = if show_hud {
+        top_pad + if kbd_is_open { 120.0 } else { 88.0 }
+    } else {
+        top_pad + 26.0
+    };
+    top_clear_cell.with(|c| c.set(top_clear_dp));
 
     BoxWithConstraints(
         Modifier::empty().fill_max_size().background(Color::BLACK),
@@ -1571,6 +1706,7 @@ fn ViewerScreen(
             let preview_region = preview_region.clone();
             let trackpad_zoom_gen = trackpad_zoom_gen.clone();
             let preview_fallback_gen = preview_fallback_gen.clone();
+            let top_clear_cell = top_clear_cell.clone();
             let cursor_cell = cursor_cell.clone();
             let sent_mods_key = sent_mods.with(Clone::clone);
             let sent_mods_ptr = sent_mods.with(Clone::clone);
@@ -1612,6 +1748,7 @@ fn ViewerScreen(
                     let preview_region = preview_region.clone();
                     let trackpad_zoom_gen = trackpad_zoom_gen.clone();
                     let preview_fallback_gen = preview_fallback_gen.clone();
+                    let top_clear_cell = top_clear_cell.clone();
                     let cursor_cell = cursor_cell.clone();
                     let sent_mods_key = sent_mods_key.clone();
                     let sent_mods_ptr = sent_mods_ptr.clone();
@@ -1708,6 +1845,7 @@ fn ViewerScreen(
                         let pr_ptr = preview_region.clone();
                         let zg_ptr = trackpad_zoom_gen.clone();
                         let pf_ptr = preview_fallback_gen.clone();
+                        let tcc_ptr = top_clear_cell.with(Clone::clone);
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -1724,6 +1862,7 @@ fn ViewerScreen(
                             let pr_ptr = pr_ptr.clone();
                             let zg_ptr = zg_ptr.clone();
                             let pf_ptr = pf_ptr.clone();
+                            let tcc_ptr = tcc_ptr.clone();
                             async move {
                                 scope
                                     .await_pointer_event_scope(|ev_scope| async move {
@@ -1743,25 +1882,27 @@ fn ViewerScreen(
                                             } else {
                                                 vs.get()
                                             };
-                                            let (fw, fh) = fsc.get();
+                                            let _ = fsc.get();
                                             let (dw, dh) = dsc.get();
                                             let disp_aspect = dw / dh.max(1.0);
                                             let view_aspect = vw / vh.max(1.0);
-                                            let (_, _, rw_px, rh_px) = fit_rect(vw, vh, fw, fh);
-                                            let (vx, vy) = map_pointer(
+                                            let reg = rc.get();
+                                            let (_, oy_px, rw_px, rh_px) =
+                                                view_fit_rect(vw, vh, dw, dh, reg);
+                                            let ((vx, vy), (dx, dy)) = map_pointer_in_view(
                                                 event.position.x,
                                                 event.position.y,
                                                 vw,
                                                 vh,
-                                                fw,
-                                                fh,
+                                                dw,
+                                                dh,
+                                                reg,
                                             );
-                                            let reg = rc.get();
-                                            let (dx, dy) = (reg.0 + vx * reg.2, reg.1 + vy * reg.3);
                                             let cur_tool = tool_st.get();
 
                                             // Trackpad pinch / Ctrl+wheel smooth zoom anchored under cursor:
-                                            // instant local GPU preview + ONE debounced host SetRegion.
+                                            // instant local GPU preview + live 150ms native host sharpening
+                                            // + 120ms final settle commit!
                                             if event.kind == PointerEventKind::Zoom {
                                                 let next = zoom_region_fill(
                                                     reg,
@@ -1773,6 +1914,33 @@ fn ViewerScreen(
                                                 );
                                                 rc.set(next);
                                                 pr_ptr.set(Some(next));
+                                                let host_crop = clamp_region_to_display(next);
+                                                {
+                                                    let mut g = gs.borrow_mut();
+                                                    if g.live_zoom_sent_at.is_none() {
+                                                        g.live_zoom_sent_at =
+                                                            Some(std::time::Instant::now());
+                                                        g.live_zoom_sent_host =
+                                                            Some(clamp_region_to_display(reg));
+                                                    }
+                                                    if should_commit_live_zoom(
+                                                        g.live_zoom_sent_host,
+                                                        g.live_zoom_sent_at.map(|t| t.elapsed()),
+                                                        host_crop,
+                                                        Duration::from_millis(150),
+                                                    ) {
+                                                        g.live_zoom_sent_host = Some(host_crop);
+                                                        g.live_zoom_sent_at =
+                                                            Some(std::time::Instant::now());
+                                                        h.0.on_set_region(
+                                                            host_crop.0,
+                                                            host_crop.1,
+                                                            host_crop.2,
+                                                            host_crop.3,
+                                                        );
+                                                        pf_ptr.set(pf_ptr.get().wrapping_add(1));
+                                                    }
+                                                }
                                                 zg_ptr.set(zg_ptr.get().wrapping_add(1));
                                                 continue;
                                             }
@@ -1836,6 +2004,9 @@ fn ViewerScreen(
                                                             g.two_init_mid = Some(mid);
                                                             g.multi_prev_mid = Some(mid);
                                                             g.two_mode = TwoFingerMode::Undecided;
+                                                            g.live_zoom_sent_host =
+                                                                Some(clamp_region_to_display(reg));
+                                                            g.live_zoom_sent_at = Some(now);
                                                             drag_st.set(None);
                                                         } else if n >= 3 {
                                                             let pts: Vec<Point> =
@@ -1889,16 +2060,23 @@ fn ViewerScreen(
                                                                     x: pts.iter().map(|p| p.x).sum::<f32>() * inv,
                                                                     y: pts.iter().map(|p| p.y).sum::<f32>() * inv,
                                                                 };
-                                                                let zoomed = reg.2 < 0.99 || reg.3 < 0.99;
-                                                                if zoomed {
+                                                                let can_pan = reg.2 < 0.99
+                                                                    || reg.3 < 0.99
+                                                                    || reg.0.abs() > 0.002
+                                                                    || reg.1.abs() > 0.002;
+                                                                if can_pan {
                                                                     if let Some(pm) = g.multi_prev_mid {
                                                                         let dvx = (mid.x - pm.x) / rw_px.max(1.0);
                                                                         let dvy = (mid.y - pm.y) / rh_px.max(1.0);
                                                                         let next = pan_region(reg, dvx, dvy);
                                                                         rc.set(next);
                                                                         pr_ptr.set(Some(next));
+                                                                        let host_crop = clamp_region_to_display(next);
                                                                         h.0.on_set_region(
-                                                                            next.0, next.1, next.2, next.3,
+                                                                            host_crop.0,
+                                                                            host_crop.1,
+                                                                            host_crop.2,
+                                                                            host_crop.3,
                                                                         );
                                                                         pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                                     }
@@ -1972,14 +2150,14 @@ fn ViewerScreen(
                                                                         }
                                                                         if let Some(pd) = g.pinch_prev_dist {
                                                                             let factor = dist / pd.max(1.0);
-                                                                            let (amx, amy) = map_pointer(
-                                                                                mid.x, mid.y, vw, vh, fw, fh,
+                                                                            let ((amx, amy), _) = map_pointer_in_view(
+                                                                                mid.x, mid.y, vw, vh, dw, dh, next,
                                                                             );
                                                                             if (factor - 1.0).abs() > 0.002 {
                                                                                 next = zoom_region_fill(
                                                                                     next,
-                                                                                    amx.clamp(0.05, 0.95),
-                                                                                    amy.clamp(0.05, 0.95),
+                                                                                    amx.clamp(-0.25, 1.25),
+                                                                                    amy.clamp(-0.25, 1.25),
                                                                                     factor,
                                                                                     disp_aspect,
                                                                                     view_aspect,
@@ -1989,10 +2167,30 @@ fn ViewerScreen(
                                                                         }
                                                                         g.multi_prev_mid = Some(mid);
                                                                         rc.set(next);
-                                                                        // Smooth 120fps local GPU preview during active pinch;
-                                                                        // commit ONE crisp native SetRegion when fingers lift!
+                                                                        // 120fps local GPU preview + live native host
+                                                                        // sharpening every ~150 ms (and 120 ms on pause)
+                                                                        // WITHOUT waiting for fingers to lift!
                                                                         g.pinch_pending_region = Some(next);
                                                                         pr_ptr.set(Some(next));
+                                                                        let host_crop = clamp_region_to_display(next);
+                                                                        if should_commit_live_zoom(
+                                                                            g.live_zoom_sent_host,
+                                                                            g.live_zoom_sent_at.map(|t| t.elapsed()),
+                                                                            host_crop,
+                                                                            Duration::from_millis(150),
+                                                                        ) {
+                                                                            g.live_zoom_sent_host = Some(host_crop);
+                                                                            g.live_zoom_sent_at =
+                                                                                Some(std::time::Instant::now());
+                                                                            h.0.on_set_region(
+                                                                                host_crop.0,
+                                                                                host_crop.1,
+                                                                                host_crop.2,
+                                                                                host_crop.3,
+                                                                            );
+                                                                            pf_ptr.set(pf_ptr.get().wrapping_add(1));
+                                                                        }
+                                                                        zg_ptr.set(zg_ptr.get().wrapping_add(1));
                                                                     }
                                                                     TwoFingerMode::Scroll => {
                                                                         if let Some(pm) = g.multi_prev_mid {
@@ -2016,14 +2214,14 @@ fn ViewerScreen(
                                                             } else if n_active == 1 && g.max_touches == 1 {
                                                                 if cur_tool == ViewerTool::ZoomArea {
                                                                     if let Some(start) = g.drag_start {
-                                                                        let (sx, sy) = map_pointer(
-                                                                            start.x, start.y, vw, vh, fw, fh,
+                                                                        let ((sx, sy), _) = map_pointer_in_view(
+                                                                            start.x, start.y, vw, vh, dw, dh, reg,
                                                                         );
                                                                         drag_st.set(Some((
-                                                                            sx.min(vx),
-                                                                            sy.min(vy),
-                                                                            sx.max(vx),
-                                                                            sy.max(vy),
+                                                                            sx.clamp(0.0, 1.0).min(vx.clamp(0.0, 1.0)),
+                                                                            sy.clamp(0.0, 1.0).min(vy.clamp(0.0, 1.0)),
+                                                                            sx.clamp(0.0, 1.0).max(vx.clamp(0.0, 1.0)),
+                                                                            sy.clamp(0.0, 1.0).max(vy.clamp(0.0, 1.0)),
                                                                         )));
                                                                     }
                                                                 } else if cur_tool == ViewerTool::Pan {
@@ -2034,8 +2232,12 @@ fn ViewerScreen(
                                                                     let next = pan_region(reg, dvx, dvy);
                                                                     rc.set(next);
                                                                     pr_ptr.set(Some(next));
+                                                                    let host_crop = clamp_region_to_display(next);
                                                                     h.0.on_set_region(
-                                                                        next.0, next.1, next.2, next.3,
+                                                                        host_crop.0,
+                                                                        host_crop.1,
+                                                                        host_crop.2,
+                                                                        host_crop.3,
                                                                     );
                                                                     pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                                 } else if g.dragging_left || moved {
@@ -2060,28 +2262,33 @@ fn ViewerScreen(
                                                                     let nx = (cur_x + ddx).clamp(0.0, 1.0);
                                                                     let ny = (cur_y + ddy).clamp(0.0, 1.0);
                                                                     cc.set((nx, ny));
-                                                                    // Auto-pan zoomed viewport when cursor pushes past visible edges.
-                                                                    if reg.2 < 0.99 || reg.3 < 0.99 {
-                                                                        let mut rx = reg.0;
-                                                                        let mut ry = reg.1;
-                                                                        if nx < rx {
-                                                                            rx = nx;
-                                                                        } else if nx > rx + reg.2 {
-                                                                            rx = nx - reg.2;
-                                                                        }
-                                                                        if ny < ry {
-                                                                            ry = ny;
-                                                                        } else if ny > ry + reg.3 {
-                                                                            ry = ny - reg.3;
-                                                                        }
-                                                                        let next = sanitize_region(rx, ry, reg.2, reg.3);
+                                                                    // Auto-pan zoomed viewport when cursor pushes past visible edges,
+                                                                    // automatically pulling the macOS menu bar below iPhone system bar & HUD!
+                                                                    if reg.2 < 0.99
+                                                                        || reg.3 < 0.99
+                                                                        || reg.0.abs() > 0.002
+                                                                        || reg.1.abs() > 0.002
+                                                                    {
+                                                                        let next = auto_pan_region_for_cursor(
+                                                                            reg,
+                                                                            nx,
+                                                                            ny,
+                                                                            oy_px,
+                                                                            rh_px,
+                                                                            tcc_ptr.get(),
+                                                                        );
                                                                         if (next.0 - reg.0).abs() > 0.001
                                                                             || (next.1 - reg.1).abs() > 0.001
                                                                         {
                                                                             rc.set(next);
                                                                             pr_ptr.set(Some(next));
+                                                                            let host_crop =
+                                                                                clamp_region_to_display(next);
                                                                             h.0.on_set_region(
-                                                                                next.0, next.1, next.2, next.3,
+                                                                                host_crop.0,
+                                                                                host_crop.1,
+                                                                                host_crop.2,
+                                                                                host_crop.3,
                                                                             );
                                                                             pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                                         }
@@ -2101,17 +2308,18 @@ fn ViewerScreen(
                                                             g.pinch_prev_dist = None;
                                                             g.two_init_mid = None;
                                                             g.multi_prev_mid = None;
+                                                            g.live_zoom_sent_host = None;
+                                                            g.live_zoom_sent_at = None;
                                                             if let Some(final_reg) = g.pinch_pending_region.take() {
                                                                 rc.set(final_reg);
                                                                 pr_ptr.set(Some(final_reg));
+                                                                let host_crop = clamp_region_to_display(final_reg);
                                                                 h.0.on_set_region(
-                                                                    final_reg.0,
-                                                                    final_reg.1,
-                                                                    final_reg.2,
-                                                                    final_reg.3,
+                                                                    host_crop.0,
+                                                                    host_crop.1,
+                                                                    host_crop.2,
+                                                                    host_crop.3,
                                                                 );
-                                                                // Hold preview until the exact region-tagged frame presents
-                                                                // (safety fallback only — never fires a duplicate SetRegion).
                                                                 pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                             }
                                                         }
@@ -2148,14 +2356,14 @@ fn ViewerScreen(
                                                                 && cur_tool == ViewerTool::ZoomArea
                                                             {
                                                                 if let Some(start) = g.drag_start.take() {
-                                                                    let (sx, sy) = map_pointer(
-                                                                        start.x, start.y, vw, vh, fw, fh,
+                                                                    let ((sx, sy), _) = map_pointer_in_view(
+                                                                        start.x, start.y, vw, vh, dw, dh, reg,
                                                                     );
                                                                     let (x0, y0, x1, y1) = (
-                                                                        sx.min(vx),
-                                                                        sy.min(vy),
-                                                                        sx.max(vx),
-                                                                        sy.max(vy),
+                                                                        sx.clamp(0.0, 1.0).min(vx.clamp(0.0, 1.0)),
+                                                                        sy.clamp(0.0, 1.0).min(vy.clamp(0.0, 1.0)),
+                                                                        sx.clamp(0.0, 1.0).max(vx.clamp(0.0, 1.0)),
+                                                                        sy.clamp(0.0, 1.0).max(vy.clamp(0.0, 1.0)),
                                                                     );
                                                                     drag_st.set(None);
                                                                     if x1 - x0 >= 0.04 && y1 - y0 >= 0.04 {
@@ -2169,8 +2377,12 @@ fn ViewerScreen(
                                                                         );
                                                                         rc.set(next);
                                                                         pr_ptr.set(Some(next));
+                                                                        let host_crop = clamp_region_to_display(next);
                                                                         h.0.on_set_region(
-                                                                            next.0, next.1, next.2, next.3,
+                                                                            host_crop.0,
+                                                                            host_crop.1,
+                                                                            host_crop.2,
+                                                                            host_crop.3,
                                                                         );
                                                                         pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                                         tool_st.set(ViewerTool::Pointer);
@@ -2242,22 +2454,26 @@ fn ViewerScreen(
                                                             let next = pan_region(reg, dvx, dvy);
                                                             rc.set(next);
                                                             pr_ptr.set(Some(next));
+                                                            let host_crop = clamp_region_to_display(next);
                                                             h.0.on_set_region(
-                                                                next.0, next.1, next.2, next.3,
+                                                                host_crop.0,
+                                                                host_crop.1,
+                                                                host_crop.2,
+                                                                host_crop.3,
                                                             );
                                                             pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                         }
                                                         g.drag_last = Some(event.position);
                                                     } else if cur_tool == ViewerTool::ZoomArea {
                                                         if let Some(start) = g.drag_start {
-                                                            let (sx, sy) = map_pointer(
-                                                                start.x, start.y, vw, vh, fw, fh,
+                                                            let ((sx, sy), _) = map_pointer_in_view(
+                                                                start.x, start.y, vw, vh, dw, dh, reg,
                                                             );
                                                             drag_st.set(Some((
-                                                                sx.min(vx),
-                                                                sy.min(vy),
-                                                                sx.max(vx),
-                                                                sy.max(vy),
+                                                                sx.clamp(0.0, 1.0).min(vx.clamp(0.0, 1.0)),
+                                                                sy.clamp(0.0, 1.0).min(vy.clamp(0.0, 1.0)),
+                                                                sx.clamp(0.0, 1.0).max(vx.clamp(0.0, 1.0)),
+                                                                sy.clamp(0.0, 1.0).max(vy.clamp(0.0, 1.0)),
                                                             )));
                                                         }
                                                     } else if cur_tool == ViewerTool::Pan {
@@ -2269,8 +2485,12 @@ fn ViewerScreen(
                                                             let next = pan_region(reg, dvx, dvy);
                                                             rc.set(next);
                                                             pr_ptr.set(Some(next));
+                                                            let host_crop = clamp_region_to_display(next);
                                                             h.0.on_set_region(
-                                                                next.0, next.1, next.2, next.3,
+                                                                host_crop.0,
+                                                                host_crop.1,
+                                                                host_crop.2,
+                                                                host_crop.3,
                                                             );
                                                             pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                             g.drag_last = Some(event.position);
@@ -2289,7 +2509,9 @@ fn ViewerScreen(
                                                     let mut g = gs.borrow_mut();
                                                     if cur_tool == ViewerTool::ZoomArea {
                                                         g.drag_start = Some(event.position);
-                                                        drag_st.set(Some((vx, vy, vx, vy)));
+                                                        let cvx = vx.clamp(0.0, 1.0);
+                                                        let cvy = vy.clamp(0.0, 1.0);
+                                                        drag_st.set(Some((cvx, cvy, cvx, cvy)));
                                                     } else if cur_tool == ViewerTool::Pan {
                                                         g.drag_last = Some(event.position);
                                                     } else {
@@ -2305,14 +2527,14 @@ fn ViewerScreen(
                                                     let mut g = gs.borrow_mut();
                                                     if cur_tool == ViewerTool::ZoomArea {
                                                         if let Some(start) = g.drag_start.take() {
-                                                            let (sx, sy) = map_pointer(
-                                                                start.x, start.y, vw, vh, fw, fh,
+                                                            let ((sx, sy), _) = map_pointer_in_view(
+                                                                start.x, start.y, vw, vh, dw, dh, reg,
                                                             );
                                                             let (x0, y0, x1, y1) = (
-                                                                sx.min(vx),
-                                                                sy.min(vy),
-                                                                sx.max(vx),
-                                                                sy.max(vy),
+                                                                sx.clamp(0.0, 1.0).min(vx.clamp(0.0, 1.0)),
+                                                                sy.clamp(0.0, 1.0).min(vy.clamp(0.0, 1.0)),
+                                                                sx.clamp(0.0, 1.0).max(vx.clamp(0.0, 1.0)),
+                                                                sy.clamp(0.0, 1.0).max(vy.clamp(0.0, 1.0)),
                                                             );
                                                             drag_st.set(None);
                                                             if x1 - x0 >= 0.04 && y1 - y0 >= 0.04 {
@@ -2324,8 +2546,12 @@ fn ViewerScreen(
                                                                 );
                                                                 rc.set(next);
                                                                 pr_ptr.set(Some(next));
+                                                                let host_crop = clamp_region_to_display(next);
                                                                 h.0.on_set_region(
-                                                                    next.0, next.1, next.2, next.3,
+                                                                    host_crop.0,
+                                                                    host_crop.1,
+                                                                    host_crop.2,
+                                                                    host_crop.3,
                                                                 );
                                                                 pf_ptr.set(pf_ptr.get().wrapping_add(1));
                                                                 tool_st.set(ViewerTool::Pointer);
@@ -2347,7 +2573,10 @@ fn ViewerScreen(
                                                         let _ = vf_ptr.request_focus();
                                                     }
                                                     if btn == PointerButton::Middle
-                                                        && (reg.2 < 0.99 || reg.3 < 0.99)
+                                                        && (reg.2 < 0.99
+                                                            || reg.3 < 0.99
+                                                            || reg.0.abs() > 0.002
+                                                            || reg.1.abs() > 0.002)
                                                     {
                                                         let mut g = gs.borrow_mut();
                                                         g.middle_panning = true;
@@ -2449,7 +2678,7 @@ fn ViewerScreen(
                     // Drag-to-zoom selection rectangle overlay.
                     if let Some((x0, y0, x1, y1)) = drag_rect.get() {
                         let (vw, vh) = view_size.with(|c| c.get());
-                        let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
+                        let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, display_reg);
                         let rx = ox + x0 * rw;
                         let ry = oy + y0 * rh;
                         let rwidth = ((x1 - x0) * rw).max(2.0);
@@ -2465,36 +2694,40 @@ fn ViewerScreen(
                         );
                     }
 
-                    // High-contrast local cursor pointer ring (turns blue while left-dragging on trackpad).
-                    if let Some((cx_norm, cy_norm, _bmp)) = &cursor {
+                    // High-contrast local cursor pointer ring projected through `display_reg` so it
+                    // stays subpixel-accurate during active pinch and border overscroll.
+                    if cursor.is_some() {
                         let (vw, vh) = view_size.with(|c| c.get());
-                        let (ox, oy, rw, rh) = fit_rect(vw, vh, fw, fh);
-                        let sx = ox + cx_norm.clamp(0.0, 1.0) * rw;
-                        let sy = oy + cy_norm.clamp(0.0, 1.0) * rh;
-                        let dragging = gestures.with(|g| g.borrow().dragging_left);
-                        let core_col = if dragging {
-                            Color::rgba(0.28, 0.72, 1.0, 0.98)
-                        } else {
-                            Color::rgba(1.0, 1.0, 1.0, 0.96)
-                        };
-                        Box(
-                            Modifier::empty()
-                                .offset(sx - 6.0, sy - 6.0)
-                                .size(Size::new(12.0, 12.0))
-                                .background(Color::rgba(0.05, 0.06, 0.08, 0.85))
-                                .rounded_corners(6.0),
-                            BoxSpec::new().content_alignment(Alignment::CENTER),
-                            move || {
-                                Box(
-                                    Modifier::empty()
-                                        .size(Size::new(8.0, 8.0))
-                                        .background(core_col)
-                                        .rounded_corners(4.0),
-                                    BoxSpec::new().content_alignment(Alignment::CENTER),
-                                    || {},
-                                );
-                            },
-                        );
+                        let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, display_reg);
+                        let (cx_disp, cy_disp) = cursor_cell.with(|c| c.get());
+                        let sx = ox + ((cx_disp - display_reg.0) / display_reg.2.max(0.001)) * rw;
+                        let sy = oy + ((cy_disp - display_reg.1) / display_reg.3.max(0.001)) * rh;
+                        if sx >= -12.0 && sx <= vw + 12.0 && sy >= -12.0 && sy <= vh + 12.0 {
+                            let dragging = gestures.with(|g| g.borrow().dragging_left);
+                            let core_col = if dragging {
+                                Color::rgba(0.28, 0.72, 1.0, 0.98)
+                            } else {
+                                Color::rgba(1.0, 1.0, 1.0, 0.96)
+                            };
+                            Box(
+                                Modifier::empty()
+                                    .offset(sx - 6.0, sy - 6.0)
+                                    .size(Size::new(12.0, 12.0))
+                                    .background(Color::rgba(0.05, 0.06, 0.08, 0.85))
+                                    .rounded_corners(6.0),
+                                BoxSpec::new().content_alignment(Alignment::CENTER),
+                                move || {
+                                    Box(
+                                        Modifier::empty()
+                                            .size(Size::new(8.0, 8.0))
+                                            .background(core_col)
+                                            .rounded_corners(4.0),
+                                        BoxSpec::new().content_alignment(Alignment::CENTER),
+                                        || {},
+                                    );
+                                },
+                            );
+                        }
                     }
 
                     if !state.pending_approvals.is_empty() {
@@ -2551,7 +2784,6 @@ fn ViewerScreen(
                         let ds_outer = disp_size_cell.with(Clone::clone);
                         let cc_outer = cursor_cell.with(Clone::clone);
                         let tool_outer = tool.clone();
-                        let cur_outer = cursor.clone();
                         let kbd_outer = kbd_open.clone();
                         let kbd_st_outer = kbd_state;
                         let kf_outer = kbd_focus.clone();
@@ -2577,7 +2809,6 @@ fn ViewerScreen(
                                     let ds_mid = ds_outer.clone();
                                     let cc_mid = cc_outer.clone();
                                     let tool_mid = tool_outer.clone();
-                                    let cur_mid = cur_outer.clone();
                                     let kbd_mid = kbd_outer.clone();
                                     let kbd_st_mid = kbd_st_outer;
                                     let kf_mid = kf_outer.clone();
@@ -2627,7 +2858,6 @@ fn ViewerScreen(
                                                 let ds_hud = ds_mid.clone();
                                                 let cc_hud = cc_mid.clone();
                                                 let tool_hud = tool_mid.clone();
-                                                let cur_cur = cur_mid.clone();
                                                 let kbd_hud = kbd_mid.clone();
                                                 move || {
                                                     Box(
@@ -2716,7 +2946,13 @@ fn ViewerScreen(
                                                                     );
                                                                     rc.set(next);
                                                                     pr.set(Some(next));
-                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                                    let host_crop = clamp_region_to_display(next);
+                                                                    hz.0.on_set_region(
+                                                                        host_crop.0,
+                                                                        host_crop.1,
+                                                                        host_crop.2,
+                                                                        host_crop.3,
+                                                                    );
                                                                     pf.set(pf.get().wrapping_add(1));
                                                                 }
                                                             }),
@@ -2727,7 +2963,7 @@ fn ViewerScreen(
                                                     );
                                                     Box(
                                                         Modifier::empty()
-                                                            .background(if zoom_factor > 1.02 {
+                                                            .background(if zoom_factor > 1.02 || is_overscrolled {
                                                                 Color::rgba(0.18, 0.44, 0.66, 0.95)
                                                             } else {
                                                                 Color::rgba(0.22, 0.24, 0.30, 0.9)
@@ -2745,12 +2981,15 @@ fn ViewerScreen(
                                                                 let ts = tool_hud.clone();
                                                                 move |_pt| {
                                                                     let reg = rc.get();
-                                                                    let zoomed = reg.2 < 0.99 || reg.3 < 0.99;
+                                                                    let zoomed_or_shifted = reg.2 < 0.99
+                                                                        || reg.3 < 0.99
+                                                                        || reg.0.abs() > 0.005
+                                                                        || reg.1.abs() > 0.005;
                                                                     let (vw, vh) = vs.get();
                                                                     let (dw, dh) = ds.get();
                                                                     let disp_a = dw / dh.max(1.0);
                                                                     let view_a = vw / vh.max(1.0);
-                                                                    let next = if !zoomed && view_a < disp_a * 0.85 {
+                                                                    let next = if !zoomed_or_shifted && view_a < disp_a * 0.85 {
                                                                         // One-tap Fill: fill 100% of portrait phone screen height centered on cursor.
                                                                         let (cx, cy) = cc.get();
                                                                         let nw = (view_a / disp_a).clamp(0.08, 1.0);
@@ -2760,7 +2999,13 @@ fn ViewerScreen(
                                                                     };
                                                                     rc.set(next);
                                                                     pr.set(Some(next));
-                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                                    let host_crop = clamp_region_to_display(next);
+                                                                    hz.0.on_set_region(
+                                                                        host_crop.0,
+                                                                        host_crop.1,
+                                                                        host_crop.2,
+                                                                        host_crop.3,
+                                                                    );
                                                                     pf.set(pf.get().wrapping_add(1));
                                                                     ts.set(ViewerTool::Pointer);
                                                                 }
@@ -2774,6 +3019,8 @@ fn ViewerScreen(
                                                                 let (dw, dh) = ds_lbl.get();
                                                                 let lbl = if zoom_factor > 1.02 {
                                                                     format!("{zoom_factor:.1}x")
+                                                                } else if is_overscrolled {
+                                                                    "Reset".to_owned()
                                                                 } else if (vw / vh.max(1.0)) < (dw / dh.max(1.0)) * 0.85 {
                                                                     "Fill".to_owned()
                                                                 } else {
@@ -2782,7 +3029,7 @@ fn ViewerScreen(
                                                                 Text(
                                                                     lbl,
                                                                     Modifier::empty(),
-                                                                    text_style(10.0, Color::WHITE, zoom_factor > 1.02),
+                                                                    text_style(10.0, Color::WHITE, zoom_factor > 1.02 || is_overscrolled),
                                                                 );
                                                             }
                                                         },
@@ -2817,7 +3064,13 @@ fn ViewerScreen(
                                                                     );
                                                                     rc.set(next);
                                                                     pr.set(Some(next));
-                                                                    hz.0.on_set_region(next.0, next.1, next.2, next.3);
+                                                                    let host_crop = clamp_region_to_display(next);
+                                                                    hz.0.on_set_region(
+                                                                        host_crop.0,
+                                                                        host_crop.1,
+                                                                        host_crop.2,
+                                                                        host_crop.3,
+                                                                    );
                                                                     pf.set(pf.get().wrapping_add(1));
                                                                 }
                                                             }),
@@ -2889,12 +3142,9 @@ fn ViewerScreen(
                                                             .padding_symmetric(6.0, 3.0)
                                                             .clickable({
                                                                 let hr = h.clone();
-                                                                let rc = rc_hud.clone();
-                                                                let cc = cur_cur.clone();
+                                                                let cc = cc_hud.clone();
                                                                 move |_pt| {
-                                                                    let reg = rc.get();
-                                                                    let (cx, cy) = cc.as_ref().map_or((0.5, 0.5), |c| (c.0, c.1));
-                                                                    let (rx, ry) = (reg.0 + cx.clamp(0.0, 1.0) * reg.2, reg.1 + cy.clamp(0.0, 1.0) * reg.3);
+                                                                    let (rx, ry) = cc.get();
                                                                     hr.0.on_input(InputAction::PointerButton {
                                                                         button: MouseButton::Right,
                                                                         pressed: true,
@@ -3294,5 +3544,101 @@ mod tests {
             compute_canvas_size_above_keyboard(375.0, 400.0, 350.0),
             (375.0, 140.0)
         );
+    }
+
+    #[test]
+    fn overscroll_allows_pulling_mac_systembar_below_iphone_hud_and_keeps_pointer_exact() {
+        // iPhone 17 Pro Max portrait (440x956) zoomed into top of 16:9 Mac display (1920x1080).
+        let zoomed_top = (0.25, 0.0, 0.25, 0.96);
+        // Drag down 30% of viewport height -> pulls Mac top menu bar cleanly below status bar & HUD!
+        let pulled = pan_region(zoomed_top, 0.0, 0.30);
+        assert!(
+            pulled.1 < -0.25,
+            "panning down past top border must yield negative view y, got {pulled:?}"
+        );
+        // Clamped host capture stays strictly inside [0, 1] x [0, 1].
+        let host_crop = clamp_region_to_display(pulled);
+        assert!(host_crop.0 >= 0.0 && host_crop.1 >= 0.0);
+        assert!(host_crop.0 + host_crop.2 <= 1.0001 && host_crop.1 + host_crop.3 <= 1.0001);
+
+        // Even after host delivers the exact cropped `host_crop` frame, `resolve_zoom_preview_layer`
+        // keeps positioning it at the overscrolled offset (non-zero positive translation_y)!
+        let stream_fw = host_crop.2 * 1920.0;
+        let stream_fh = host_crop.3 * 1080.0;
+        let layer = resolve_zoom_preview_layer(
+            440.0,
+            956.0,
+            stream_fw,
+            stream_fh,
+            host_crop,
+            Some(pulled),
+        );
+        assert!(
+            layer.translation_y > 100.0,
+            "overscrolled Mac top bar must shift downward on screen, got ty={}",
+            layer.translation_y
+        );
+
+        // Clicking on the lowered Mac top menu bar maps to exact Mac display y == 0.0.
+        let (ox, oy, rw, rh) = view_fit_rect(440.0, 956.0, 1920.0, 1080.0, pulled);
+        let mac_top_y_dp = oy + ((0.0 - pulled.1) / pulled.3) * rh;
+        assert!(
+            mac_top_y_dp > 250.0,
+            "Mac system bar should sit cleanly below iPhone status bar & HUD (~160 dp), got {mac_top_y_dp:.1} dp"
+        );
+        let (_, (dx, dy)) =
+            map_pointer_in_view(ox + rw * 0.5, mac_top_y_dp, 440.0, 956.0, 1920.0, 1080.0, pulled);
+        assert!((dx - 0.375).abs() < 0.01);
+        assert!(dy.abs() < 0.001, "click on lowered Mac menu bar must hit y=0, got {dy}");
+    }
+
+    #[test]
+    fn cursor_auto_pan_pulls_mac_menubar_below_top_hud_clearance() {
+        let zoomed = (0.25, 0.0, 0.25, 0.50);
+        // Moving cursor to top of Mac (ny = 0.0) with 160 dp top HUD clearance pulls `ry < 0`.
+        let next = auto_pan_region_for_cursor(zoomed, 0.35, 0.0, 0.0, 956.0, 160.0);
+        assert!(
+            next.1 < -0.05,
+            "cursor at Mac top edge must pull view below HUD clearance, got {next:?}"
+        );
+        let mac_top_y_dp = ((0.0 - next.1) / next.3) * 956.0;
+        assert!(
+            mac_top_y_dp >= 159.0,
+            "Mac top edge must clear 160 dp HUD bar, got {mac_top_y_dp:.1} dp"
+        );
+    }
+
+    #[test]
+    fn live_pinch_commits_without_waiting_for_finger_release() {
+        let initial = (0.0, 0.0, 1.0, 1.0);
+        let mid = (0.2, 0.2, 0.5, 0.5);
+        // Before 150 ms cadence -> wait for local GPU preview.
+        assert!(!should_commit_live_zoom(
+            Some(initial),
+            Some(Duration::from_millis(80)),
+            mid,
+            Duration::from_millis(150),
+        ));
+        // At >= 150 ms while fingers are still down -> immediately commits new crop to host!
+        assert!(should_commit_live_zoom(
+            Some(initial),
+            Some(Duration::from_millis(155)),
+            mid,
+            Duration::from_millis(150),
+        ));
+        // Identical crop already sent -> no redundant SetRegion.
+        assert!(!should_commit_live_zoom(
+            Some(mid),
+            Some(Duration::from_millis(200)),
+            mid,
+            Duration::from_millis(150),
+        ));
+    }
+
+    #[test]
+    fn zoom_out_to_full_screen_recenters_cleanly() {
+        let overscrolled = (0.10, -0.20, 0.60, 0.80);
+        let full = zoom_region_fill(overscrolled, 0.5, 0.5, 0.4, 16.0 / 9.0, 440.0 / 956.0);
+        assert_eq!(full, (0.0, 0.0, 1.0, 1.0));
     }
 }
