@@ -106,75 +106,7 @@ impl CapturedFrame {
     }
 }
 
-/// Tracks VideoToolbox Long-Term Reference (LTR) tokens across async encode callbacks,
-/// UDP feedback ACKs, and frame submission so packet loss recovers via a ~15 KB LTR P-frame
-/// instead of a 250 KB IDR spike. If a second loss happens within 500 ms before post-refresh
-/// confirmation, automatically escalates to a full IDR so the decoder can never stay stuck.
-#[derive(Default)]
-pub struct LtrTracker {
-    sent: std::collections::VecDeque<(u32, i64, u64)>,
-    pending_acks: Vec<i64>,
-    has_confirmed: bool,
-    last_refresh_ns: Option<u64>,
-}
-
-const LTR_IDR_ESCALATION_NS: u64 = 500_000_000;
-
-impl LtrTracker {
-    pub fn record_sent(&mut self, frame_seq: u32, token: i64) {
-        if self.sent.len() >= 24 {
-            self.sent.pop_front();
-        }
-        self.sent
-            .push_back((frame_seq, token, crandesk_proto::now_ns()));
-    }
-
-    /// Marks any LTR frame with `seq <= frame_seq` as received by the client.
-    pub fn ack_frame(&mut self, frame_seq: u32) {
-        while let Some(&(seq, tok, sent_ns)) = self.sent.front() {
-            if seq <= frame_seq {
-                self.sent.pop_front();
-                if !self.pending_acks.contains(&tok) {
-                    self.pending_acks.push(tok);
-                }
-                self.has_confirmed = true;
-                if self.last_refresh_ns.is_some_and(|at| sent_ns >= at) {
-                    self.last_refresh_ns = None;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn take_pending_acks(&mut self) -> Vec<i64> {
-        std::mem::take(&mut self.pending_acks)
-    }
-
-    /// Returns `true` if a lightweight LTR refresh P-frame can be used for this loss event;
-    /// returns `false` (and resets state) when escalating to a full IDR.
-    pub fn try_use_ltr_refresh(&mut self) -> bool {
-        let now = crandesk_proto::now_ns();
-        let ok = self.has_confirmed
-            && self
-                .last_refresh_ns
-                .is_none_or(|at| now.saturating_sub(at) >= LTR_IDR_ESCALATION_NS);
-        if ok {
-            self.last_refresh_ns = Some(now);
-            true
-        } else {
-            self.reset();
-            false
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.sent.clear();
-        self.pending_acks.clear();
-        self.has_confirmed = false;
-        self.last_refresh_ns = None;
-    }
-}
+pub use cranvr_proto::ltr::{LtrTracker, Recovery};
 
 /// Recovery hint passed into [`VideoEncoder::submit_async`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

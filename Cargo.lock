@@ -905,6 +905,7 @@ name = "crandesk-core"
 version = "0.1.0"
 dependencies = [
  "crandesk-proto",
+ "cranvr-proto",
  "lz4_flex",
  "serde",
  "serde_json",
@@ -917,16 +918,14 @@ dependencies = [
  "block2 0.6.2",
  "crandesk-core",
  "crandesk-proto",
+ "cranvr-mac-desktop",
  "cranvr-proto",
  "cranvr-vt",
  "dispatch2",
  "libc",
  "log",
  "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
  "objc2-core-media",
- "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "parking_lot",
@@ -1574,7 +1573,7 @@ dependencies = [
 [[package]]
 name = "cranvr-common"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr?rev=d3c84ae7cb4a680557182b93023b620b6a2ad04e#d3c84ae7cb4a680557182b93023b620b6a2ad04e"
+source = "git+https://github.com/samoylenkodmitry/cranvr?rev=7f52fe150cfe634e56b671cabe6daa243dc8c2a5#7f52fe150cfe634e56b671cabe6daa243dc8c2a5"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -1583,9 +1582,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranvr-mac-desktop"
+version = "0.1.0"
+source = "git+https://github.com/samoylenkodmitry/cranvr?rev=7f52fe150cfe634e56b671cabe6daa243dc8c2a5#7f52fe150cfe634e56b671cabe6daa243dc8c2a5"
+dependencies = [
+ "block2 0.6.2",
+ "cranvr-vt",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+]
+
+[[package]]
 name = "cranvr-proto"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr?rev=d3c84ae7cb4a680557182b93023b620b6a2ad04e#d3c84ae7cb4a680557182b93023b620b6a2ad04e"
+source = "git+https://github.com/samoylenkodmitry/cranvr?rev=7f52fe150cfe634e56b671cabe6daa243dc8c2a5#7f52fe150cfe634e56b671cabe6daa243dc8c2a5"
 dependencies = [
  "aes-gcm",
  "cranvr-common",
@@ -1605,7 +1621,7 @@ dependencies = [
 [[package]]
 name = "cranvr-vt"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranvr?rev=d3c84ae7cb4a680557182b93023b620b6a2ad04e#d3c84ae7cb4a680557182b93023b620b6a2ad04e"
+source = "git+https://github.com/samoylenkodmitry/cranvr?rev=7f52fe150cfe634e56b671cabe6daa243dc8c2a5#7f52fe150cfe634e56b671cabe6daa243dc8c2a5"
 
 [[package]]
 name = "critical-section"

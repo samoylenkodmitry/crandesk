@@ -71,6 +71,7 @@ pub fn open_video_encoder(
 mod macos_vt {
     use super::*;
     use crandesk_proto::now_ns;
+    use cranvr_vt::adaptive_qp::{AdaptiveQp, DEFAULT_MAX_QP};
     use cranvr_vt::{
         BitDepth, ChromaLocation, EncodeOptions, EncodedFrame, Encoder, EncoderConfig, PixelBuffer,
         Scaler,
@@ -83,14 +84,6 @@ mod macos_vt {
     use std::time::{Duration, Instant};
 
     const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
-    /// Proven desktop text crispness floor (~39 dB text quality, matching cranvr desktop.rs).
-    const DEFAULT_MAX_QP: u8 = 18;
-    const RATE_WINDOW: Duration = Duration::from_secs(1);
-    /// Drop max_qp cap when 1-second non-IDR output exceeds 2.5x target bitrate (e.g. full-screen video).
-    const CAP_OFF_HALVES: u64 = 5;
-    /// Re-enable max_qp cap once 1-second output settles below bitrate / 8.
-    const CAP_BACK_DIV: u64 = 8;
-    const SWAP_GAP: Duration = Duration::from_secs(1);
 
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
@@ -110,7 +103,7 @@ mod macos_vt {
 
     struct CallbackShared {
         meta_queue: Mutex<VecDeque<(u64, EncodedVideoMeta)>>,
-        rate_window: Mutex<VecDeque<(Instant, u64)>>,
+        adaptive_qp: Mutex<AdaptiveQp>,
         sink: Option<VideoOutputSink>,
         sync_tx: Option<mpsc::Sender<EncodedFrame>>,
     }
@@ -124,8 +117,6 @@ mod macos_vt {
         max_qp_value: Option<u8>,
         ten_bit: bool,
         strict_rate: bool,
-        capped: bool,
-        cap_changed: Option<Instant>,
         enc: Encoder,
         scaler: Option<Scaler>,
         ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
@@ -167,17 +158,10 @@ mod macos_vt {
             },
         };
         Encoder::with_ltr_output(&cfg, move |encoded| {
-            let now = Instant::now();
-            if !encoded.is_idr {
-                let mut rw = shared.rate_window.lock();
-                rw.push_back((now, encoded.data.len() as u64));
-                while rw
-                    .front()
-                    .is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW)
-                {
-                    rw.pop_front();
-                }
-            }
+            shared
+                .adaptive_qp
+                .lock()
+                .record_frame(encoded.data.len(), encoded.is_idr, Instant::now());
             if let Some(ref sink) = shared.sink {
                 let meta = {
                     let mut q = shared.meta_queue.lock();
@@ -255,11 +239,10 @@ mod macos_vt {
             };
             let shared = Arc::new(CallbackShared {
                 meta_queue: Mutex::new(VecDeque::with_capacity(8)),
-                rate_window: Mutex::new(VecDeque::with_capacity(128)),
+                adaptive_qp: Mutex::new(AdaptiveQp::new(bitrate_bps)),
                 sink,
                 sync_tx,
             });
-            let capped = max_qp_value.is_some();
             let enc = build_session(
                 width,
                 height,
@@ -279,8 +262,6 @@ mod macos_vt {
                 max_qp_value,
                 ten_bit,
                 strict_rate,
-                capped,
-                cap_changed: None,
                 enc,
                 scaler: None,
                 ltr_tracker,
@@ -298,31 +279,10 @@ mod macos_vt {
                 return false;
             };
             let now = Instant::now();
-            if self
-                .cap_changed
-                .is_some_and(|at| now.duration_since(at) < SWAP_GAP)
-            {
+            let Some((want_cap, last_second)) = self.shared.adaptive_qp.lock().desired_change(now)
+            else {
                 return false;
-            }
-            let last_second: u64 = {
-                let mut rw = self.shared.rate_window.lock();
-                while rw
-                    .front()
-                    .is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW)
-                {
-                    rw.pop_front();
-                }
-                rw.iter().map(|(_, b)| *b).sum()
             };
-            let budget = self.bitrate_bps / 8;
-            let want_cap = if self.capped {
-                last_second <= budget.saturating_mul(CAP_OFF_HALVES) / 2
-            } else {
-                last_second < budget / CAP_BACK_DIV
-            };
-            if want_cap == self.capped {
-                return false;
-            }
             let next_qp = want_cap.then_some(qp_val);
             match build_session(
                 self.width,
@@ -341,8 +301,7 @@ mod macos_vt {
                         last_second as f64 / (1024.0 * 1024.0)
                     );
                     self.enc = new_enc;
-                    self.capped = want_cap;
-                    self.cap_changed = Some(now);
+                    self.shared.adaptive_qp.lock().commit_cap(want_cap, now);
                     self.shared.meta_queue.lock().clear();
                     if let Some(ref ltr) = self.ltr_tracker {
                         ltr.lock().reset();
@@ -451,10 +410,13 @@ mod macos_vt {
                     guard.reset();
                     (Vec::new(), false)
                 } else {
-                    let acks = guard.take_pending_acks();
+                    let acks = guard.take_acknowledged();
                     let refresh = self.enc.ltr_enabled()
                         && matches!(recovery, RecoveryRequest::LtrOrIdr)
-                        && guard.try_use_ltr_refresh();
+                        && matches!(
+                            guard.request_recovery_ns(now_ns()),
+                            crate::Recovery::LtrRefresh
+                        );
                     (acks, refresh)
                 }
             } else {
