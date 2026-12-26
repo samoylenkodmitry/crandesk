@@ -51,6 +51,9 @@ cp "$BINARY" "$APP/$APP_NAME"
 install_name_tool -add_rpath /usr/lib/swift "$APP/$APP_NAME" 2>/dev/null || true
 install_name_tool -add_rpath @executable_path/Frameworks "$APP/$APP_NAME" 2>/dev/null || true
 cp "$ROOT/ios/Info.plist" "$APP/Info.plist"
+if [ -n "${VERSION:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Info.plist"
+fi
 
 if [ -d "$ROOT/ios/Assets.xcassets" ] && command -v xcrun >/dev/null 2>&1; then
   TMP_ICON_PLIST="$(mktemp)"
