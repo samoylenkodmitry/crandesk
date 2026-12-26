@@ -145,6 +145,11 @@ impl KnownPeersStore {
         }
     }
 
+    /// Returns all known peers (with their most recently observed endpoints).
+    pub fn peers(&self) -> impl Iterator<Item = &KnownPeer> {
+        self.peers.values()
+    }
+
     /// Returns all deduplicated saved endpoints across known peers for direct unicast probing.
     pub fn candidate_endpoints(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
@@ -161,10 +166,6 @@ impl KnownPeersStore {
         }
         out.sort_by_key(|a| (PathKind::classify_ip(a.ip()), !a.ip().is_ipv4()));
         out
-    }
-
-    pub fn peers(&self) -> impl Iterator<Item = &KnownPeer> {
-        self.peers.values()
     }
 
     pub fn save(&self) -> std::io::Result<()> {

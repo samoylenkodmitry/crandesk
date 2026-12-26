@@ -1173,20 +1173,26 @@ impl ViewerSession {
         }
         let mut raw = Vec::with_capacity(64);
         encode_input_datagram(seq, t_in, &action, &mut raw);
-        let mut pbuf = PacketBuf::new();
-        if self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
-            let dst = *self.active_target.lock();
-            let _ = self.udp.send_to(pbuf.datagram(), dst);
-        }
-        // Mirror discrete state changes over TCP asynchronously so keys/buttons never stick on
-        // UDP loss AND UI input dispatch never stalls on Wi-Fi TCP backpressure.
-        if matches!(
+        let is_discrete = matches!(
             action,
             InputAction::PointerButton { .. }
                 | InputAction::PointerDragStart { .. }
                 | InputAction::Key { .. }
                 | InputAction::Text { .. }
-        ) {
+        );
+        let mut pbuf = PacketBuf::new();
+        if self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
+            let dst = *self.active_target.lock();
+            let _ = self.udp.send_to(pbuf.datagram(), dst);
+            // Redundant UDP copy for discrete clicks/keys (host dedups by `seq`) so a single
+            // lost Wi-Fi UDP packet never lets subsequent moves outrun a MouseDown before TCP arrives.
+            if is_discrete && self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                let _ = self.udp.send_to(pbuf.datagram(), dst);
+            }
+        }
+        // Mirror discrete state changes over TCP asynchronously so keys/buttons never stick on
+        // UDP loss AND UI input dispatch never stalls on Wi-Fi TCP backpressure.
+        if is_discrete {
             let _ = self.ctrl_out.send(ControlMsg::ReliableInput {
                 seq,
                 t_input_ns: t_in,

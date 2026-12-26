@@ -53,9 +53,7 @@ impl PathKind {
                 let segs = v6.segments();
                 if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
                     PathKind::Tailscale
-                } else if (segs[0] & 0xffc0) == 0xfe80 {
-                    PathKind::Lan
-                } else if (segs[0] & 0xfe00) == 0xfc00 {
+                } else if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xfe00) == 0xfc00 {
                     PathKind::Lan
                 } else {
                     PathKind::Other

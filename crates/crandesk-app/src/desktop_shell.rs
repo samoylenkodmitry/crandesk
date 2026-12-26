@@ -307,11 +307,20 @@ fn spawn_background_state_watcher(bridge: Arc<DesktopBridge>, ctrl: Arc<AppContr
 
 /// Runs the desktop CranDesk application with a persistent system tray icon, closeable main
 /// window (closing hides to tray instead of quitting), and live sharing/autostart controls.
-pub fn run(connect_ep: Option<String>, start_visible: bool, start_sharing: bool) {
+pub fn run(
+    connect_ep: Option<String>,
+    start_visible: bool,
+    start_sharing: bool,
+    custom_name: Option<String>,
+) {
     #[cfg(target_os = "linux")]
     crate::autostart::install_linux_launcher_assets();
 
-    let ctrl = Arc::new(AppController::new(connect_ep, start_sharing));
+    let ctrl = Arc::new(AppController::new_with_name(
+        connect_ep,
+        start_sharing,
+        custom_name,
+    ));
     let bridge = DesktopBridge::new();
 
     #[cfg(unix)]
