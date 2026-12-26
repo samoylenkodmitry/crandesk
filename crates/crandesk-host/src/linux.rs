@@ -584,6 +584,7 @@ impl ScreenCapturer for X11Capturer {
                 stride,
                 is_bgra: true,
                 pixels,
+                pre_encoded: None,
                 damage_rects,
                 cursor_baked: false,
                 t_capture_ns,

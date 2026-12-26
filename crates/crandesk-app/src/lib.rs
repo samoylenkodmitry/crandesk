@@ -1,5 +1,7 @@
 //! CranDesk multiplatform Cranpose app (`desktop`, `android`, `ios`).
 
+#[cfg(target_os = "android")]
+pub mod android_host_jni;
 pub mod client;
 pub mod ios_clip;
 pub mod sys_info;
@@ -12,6 +14,7 @@ use crandesk_core::{
     ApprovalDecision, KnownPeersStore, TrustStore, default_config_dir, load_or_create_identity,
     read_pending_approvals, write_approval_decision,
 };
+#[cfg(not(target_os = "android"))]
 use crandesk_host::server::{HostConfig, RunningHost, start_host};
 use crandesk_proto::{
     DEFAULT_PORT, Identity,
@@ -46,6 +49,7 @@ pub struct AppController {
     peers: Arc<Mutex<Vec<PeerCard>>>,
     shared: Arc<Mutex<client::ViewerShared>>,
     session: Arc<Mutex<Option<ViewerSession>>>,
+    #[cfg(not(target_os = "android"))]
     host: Arc<Mutex<Option<RunningHost>>>,
     last_bitmap: Arc<Mutex<(u64, Option<ImageBitmap>)>>,
     disk_cache: Arc<Mutex<DiskUiCache>>,
@@ -70,6 +74,7 @@ impl AppController {
             peers: Arc::new(Mutex::new(Vec::new())),
             shared: Arc::new(Mutex::new(client::ViewerShared::default())),
             session: Arc::new(Mutex::new(None)),
+            #[cfg(not(target_os = "android"))]
             host: Arc::new(Mutex::new(None)),
             last_bitmap: Arc::new(Mutex::new((0, None))),
             disk_cache: Arc::new(Mutex::new(DiskUiCache {
@@ -430,41 +435,65 @@ impl AppController {
     }
 
     pub fn toggle_host(&self) {
-        let mut slot = self.host.lock();
-        if let Some(h) = slot.take() {
-            h.stop();
-            let mut sh = self.shared.lock();
-            sh.status_line = "Screen sharing stopped.".into();
-            sh.bump_ui();
-            self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+        #[cfg(target_os = "android")]
+        {
+            match crandesk_host::android::toggle_in_app_share() {
+                Ok(()) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = if android_host_jni::is_running() {
+                        "Stopping Android screen share...".into()
+                    } else {
+                        "Starting Android screen share (approve capture prompt if shown)...".into()
+                    };
+                    sh.bump_ui();
+                    self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(e) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = format!("Android share failed: {e}");
+                    sh.bump_ui();
+                }
+            }
             return;
         }
-        let cfg = HostConfig {
-            name: self.self_name.clone(),
-            port: DEFAULT_PORT,
-            identity: self.identity.clone(),
-            trust_store: self.trust_store.clone(),
-            auto_trust: false,
-            synthetic: false,
-            synthetic_width: 1920,
-            synthetic_height: 1080,
-            max_fps: 240,
-            preferred_codec: CodecMode::Auto,
-            bitrate_bps: 60_000_000,
-            allow_video: true,
-        };
-        match start_host(cfg) {
-            Ok(h) => {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut slot = self.host.lock();
+            if let Some(h) = slot.take() {
+                h.stop();
                 let mut sh = self.shared.lock();
-                sh.status_line = format!("Sharing on port {}", h.port);
+                sh.status_line = "Screen sharing stopped.".into();
                 sh.bump_ui();
-                *slot = Some(h);
                 self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+                return;
             }
-            Err(e) => {
-                let mut sh = self.shared.lock();
-                sh.status_line = format!("Host failed: {e}");
-                sh.bump_ui();
+            let cfg = HostConfig {
+                name: self.self_name.clone(),
+                port: DEFAULT_PORT,
+                identity: self.identity.clone(),
+                trust_store: self.trust_store.clone(),
+                auto_trust: false,
+                synthetic: false,
+                synthetic_width: 1920,
+                synthetic_height: 1080,
+                max_fps: 240,
+                preferred_codec: CodecMode::Auto,
+                bitrate_bps: 60_000_000,
+                allow_video: true,
+            };
+            match start_host(cfg) {
+                Ok(h) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = format!("Sharing on port {}", h.port);
+                    sh.bump_ui();
+                    *slot = Some(h);
+                    self.lobby_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(e) => {
+                    let mut sh = self.shared.lock();
+                    sh.status_line = format!("Host failed: {e}");
+                    sh.bump_ui();
+                }
             }
         }
     }
@@ -475,7 +504,11 @@ impl DeskUiHost for AppController {
         self.refresh_disk_cache_if_stale();
         let sh_epoch = self.shared.lock().ui_epoch;
         let l_epoch = self.lobby_epoch.load(Ordering::Acquire);
-        sh_epoch.wrapping_add(l_epoch).max(1)
+        #[cfg(target_os = "android")]
+        let a_epoch = android_host_jni::state_epoch();
+        #[cfg(not(target_os = "android"))]
+        let a_epoch = 0u64;
+        sh_epoch.wrapping_add(l_epoch).wrapping_add(a_epoch).max(1)
     }
 
     fn state(&self) -> DeskUiState {
@@ -488,9 +521,13 @@ impl DeskUiHost for AppController {
             let cache = self.disk_cache.lock();
             (cache.pending_approvals.clone(), cache.trusted_peers.clone())
         };
+        #[cfg(target_os = "android")]
+        let host_running = android_host_jni::is_running();
+        #[cfg(not(target_os = "android"))]
+        let host_running = self.host.lock().is_some();
         DeskUiState {
             self_name: self.self_name.clone(),
-            host_running: self.host.lock().is_some(),
+            host_running,
             host_port: DEFAULT_PORT,
             peers: self.peers.lock().clone(),
             pending_approvals,

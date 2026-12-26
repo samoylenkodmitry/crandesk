@@ -192,6 +192,7 @@ impl ScreenCapturer for SyntheticCapturer {
             pixels: self.pixels.clone(),
             #[cfg(target_os = "macos")]
             native_pb: None,
+            pre_encoded: None,
             damage_rects,
             cursor_baked: false,
             t_capture_ns: now_ns(),
