@@ -1122,7 +1122,7 @@ impl ViewerSession {
     }
 
     pub fn set_viewport_px(&self, width_px: u32, height_px: u32) {
-        if width_px < 320 || height_px < 320 {
+        if width_px < 180 || height_px < 180 {
             return;
         }
         let mut last = self.last_viewport_px.lock();
