@@ -510,7 +510,7 @@ mod linux_ffmpeg {
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Zero-latency hardware encoder subprocess auto-selecting NVENC (NVIDIA) or VA-API (Intel/AMD),
     /// using GPU color conversion (`scale_vaapi`) + AUD-delimited Access Unit framing.
@@ -607,7 +607,17 @@ mod linux_ffmpeg {
     ) -> Result<FfmpegHwEncoder, String> {
         let size = format!("{in_width}x{in_height}");
         let needs_scale = in_width != width || in_height != height;
-        let nvenc_vf = format!("format=bgr0,hwupload_cuda,scale_cuda=w={width}:h={height}:format=nv12");
+        // Always upload and convert `bgr0 -> nv12` (4:2:0 Main profile, full-range BT.709) on the
+        // GPU: without `scale_cuda=format=nv12`, `hevc_nvenc` encodes raw 4:4:4 RGB (`bgr0`),
+        // which Apple VideoToolbox rejects with `-12909` (`kVTVideoDecoderBadDataErr`).
+        let nvenc_vf = if needs_scale {
+            format!(
+                "format=bgr0,hwupload_cuda,scale_cuda=w={width}:h={height}:format=nv12:out_range=full:out_color_matrix=bt709"
+            )
+        } else {
+            "format=bgr0,hwupload_cuda,scale_cuda=format=nv12:out_range=full:out_color_matrix=bt709"
+                .to_owned()
+        };
         let vaapi_vf = if needs_scale {
             format!(
                 "format=bgr0,hwupload,scale_vaapi=w={width}:h={height}:format=nv12:out_range=full:out_color_matrix=bt709"
@@ -648,10 +658,8 @@ mod linux_ffmpeg {
         // `00 00 03 00 01 46` emulation-prevention byte sequence before P-frame AUDs!
         match (backend, codec) {
             ("nvenc", WireVideoCodec::H264) => {
-                if needs_scale {
-                    cmd.args(["-vf", &nvenc_vf]);
-                }
                 cmd.args([
+                    "-vf", &nvenc_vf,
                     "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
                     "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
@@ -659,10 +667,8 @@ mod linux_ffmpeg {
                 ]);
             }
             ("nvenc", WireVideoCodec::Hevc) => {
-                if needs_scale {
-                    cmd.args(["-vf", &nvenc_vf]);
-                }
                 cmd.args([
+                    "-vf", &nvenc_vf,
                     "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
                     "-zerolatency", "1", "-delay", "0", "-bf", "0", "-g", "600",
                     "-rc", "vbr", "-cq", "20", "-b:v", &br_s,
@@ -819,88 +825,220 @@ mod linux_ffmpeg {
             }
             self.write_frame(frame)?;
 
-            // First frame after spawn pays VA-API pipeline init (~80-180 ms) before emitting
-            // the full IDR; steady-state frames finish in 3-20 ms.
+            // First frame after spawn pays CUDA/VA-API pipeline init (~150-500 ms) before emitting
+            // the full IDR; steady-state frames finish in 3-60 ms (including ultrawide pipe write).
             let first_wait = if self.frames_sent == 0 {
-                Duration::from_millis(350)
+                Duration::from_millis(650)
             } else {
-                Duration::from_millis(45)
+                Duration::from_millis(180)
             };
-            let first_chunk = match self.rx.recv_timeout(first_wait) {
-                Ok(chunk) => Some(chunk),
-                Err(_) if self.frames_sent == 0 => {
-                    // Fallback prime in case a driver's filtergraph buffers 1 frame on cold start.
-                    self.write_frame(frame)?;
-                    self.rx.recv_timeout(Duration::from_millis(200)).ok()
-                }
-                Err(_) => None,
-            };
-            let Some(chunk) = first_chunk else {
-                return Ok(None);
-            };
-            let mut last_len = chunk.len();
-            self.pending.extend_from_slice(&chunk);
-            // With `-fflags +flush_packets`, FFmpeg flushes each packet in contiguous 32 KiB
-            // writes (or a single short write for small P-frames). Keep draining while full
-            // pipe chunks arrive so large desktop IDRs are never split mid-NALU.
-            loop {
-                let gap = if last_len >= 16 * 1024 || self.frames_sent == 0 {
-                    Duration::from_millis(6)
-                } else {
-                    Duration::from_micros(250)
+            if self.pending.is_empty() {
+                let first_chunk = match self.rx.recv_timeout(first_wait) {
+                    Ok(chunk) => Some(chunk),
+                    Err(_) if self.frames_sent == 0 => {
+                        // Fallback prime in case a driver's filtergraph buffers 1 frame on cold start.
+                        self.write_frame(frame)?;
+                        self.rx.recv_timeout(Duration::from_millis(500)).ok()
+                    }
+                    Err(_) => None,
                 };
+                let Some(chunk) = first_chunk else {
+                    return Ok(None);
+                };
+                self.pending.extend_from_slice(&chunk);
+            }
+            // Drain pipe chunks until we have a complete Access Unit (at least one VCL slice NAL,
+            // never stopping after a prefix-only SEI/VPS/SPS write), and split deterministically
+            // if a second AU has already started so two frames are NEVER glued into one packet.
+            let mut last_len = self.pending.len();
+            let drain_deadline = Instant::now() + Duration::from_millis(120);
+            loop {
+                if let Some((au, keyframe)) =
+                    super::split_first_access_unit(&mut self.pending, self.codec, false)
+                {
+                    self.frames_sent += 1;
+                    return Ok(Some((au, keyframe)));
+                }
+                let has_vcl = super::has_vcl_nal(&self.pending, self.codec);
+                let gap = if !has_vcl {
+                    Duration::from_millis(25)
+                } else if last_len >= 16 * 1024 || self.frames_sent == 0 {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_millis(2)
+                };
+                if Instant::now() >= drain_deadline {
+                    break;
+                }
                 match self.rx.recv_timeout(gap) {
                     Ok(more) => {
                         last_len = more.len();
                         self.pending.extend_from_slice(&more);
                     }
+                    Err(_) if has_vcl => break,
                     Err(_) => break,
                 }
             }
-            if self.pending.is_empty() {
-                return Ok(None);
+            if let Some((au, keyframe)) =
+                super::split_first_access_unit(&mut self.pending, self.codec, true)
+            {
+                self.frames_sent += 1;
+                return Ok(Some((au, keyframe)));
             }
-            let au = std::mem::take(&mut self.pending);
-            self.frames_sent += 1;
-            let keyframe = contains_key_nal(&au, self.codec);
-            Ok(Some((au, keyframe)))
+            Ok(None)
         }
     }
+}
 
-    fn contains_key_nal(data: &[u8], codec: WireVideoCodec) -> bool {
-        let mut i = 0usize;
-        while i + 4 < data.len() {
-            let start = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-                i + 3
-            } else if i + 5 < data.len()
-                && data[i] == 0
-                && data[i + 1] == 0
-                && data[i + 2] == 0
-                && data[i + 3] == 1
-            {
-                i + 4
-            } else {
-                i += 1;
-                continue;
-            };
-            if start < data.len() {
-                match codec {
-                    WireVideoCodec::H264 => {
-                        let nal = data[start] & 0x1f;
-                        if nal == 5 || nal == 7 {
-                            return true;
-                        }
-                    }
-                    WireVideoCodec::Hevc => {
-                        let nal = (data[start] >> 1) & 0x3f;
-                        if (16..=21).contains(&nal) || nal == 32 {
-                            return true;
-                        }
-                    }
-                }
-            }
-            i = start + 1;
+/// Returns true if `data` contains at least one Annex-B VCL slice NAL unit for `codec`.
+#[allow(dead_code)]
+pub(crate) fn has_vcl_nal(data: &[u8], codec: WireVideoCodec) -> bool {
+    for (_, hdr) in annex_b_nals(data) {
+        if is_vcl_nal(data, hdr, codec) {
+            return true;
         }
-        false
+    }
+    false
+}
+
+/// Extracts the first complete Annex-B Access Unit from `buf`, leaving any subsequent AU intact.
+///
+/// - When `flush_tail` is `false`, only splits when a clear boundary to a SECOND AU is present.
+/// - When `flush_tail` is `true` (e.g. pipe went idle after draining), emits the buffered AU
+///   as long as it contains at least one VCL slice NAL.
+#[allow(dead_code)]
+pub(crate) fn split_first_access_unit(
+    buf: &mut Vec<u8>,
+    codec: WireVideoCodec,
+    flush_tail: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let nals = annex_b_nals(buf);
+    let mut seen_vcl = false;
+    let mut has_key = false;
+    for &(sc_off, hdr) in &nals {
+        let vcl = is_vcl_nal(buf, hdr, codec);
+        let prefix = is_prefix_delim_nal(buf, hdr, codec);
+        let first_slice = vcl && is_first_slice_in_pic(buf, hdr, codec);
+        if seen_vcl && (prefix || first_slice) {
+            let au: Vec<u8> = buf.drain(..sc_off).collect();
+            return Some((au, has_key));
+        }
+        if vcl {
+            seen_vcl = true;
+        }
+        if is_key_nal(buf, hdr, codec) {
+            has_key = true;
+        }
+    }
+    if flush_tail && seen_vcl {
+        let au = std::mem::take(buf);
+        return Some((au, has_key));
+    }
+    None
+}
+
+fn annex_b_nals(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                let hdr = i + 3;
+                if hdr < data.len() {
+                    out.push((i, hdr));
+                }
+                i = hdr + 1;
+                continue;
+            }
+            if i + 4 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                let hdr = i + 4;
+                if hdr < data.len() {
+                    out.push((i, hdr));
+                }
+                i = hdr + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_vcl_nal(data: &[u8], hdr: usize, codec: WireVideoCodec) -> bool {
+    match codec {
+        WireVideoCodec::H264 => matches!(data[hdr] & 0x1f, 1..=5),
+        WireVideoCodec::Hevc => ((data[hdr] >> 1) & 0x3f) <= 31,
+    }
+}
+
+fn is_key_nal(data: &[u8], hdr: usize, codec: WireVideoCodec) -> bool {
+    match codec {
+        WireVideoCodec::H264 => matches!(data[hdr] & 0x1f, 5 | 7),
+        WireVideoCodec::Hevc => {
+            let nt = (data[hdr] >> 1) & 0x3f;
+            (16..=21).contains(&nt) || nt == 32
+        }
+    }
+}
+
+fn is_prefix_delim_nal(data: &[u8], hdr: usize, codec: WireVideoCodec) -> bool {
+    match codec {
+        WireVideoCodec::H264 => matches!(data[hdr] & 0x1f, 6..=9),
+        WireVideoCodec::Hevc => matches!((data[hdr] >> 1) & 0x3f, 32..=35 | 39),
+    }
+}
+
+fn is_first_slice_in_pic(data: &[u8], hdr: usize, codec: WireVideoCodec) -> bool {
+    match codec {
+        // H.264 slice_header starts with ue(v) `first_mb_in_slice`; value 0 has leading bit 1.
+        WireVideoCodec::H264 => hdr + 1 < data.len() && (data[hdr + 1] & 0x80) != 0,
+        // HEVC slice_segment_header starts with 1-bit `first_slice_segment_in_pic_flag` after 2B header.
+        WireVideoCodec::Hevc => hdr + 2 < data.len() && (data[hdr + 2] & 0x80) != 0,
+    }
+}
+
+#[cfg(test)]
+mod annex_b_tests {
+    use super::*;
+
+    #[test]
+    fn splits_nvenc_hevc_idr_and_sei_prefixed_pframes_without_gluing_or_chopping() {
+        // Prefix-only chunk (SEI without VCL slice) must NOT be emitted early.
+        let mut buf = vec![0, 0, 0, 1, 0x4e, 0x01, 0x01, 0x03];
+        assert!(!has_vcl_nal(&buf, WireVideoCodec::Hevc));
+        assert_eq!(split_first_access_unit(&mut buf, WireVideoCodec::Hevc, true), None);
+
+        // Two glued NVENC HEVC AUs: [VPS, SPS, PPS, SEI, IDR] + [SEI, TRAIL_R] + [TRAIL_R]
+        let au0: Vec<u8> = [
+            &[0u8, 0, 0, 1, 0x40, 0x01, 0x0c][..], // VPS (32)
+            &[0, 0, 0, 1, 0x42, 0x01, 0x01],       // SPS (33)
+            &[0, 0, 0, 1, 0x44, 0x01, 0xc0],       // PPS (34)
+            &[0, 0, 0, 1, 0x4e, 0x01, 0x01],       // PREFIX_SEI (39)
+            &[0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x17], // IDR_W_RADL (19), first_slice=1
+        ]
+        .concat();
+        let au1: Vec<u8> = [
+            &[0u8, 0, 0, 1, 0x4e, 0x01, 0x02][..], // PREFIX_SEI (39)
+            &[0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x08], // TRAIL_R (1), first_slice=1
+        ]
+        .concat();
+        let au2: Vec<u8> = vec![0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x10]; // VA-API style TRAIL_R without SEI
+
+        let mut combined = [au0.as_slice(), au1.as_slice(), au2.as_slice()].concat();
+        assert_eq!(
+            split_first_access_unit(&mut combined, WireVideoCodec::Hevc, false),
+            Some((au0, true))
+        );
+        assert_eq!(
+            split_first_access_unit(&mut combined, WireVideoCodec::Hevc, false),
+            Some((au1, false))
+        );
+        // Only au2 remains: non-flushing waits, flushing emits it cleanly.
+        assert_eq!(split_first_access_unit(&mut combined, WireVideoCodec::Hevc, false), None);
+        assert_eq!(
+            split_first_access_unit(&mut combined, WireVideoCodec::Hevc, true),
+            Some((au2, false))
+        );
+        assert!(combined.is_empty());
     }
 }
