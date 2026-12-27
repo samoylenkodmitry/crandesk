@@ -1,7 +1,7 @@
 //! CranDesk streaming host server (discovery responder, encrypted TCP control, direct UDP probes,
 //! low-latency input injection, decoupled cursor tracking, and adaptive tile/video streaming).
 
-use crate::{open_native_backend, video_enc};
+use crate::{open_native_backend_with_profile, video_enc};
 use crandesk_core::{
     AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE, PendingApprovalRecord, StreamChoice,
     TileEncoder, TrustStore, choose_video_parity_count, clear_pending_approval,
@@ -521,6 +521,22 @@ impl CachedIdrState {
     }
 }
 
+fn negotiate_video_profile(client_caps: u32) -> crate::VideoProfile {
+    let allow_444 = std::env::var("CRANDESK_HEVC_444").ok().as_deref() != Some("0");
+    let force_10bit = std::env::var("CRANDESK_HEVC_10BIT").ok().as_deref() == Some("1");
+    let allow_10bit = std::env::var("CRANDESK_HEVC_10BIT").ok().as_deref() != Some("0");
+    if force_10bit && (client_caps & caps::HEVC_10BIT) != 0 {
+        return crate::VideoProfile::Yuv420_10;
+    }
+    if allow_444 && (client_caps & caps::HEVC_444) != 0 {
+        return crate::VideoProfile::Yuv444_8;
+    }
+    if allow_10bit && (client_caps & caps::HEVC_10BIT) != 0 {
+        return crate::VideoProfile::Yuv420_10;
+    }
+    crate::VideoProfile::Yuv420_8
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_session(
     stream: std::net::TcpStream,
@@ -534,21 +550,36 @@ fn serve_session(
     slots: &Arc<HostSessionSlots>,
     peer_hints: &Arc<Mutex<Vec<PeerHint>>>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::macos::elevate_realtime_qos();
+
     let mut sess = host_handshake(stream, &cfg.identity, Duration::from_secs(5))
         .map_err(|e| format!("handshake: {e}"))?;
 
-    let (client_name, mut pref_codec, mut max_fps, mut bitrate_bps, client_nonce) =
+    let (client_name, client_caps, mut pref_codec, mut max_fps, mut bitrate_bps, client_nonce) =
         match sess.ctrl_rx.recv().map_err(|e| format!("read hello: {e}"))? {
             ControlMsg::ClientHello {
                 client_name,
+                caps: client_caps,
                 preferred_codec,
                 max_fps,
                 bitrate_bps,
                 client_nonce,
                 ..
-            } => (client_name, preferred_codec, max_fps, bitrate_bps, client_nonce),
+            } => (
+                client_name,
+                client_caps,
+                preferred_codec,
+                max_fps,
+                bitrate_bps,
+                client_nonce,
+            ),
             other => return Err(format!("expected ClientHello, got {other:?}")),
         };
+    let video_profile = negotiate_video_profile(client_caps);
+    log::info!(
+        "client '{client_name}' ({peer_tcp}) caps=0x{client_caps:x} -> negotiated profile={video_profile:?}"
+    );
 
     // Placeholder display metadata for HostWelcome so untrusted peers never start
     // GPU screen capture or block active sessions while awaiting user approval.
@@ -698,18 +729,22 @@ fn serve_session(
     #[cfg(target_os = "ios")]
     crate::ios::note_viewer_ip(peer_tcp.ip());
 
+    let prefer_yuv = cfg.allow_video && pref_codec != CodecMode::Tiles;
     let t_backend = Instant::now();
-    let (mut capturer, mut injector, mut cursor) = open_native_backend(
+    let (mut capturer, mut injector, mut cursor) = open_native_backend_with_profile(
         cfg.synthetic,
         cfg.synthetic_width,
         cfg.synthetic_height,
         max_fps.max(cfg.max_fps).clamp(1, 240),
+        prefer_yuv,
+        video_profile,
     )?;
     log::info!(
         "session backend ready for '{client_name}' ({peer_tcp}) in {:.1} ms",
         t_backend.elapsed().as_secs_f32() * 1000.0
     );
-    capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
+    capturer.set_prefer_yuv(prefer_yuv);
+    capturer.set_video_profile(video_profile);
     let displays = capturer.displays();
     let active_display = displays.first().cloned().ok_or("no displays available")?;
 
@@ -738,7 +773,7 @@ fn serve_session(
             pref_codec
         },
         max_fps.clamp(1, 240),
-        bitrate_bps.clamp(500_000, 120_000_000),
+        bitrate_bps.clamp(500_000, 160_000_000),
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
     let region_state = Arc::new(Mutex::new(None::<((f32, f32, f32, f32), u8)>));
@@ -1054,7 +1089,8 @@ fn serve_session(
                         max_fps: fps,
                         bitrate_bps: br,
                     }) => {
-                        *pref_ctrl.lock() = (codec, fps.clamp(1, 240), br.clamp(500_000, 120_000_000));
+                        *pref_ctrl.lock() =
+                            (codec, fps.clamp(1, 240), br.clamp(500_000, 160_000_000));
                         recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                     }
                     Ok(ControlMsg::RequestKeyFrame) => {
@@ -1276,7 +1312,21 @@ fn serve_session(
         let parity_count =
             choose_video_parity_count(udp_dst.ip(), frag_count, is_key, &parity_ctrl.lock());
         let total_packets = frag_count + parity_count as usize;
-        let mut pacer = UdpBurstPacer::for_burst(udp_dst.ip(), total_packets);
+        let path_kind = crandesk_proto::message::PathKind::classify_ip(udp_dst.ip());
+        let mut pacer = match path_kind {
+            crandesk_proto::message::PathKind::Thunderbolt => {
+                UdpBurstPacer::for_lan_burst(udp_dst.ip(), total_packets)
+            }
+            _ => UdpBurstPacer::for_burst(udp_dst.ip(), total_packets),
+        };
+        // Smooth giant (>500 KB) Wi-Fi/LAN IDR bursts below typical Wi-Fi AP drop thresholds
+        // while keeping all normal P-frames (<= 24 packets) at zero pacing latency.
+        if total_packets > 350
+            && !udp_dst.ip().is_loopback()
+            && path_kind != crandesk_proto::message::PathKind::Thunderbolt
+        {
+            pacer.on_congestion();
+        }
 
         let mut base_flags = video_flags::pack_region_tag(region_tag);
         if is_key {
@@ -1466,6 +1516,30 @@ fn serve_session(
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
     let mut video_dims = (0u32, 0u32, 0u32, 0u32, WireVideoCodec::H264);
     let mut hw_video_available = true;
+    #[cfg(target_os = "macos")]
+    if cfg.allow_video
+        && pref_codec != CodecMode::Tiles
+        && pref_codec != CodecMode::H264
+        && (client_caps & caps::HEVC) != 0
+        && let Some((sw, sh)) = capturer.current_stream_size()
+    {
+        let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+        video_encoder = video_enc::open_video_encoder(
+            WireVideoCodec::Hevc,
+            sw,
+            sh,
+            sw,
+            sh,
+            enc_fps,
+            bitrate_bps,
+            video_profile,
+            Some(video_sink.clone()),
+            Some(ltr_tracker.clone()),
+        );
+        if video_encoder.is_some() {
+            video_dims = (sw, sh, sw, sh, WireVideoCodec::Hevc);
+        }
+    }
     let mut sent_initial_sync = false;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     #[cfg(target_os = "macos")]
@@ -1480,6 +1554,7 @@ fn serve_session(
         if !sent_initial_sync {
             sent_initial_sync = true;
             capturer.set_prefer_yuv(cfg.allow_video && pref_codec != CodecMode::Tiles);
+            capturer.set_video_profile(video_profile);
             capturer.request_keyframe();
         }
 
@@ -1533,6 +1608,14 @@ fn serve_session(
         pref_codec = codec_mode;
         max_fps = fps;
         bitrate_bps = br;
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref venc) = video_encoder {
+            // Wait for the in-process hardware encoder worker to finish before capturing via
+            // XShmGetImage so Linux frames are always fresh with zero mailbox queuing lag or
+            // PCIe/GPU contention between Xorg and NVENC/VA-API.
+            venc.wait_idle(Duration::from_millis(20));
+        }
 
         let Some(mut frame) = capturer.capture(Duration::from_millis(4))? else {
             // Static desktop:
@@ -1607,6 +1690,7 @@ fn serve_session(
                             sh,
                             enc_fps,
                             bitrate_bps,
+                            video_profile,
                             Some(video_sink.clone()),
                             Some(ltr_tracker.clone()),
                         );
@@ -1646,11 +1730,11 @@ fn serve_session(
                     capturer.request_static_capture();
                 }
             }
-            // (b) 250 ms post-motion stillness crispness refinement (snaps text back to peak QP=18).
+            // (b) 110 ms post-motion stillness crispness refinement (snaps text back to peak QP).
             #[cfg(target_os = "macos")]
             if let Some((ref mut cached, at, ref mut needs_refresh)) = still_frame
                 && *needs_refresh
-                && at.elapsed() >= Duration::from_millis(250)
+                && at.elapsed() >= Duration::from_millis(110)
                 && video_encoder.as_ref().is_none_or(|v| v.in_flight() == 0)
             {
                 *needs_refresh = false;
@@ -1672,6 +1756,7 @@ fn serve_session(
                         sh,
                         enc_fps,
                         bitrate_bps,
+                        video_profile,
                         Some(video_sink.clone()),
                         Some(ltr_tracker.clone()),
                     );
@@ -1766,7 +1851,7 @@ fn serve_session(
         //   preventing 200ms CPU tile encodes and 145 Mbps raw tile bursts over Wi-Fi.
         let direct_hevc = want_video
             && hw_video_available
-            && (frame.has_native_pb() || needs_hw_scale)
+            && (frame.has_native_pb() || needs_hw_scale || cfg!(target_os = "linux"))
             && matches!(pref_codec, CodecMode::Hevc | CodecMode::Auto);
 
         let (choice, mut tiles) = if direct_hevc {
@@ -1861,6 +1946,7 @@ fn serve_session(
                     sh,
                     enc_fps,
                     bitrate_bps,
+                    video_profile,
                     Some(video_sink.clone()),
                     ltr_arg,
                 );
@@ -1881,7 +1967,7 @@ fn serve_session(
                     region_tag: frame.region_tag,
                     encoder_gen: encoder_gen.load(Ordering::Acquire),
                 };
-                match venc.submit_async(&frame, recovery, meta, &video_sink) {
+                match venc.submit_async(&mut frame, recovery, meta, &video_sink) {
                     Ok(submitted) => {
                         sent_video = true;
                         if submitted {
@@ -2036,6 +2122,23 @@ mod tests {
         assert!(matches!(drained[3], InputAction::PointerMoveAbs { x, .. } if (x - 0.5).abs() < 1e-5));
         assert!(matches!(drained[4], InputAction::PointerMoveAbs { x, .. } if (x - 0.6).abs() < 1e-5));
         assert!(matches!(drained[5], InputAction::PointerButton { pressed: false, .. }));
+    }
+
+    #[test]
+    fn negotiate_video_profile_selects_best_mutually_supported_format() {
+        use crandesk_proto::caps;
+        assert_eq!(
+            super::negotiate_video_profile(caps::HEVC | caps::HEVC_10BIT | caps::HEVC_444),
+            crate::VideoProfile::Yuv444_8
+        );
+        assert_eq!(
+            super::negotiate_video_profile(caps::HEVC | caps::HEVC_10BIT),
+            crate::VideoProfile::Yuv420_10
+        );
+        assert_eq!(
+            super::negotiate_video_profile(caps::HEVC),
+            crate::VideoProfile::Yuv420_8
+        );
     }
 
     #[test]

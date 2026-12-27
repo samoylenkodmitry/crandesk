@@ -3,14 +3,16 @@
 //! - `CGEventPost` direct mouse/scroll/keyboard injection
 //! - Independent cursor position polling via `CGEventGetLocation`
 
-use crate::{CapturedFrame, CursorBitmapData, CursorCapturer, InputInjector, ScreenCapturer};
+use crate::{
+    CapturedFrame, CursorBitmapData, CursorCapturer, InputInjector, ScreenCapturer, VideoProfile,
+};
 use block2::RcBlock;
 use crandesk_proto::message::{DisplayInfo, InputAction, Key, MouseButton, mods};
 use crandesk_proto::now_ns;
 use crandesk_proto::wire::CursorPos;
 use cranvr_mac_desktop::capture::{
     StreamConfigSpec, extract_dirty_rects, find_display as find_sc_display,
-    make_stream_configuration, start_stream,
+    make_stream_configuration_with_chroma, start_stream,
 };
 use cranvr_mac_desktop::display::{
     CGPoint, DEFAULT_BOUNDS_TTL, DisplayBoundsCache, display_bounds, display_mode, mouse_location,
@@ -21,7 +23,7 @@ use cranvr_mac_desktop::keyboard::{
 };
 pub use cranvr_mac_desktop::keyboard::reset_stuck_modifiers;
 use cranvr_vt::PixelBuffer;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
@@ -65,6 +67,7 @@ unsafe extern "C" {
     fn CVPixelBufferGetBytesPerRow(buf: *mut c_void) -> usize;
     fn CVPixelBufferGetWidth(buf: *mut c_void) -> usize;
     fn CVPixelBufferGetHeight(buf: *mut c_void) -> usize;
+    fn CVPixelBufferGetPixelFormatType(buf: *mut c_void) -> u32;
     fn CFRetain(cf: *const c_void) -> *const c_void;
 }
 
@@ -91,7 +94,7 @@ unsafe extern "C" {
 #[derive(Default)]
 struct FrameSlot {
     seq: u64,
-    buf: Option<(u64, PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, u64)>,
+    buf: Option<(u64, PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, u64, u64)>,
 }
 
 struct OutputState {
@@ -136,6 +139,7 @@ define_class!(
             } else {
                 None
             };
+            let t_capture_ns = now_ns();
             unsafe {
                 CFRetain(image);
             }
@@ -145,7 +149,7 @@ define_class!(
             let mut guard = lock.lock();
             guard.seq += 1;
             let seq = guard.seq;
-            guard.buf = Some((seq, pb, dirty, applied_gen));
+            guard.buf = Some((seq, pb, dirty, applied_gen, t_capture_ns));
             cv.notify_one();
         }
     }
@@ -175,6 +179,7 @@ pub struct MacCapturer {
     max_w: u32,
     capture_6k: bool,
     ten_bit: bool,
+    chroma_444: bool,
     cap_w: u32,
     cap_h: u32,
     stream_w: u32,
@@ -187,11 +192,11 @@ pub struct MacCapturer {
     active_region_tag: u8,
     pending_region: Option<((f32, f32, f32, f32), u8)>,
     client_viewport_px: Option<(u32, u32)>,
-    applied_sc_cfg: (u32, u32, (f32, f32, f32, f32), bool),
+    applied_sc_cfg: (u32, u32, (f32, f32, f32, f32), bool, bool, bool),
     config_applied_gen: Arc<AtomicU64>,
     config_target_gen: u64,
     reconfig_needs_idr: bool,
-    held_reconfig_frame: Option<(PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, Instant)>,
+    held_reconfig_frame: Option<(PixelBuffer, Option<Vec<(u32, u32, u32, u32)>>, u64, Instant)>,
     last_reconfig: Instant,
     stream: Retained<SCStream>,
     _output: Retained<Output>,
@@ -316,6 +321,7 @@ fn compute_capture_and_stream_sizes(
 }
 
 impl MacCapturer {
+    #[allow(clippy::too_many_arguments)]
     fn make_config(
         disp_pts_w: f64,
         disp_pts_h: f64,
@@ -325,6 +331,7 @@ impl MacCapturer {
         fps: u32,
         prefer_yuv: bool,
         ten_bit: bool,
+        chroma_444: bool,
     ) -> Retained<SCStreamConfiguration> {
         let source_rect =
             if region.2 < 0.999 || region.3 < 0.999 || region.0 > 0.001 || region.1 > 0.001 {
@@ -337,16 +344,19 @@ impl MacCapturer {
             } else {
                 None
             };
-        make_stream_configuration(StreamConfigSpec {
-            width: cap_w as usize,
-            height: cap_h as usize,
-            fps: fps.clamp(1, 240) as i32,
-            yuv: prefer_yuv,
-            ten_bit,
-            shows_cursor: false,
-            queue_depth: 3,
-            source_rect,
-        })
+        make_stream_configuration_with_chroma(
+            StreamConfigSpec {
+                width: cap_w as usize,
+                height: cap_h as usize,
+                fps: fps.clamp(1, 240) as i32,
+                yuv: prefer_yuv,
+                ten_bit,
+                shows_cursor: false,
+                queue_depth: 2,
+                source_rect,
+            },
+            chroma_444,
+        )
     }
 
     fn apply_config(&mut self) {
@@ -368,10 +378,12 @@ impl MacCapturer {
         self.reconfig_needs_idr = true;
         self.want_dirty_rects
             .store(!self.prefer_yuv, Ordering::Relaxed);
-        let (prev_cw, prev_ch, prev_reg, prev_yuv) = self.applied_sc_cfg;
+        let (prev_cw, prev_ch, prev_reg, prev_yuv, prev_10bit, prev_444) = self.applied_sc_cfg;
         let sc_changed = cw != prev_cw
             || ch != prev_ch
             || self.prefer_yuv != prev_yuv
+            || self.ten_bit != prev_10bit
+            || self.chroma_444 != prev_444
             || (self.region.0 - prev_reg.0).abs() > 0.0005
             || (self.region.1 - prev_reg.1).abs() > 0.0005
             || (self.region.2 - prev_reg.2).abs() > 0.0005
@@ -379,7 +391,7 @@ impl MacCapturer {
         if !sc_changed {
             return;
         }
-        self.applied_sc_cfg = (cw, ch, self.region, self.prefer_yuv);
+        self.applied_sc_cfg = (cw, ch, self.region, self.prefer_yuv, self.ten_bit, self.chroma_444);
         self.config_target_gen = self.config_target_gen.wrapping_add(1);
         let target_gen = self.config_target_gen;
         {
@@ -396,6 +408,7 @@ impl MacCapturer {
             self.fps,
             self.prefer_yuv,
             self.ten_bit,
+            self.chroma_444,
         );
         let applied_gen = self.config_applied_gen.clone();
         let handler = RcBlock::new(move |_err: *mut NSError| {
@@ -408,7 +421,28 @@ impl MacCapturer {
         self.last_reconfig = Instant::now();
     }
 
+    fn expected_pixel_format(&self) -> u32 {
+        if !self.prefer_yuv {
+            0x4247_5241 // BGRA
+        } else if self.chroma_444 {
+            0x3434_3466 // 444f
+        } else if self.ten_bit {
+            0x7866_3230 // xf20
+        } else {
+            0x3432_3066 // 420f
+        }
+    }
+
     pub fn new(display_id: Option<u32>, fps: u32) -> Result<Self, String> {
+        Self::new_with_profile(display_id, fps, true, VideoProfile::Yuv420_8)
+    }
+
+    pub fn new_with_profile(
+        display_id: Option<u32>,
+        fps: u32,
+        prefer_yuv: bool,
+        video_profile: VideoProfile,
+    ) -> Result<Self, String> {
         let sc_disp = find_sc_display(display_id)?
             .ok_or_else(|| "no capturable display found".to_string())?;
         let disp_id = unsafe { sc_disp.displayID() };
@@ -437,7 +471,11 @@ impl MacCapturer {
             .filter(|&v| v >= 640)
             .unwrap_or(3840);
         let capture_6k = std::env::var("CRANDESK_CAPTURE_6K").is_ok_and(|v| v == "1");
-        let ten_bit = std::env::var("CRANDESK_HEVC_10BIT").is_ok_and(|v| v == "1");
+        let (chroma_444, ten_bit) = match video_profile {
+            VideoProfile::Yuv444_8 => (true, false),
+            VideoProfile::Yuv420_10 => (false, true),
+            VideoProfile::Yuv420_8 => (false, false),
+        };
         let region = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
         let ((cap_w, cap_h), (stream_w, stream_h)) = compute_capture_and_stream_sizes(
             phys_w,
@@ -449,9 +487,8 @@ impl MacCapturer {
             region,
             None,
         );
-        let prefer_yuv = true;
         log::info!(
-            "MacCapturer display pts={}x{} phys={}x{}@{}Hz -> cap={}x{} stream={}x{} (scale={}x, 10bit={ten_bit})",
+            "MacCapturer display pts={}x{} phys={}x{}@{}Hz -> cap={}x{} stream={}x{} (scale={}x, 10bit={ten_bit}, 444={chroma_444})",
             disp_pts_w.round() as u32,
             disp_pts_h.round() as u32,
             phys_w,
@@ -481,6 +518,7 @@ impl MacCapturer {
             effective_fps,
             prefer_yuv,
             ten_bit,
+            chroma_444,
         );
 
         let slot = Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
@@ -494,7 +532,8 @@ impl MacCapturer {
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, None)
         };
-        let queue = DispatchQueue::new("dev.crandesk.capture", None);
+        let queue_attr = DispatchQueueAttr::with_qos_class(None, DispatchQoS::UserInteractive, 0);
+        let queue = DispatchQueue::new("dev.crandesk.capture", Some(&queue_attr));
         let proto = ProtocolObject::from_ref(&*output);
         unsafe {
             stream
@@ -524,6 +563,7 @@ impl MacCapturer {
             max_w,
             capture_6k,
             ten_bit,
+            chroma_444,
             cap_w,
             cap_h,
             stream_w,
@@ -536,7 +576,7 @@ impl MacCapturer {
             active_region_tag: 1,
             pending_region: None,
             client_viewport_px: None,
-            applied_sc_cfg: (cap_w, cap_h, region, prefer_yuv),
+            applied_sc_cfg: (cap_w, cap_h, region, prefer_yuv, ten_bit, chroma_444),
             config_applied_gen,
             config_target_gen: 0,
             reconfig_needs_idr: false,
@@ -573,6 +613,23 @@ impl ScreenCapturer for MacCapturer {
             return;
         }
         self.prefer_yuv = yuv;
+        self.apply_config();
+    }
+
+    fn set_video_profile(&mut self, profile: VideoProfile) {
+        let (next_444, next_10bit) = match profile {
+            VideoProfile::Yuv444_8 => (true, false),
+            VideoProfile::Yuv420_10 => (false, true),
+            VideoProfile::Yuv420_8 => (false, false),
+        };
+        if self.chroma_444 == next_444 && self.ten_bit == next_10bit {
+            return;
+        }
+        self.chroma_444 = next_444;
+        self.ten_bit = next_10bit;
+        log::info!(
+            "MacCapturer video profile -> {profile:?} (444={next_444}, 10bit={next_10bit})"
+        );
         self.apply_config();
     }
 
@@ -683,37 +740,40 @@ impl ScreenCapturer for MacCapturer {
         if guard.seq == self.last_seq {
             let _ = cv.wait_for(&mut guard, timeout);
         }
-        let (pb, dirty) = if guard.seq == self.last_seq {
+        let (pb, dirty, t_capture_ns) = if guard.seq == self.last_seq {
             drop(guard);
             // If an ambiguous-generation frame arrived right as `updateConfiguration` completed
             // on a 100% static desktop and no newer frame followed within 25 ms, release it so
             // static screens never stall after a pan/zoom.
             let applied_done =
                 self.config_applied_gen.load(Ordering::Acquire) >= self.config_target_gen;
-            let release_held = self.held_reconfig_frame.as_ref().is_some_and(|(_, _, at)| {
+            let release_held = self.held_reconfig_frame.as_ref().is_some_and(|(_, _, _, at)| {
                 (applied_done && at.elapsed() >= Duration::from_millis(25))
                     || self.last_reconfig.elapsed() >= Duration::from_millis(160)
             });
             if release_held {
-                let Some((pb, dirty, _)) = self.held_reconfig_frame.take() else {
+                let Some((pb, dirty, _t_cap, _)) = self.held_reconfig_frame.take() else {
                     return Ok(None);
                 };
-                (pb, dirty)
+                // Refresh capture timestamp on deferred static release so encode latency
+                // telemetry reflects actual encode duration rather than the reconfig hold window.
+                (pb, dirty, now_ns())
             } else {
                 return Ok(None);
             }
         } else {
-            let Some((seq, pb, dirty, frame_applied_gen)) = guard.buf.take() else {
+            let Some((seq, pb, dirty, frame_applied_gen, t_cap)) = guard.buf.take() else {
                 return Ok(None);
             };
             self.last_seq = seq;
             drop(guard);
 
             let raw = pb.raw() as *mut c_void;
-            let (w, h) = unsafe {
+            let (w, h, fmt) = unsafe {
                 (
                     CVPixelBufferGetWidth(raw) as u32,
                     CVPixelBufferGetHeight(raw) as u32,
+                    CVPixelBufferGetPixelFormatType(raw),
                 )
             };
             if w == 0 || h == 0 {
@@ -721,8 +781,8 @@ impl ScreenCapturer for MacCapturer {
             }
             // Drop stale in-flight SCStream frames still arriving from before an async
             // updateConfiguration() so VideoToolbox and client decoders never spuriously tear down
-            // and reopen for an obsolete resolution during zoom/viewport transitions.
-            if (w, h) != (self.cap_w, self.cap_h)
+            // and reopen for an obsolete resolution or pixel format during transitions.
+            if ((w, h) != (self.cap_w, self.cap_h) || fmt != self.expected_pixel_format())
                 && self.last_reconfig.elapsed() < Duration::from_millis(250)
             {
                 return Ok(None);
@@ -733,14 +793,13 @@ impl ScreenCapturer for MacCapturer {
             if frame_applied_gen < self.config_target_gen
                 && self.last_reconfig.elapsed() < Duration::from_millis(120)
             {
-                self.held_reconfig_frame = Some((pb, dirty, Instant::now()));
+                self.held_reconfig_frame = Some((pb, dirty, t_cap, Instant::now()));
                 return Ok(None);
             }
             self.held_reconfig_frame = None;
-            (pb, dirty)
+            (pb, dirty, t_cap)
         };
 
-        let t_capture_ns = now_ns();
         let raw = pb.raw() as *mut c_void;
         let (stride, w, h) = unsafe {
             (

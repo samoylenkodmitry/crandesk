@@ -9,10 +9,10 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const MAX_VIDEO_AU_LEN: usize = 16 * 1024 * 1024;
-/// Baseline proactive parity share on multi-packet non-loopback IDRs (~8%, max 32 shards).
-/// Protects large Wi-Fi keyframes from 1–20 dropped packets in 0 RTT.
-const IDR_BASE_PARITY_SHARE: f32 = 0.08;
-const IDR_BASE_PARITY_CAP: usize = 32;
+/// Baseline proactive parity share on multi-packet non-loopback IDRs (~10%, max 64 shards).
+/// Protects large 4K / 4:4:4 Wi-Fi keyframes from burst packet drops in 0 RTT.
+const IDR_BASE_PARITY_SHARE: f32 = 0.10;
+const IDR_BASE_PARITY_CAP: usize = 64;
 
 /// Selects how many RS-SIMD parity shards to attach to a video frame of `data_count` fragments.
 /// Loopback links and single-packet frames always use `0` parity (zero overhead).
@@ -649,6 +649,8 @@ mod tests {
         assert_eq!(choose_video_parity_count(loopback, 100, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 1, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 10, false, &ctrl), 0);
-        assert_eq!(choose_video_parity_count(lan, 100, true, &ctrl), 8);
+        assert_eq!(choose_video_parity_count(lan, 100, true, &ctrl), 10);
+        assert_eq!(choose_video_parity_count(lan, 600, true, &ctrl), 60);
+        assert_eq!(choose_video_parity_count(lan, 900, true, &ctrl), 64);
     }
 }

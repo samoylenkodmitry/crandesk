@@ -52,4 +52,10 @@ pub mod caps {
     pub const CURSOR: u32 = 1 << 5;
     pub const INPUT: u32 = 1 << 6;
     pub const CLIPBOARD: u32 = 1 << 7;
+    /// Peer hardware decodes and GPU-renders 10-bit HEVC Main10 (`P010` / `xf20`).
+    pub const HEVC_10BIT: u32 = 1 << 8;
+    /// Peer hardware decodes and GPU-renders 8-bit 4:4:4 HEVC Main444 (`444f` / `rext`).
+    pub const HEVC_444: u32 = 1 << 9;
+    /// Peer hardware decodes and GPU-renders 10-bit 4:4:4 HEVC Main44410 (`xf44`).
+    pub const HEVC_444_10BIT: u32 = 1 << 10;
 }

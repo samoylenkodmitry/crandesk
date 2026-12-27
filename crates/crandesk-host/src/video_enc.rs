@@ -4,16 +4,16 @@
 use crate::CapturedFrame;
 #[cfg(target_os = "macos")]
 use crate::{EncodedVideoMeta, EncodedVideoUnit, LtrTracker, RecoveryRequest};
-use crate::{VideoEncoder, VideoOutputSink};
+use crate::{VideoEncoder, VideoOutputSink, VideoProfile};
 use crandesk_proto::message::WireVideoCodec;
 #[cfg(target_os = "macos")]
 use parking_lot::Mutex;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-/// Attempts to create a hardware low-latency encoder for `codec`.
-/// When `sink` is provided, macOS `VtEncoder` delivers finished frames directly from VideoToolbox's
-/// hardware completion thread (pipelined async encode with zero main-thread blocking wait).
+/// Attempts to create a hardware low-latency encoder for `codec` and `profile`.
+/// When `sink` is provided, macOS `VtEncoder` and Linux `LavcHwEncoder` deliver finished frames
+/// asynchronously from their completion/worker thread (pipelined zero-stall encoding).
 /// Returns `None` if no hardware encoder is available on this machine (tiles mode still works).
 #[allow(clippy::too_many_arguments)]
 pub fn open_video_encoder(
@@ -24,6 +24,7 @@ pub fn open_video_encoder(
     height: u32,
     fps: u32,
     bitrate_bps: u64,
+    profile: VideoProfile,
     sink: Option<VideoOutputSink>,
     #[cfg(target_os = "macos")] ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
     #[cfg(not(target_os = "macos"))] _ltr_tracker: Option<()>,
@@ -37,25 +38,45 @@ pub fn open_video_encoder(
             height,
             fps,
             bitrate_bps,
+            profile,
             sink,
             ltr_tracker,
         ) {
             Ok(e) => {
                 log::info!(
-                    "VideoToolbox {codec:?} encoder opened ({width}x{height}@{fps}, ltr={})",
+                    "VideoToolbox {codec:?} {profile:?} encoder opened ({width}x{height}@{fps}, ltr={})",
                     e.ltr_enabled()
                 );
                 Some(Box::new(e) as Box<dyn VideoEncoder>)
             }
             Err(err) => {
-                log::warn!("VideoToolbox {codec:?} encoder unavailable: {err}");
+                log::warn!("VideoToolbox {codec:?} {profile:?} encoder unavailable: {err}");
                 None
             }
         };
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = sink;
+        if std::env::var("CRANDESK_FORCE_FFMPEG_CLI").ok().as_deref() != Some("1") {
+            match crate::lavc_enc::LavcHwEncoder::open(
+                codec,
+                in_width,
+                in_height,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                profile,
+                sink.clone(),
+            ) {
+                Ok(e) => return Some(Box::new(e) as Box<dyn VideoEncoder>),
+                Err(err) => {
+                    log::info!(
+                        "In-process Linux HW encoder unavailable ({err}); falling back to ffmpeg CLI"
+                    );
+                }
+            }
+        }
         return match linux_ffmpeg::FfmpegHwEncoder::open(
             codec,
             in_width,
@@ -74,7 +95,17 @@ pub fn open_video_encoder(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (codec, in_width, in_height, width, height, fps, bitrate_bps, sink);
+        let _ = (
+            codec,
+            in_width,
+            in_height,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            profile,
+            sink,
+        );
         None
     }
 }
@@ -83,11 +114,15 @@ pub fn open_video_encoder(
 mod macos_vt {
     use super::*;
     use crandesk_proto::now_ns;
-    use cranvr_vt::adaptive_qp::{AdaptiveQp, DEFAULT_MAX_QP};
+    use cranvr_vt::adaptive_qp::AdaptiveQp;
     use cranvr_vt::{
         BitDepth, ChromaLocation, EncodeOptions, EncodedFrame, Encoder, EncoderConfig, PixelBuffer,
         Scaler,
     };
+
+    /// Desktop text quantizer cap: crisp 4:4:4 chroma fidelity while keeping Wi-Fi keyframe
+    /// bursts compact (~260 KB vs ~950 KB at QP 16) for zero dropped frames.
+    const DEFAULT_CRANDESK_MAX_QP: u8 = 18;
     use parking_lot::Mutex;
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -127,7 +162,7 @@ mod macos_vt {
         fps: u32,
         bitrate_bps: u64,
         max_qp_value: Option<u8>,
-        ten_bit: bool,
+        bit_depth: BitDepth,
         strict_rate: bool,
         enc: Encoder,
         scaler: Option<Scaler>,
@@ -140,13 +175,14 @@ mod macos_vt {
         next_submit_id: u64,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_session(
         width: u32,
         height: u32,
         fps: u32,
         bitrate_bps: u64,
         max_qp: Option<u8>,
-        ten_bit: bool,
+        bit_depth: BitDepth,
         strict_rate: bool,
         shared: Arc<CallbackShared>,
     ) -> Result<Encoder, String> {
@@ -154,7 +190,7 @@ mod macos_vt {
             width: width.max(16),
             height: height.max(16),
             fps: fps.clamp(1, 240) as f32,
-            bitrate_bps: bitrate_bps.clamp(500_000, 120_000_000),
+            bitrate_bps: bitrate_bps.clamp(500_000, 160_000_000),
             full_range: true,
             strict_rate,
             // Pure on-demand IDR: zero periodic 2 s bitrate/latency spikes.
@@ -163,11 +199,7 @@ mod macos_vt {
             max_qp,
             real_time: true,
             chroma_location: ChromaLocation::Left,
-            bit_depth: if ten_bit {
-                BitDepth::Ten
-            } else {
-                BitDepth::Eight
-            },
+            bit_depth,
         };
         Encoder::with_ltr_output(&cfg, move |encoded| {
             shared
@@ -214,16 +246,18 @@ mod macos_vt {
             self.enc.ltr_enabled()
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn open(
             codec: WireVideoCodec,
             width: u32,
             height: u32,
             fps: u32,
             bitrate_bps: u64,
+            profile: VideoProfile,
             sink: Option<VideoOutputSink>,
             ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
         ) -> Result<Self, String> {
-            // `cranvr-vt` encodes HEVC Main/Main10 with VideoToolbox low-latency tuning.
+            // `cranvr-vt` encodes HEVC Main / Main10 / Main444 with VideoToolbox low-latency tuning.
             if codec != WireVideoCodec::Hevc {
                 return Err("macOS cranvr-vt encoder is HEVC-only".into());
             }
@@ -236,12 +270,15 @@ mod macos_vt {
             {
                 Some(0) => None,
                 Some(v) => Some(v.clamp(10, 42)),
-                None => Some(DEFAULT_MAX_QP),
+                None => Some(DEFAULT_CRANDESK_MAX_QP),
             };
-            let ten_bit = std::env::var("CRANDESK_HEVC_10BIT").is_ok_and(|v| v == "1");
-            // Default `strict_rate = false`: benchmarked 6.2 ms faster at 4K (10.5 vs 16.7 ms) and
-            // 1.6 ms faster at 1080p (3.0 vs 4.6 ms) on Apple Silicon. Opt-in via
-            // `CRANDESK_VT_STRICT_RATE=1` to enable hardware LTR on lossy links.
+            let bit_depth = match profile {
+                VideoProfile::Yuv444_8 => BitDepth::Eight444,
+                VideoProfile::Yuv420_10 => BitDepth::Ten,
+                VideoProfile::Yuv420_8 => BitDepth::Eight,
+            };
+            // Default `strict_rate = false`: benchmarked faster and lower p95 tail latency at 4K
+            // on Apple Silicon. Opt-in via `CRANDESK_VT_STRICT_RATE=1` to enable hardware LTR.
             let strict_rate = std::env::var("CRANDESK_VT_STRICT_RATE").is_ok_and(|v| v == "1");
             let (sync_tx, sync_rx) = if sink.is_none() {
                 let (tx, rx) = mpsc::channel();
@@ -261,7 +298,7 @@ mod macos_vt {
                 fps,
                 bitrate_bps,
                 max_qp_value,
-                ten_bit,
+                bit_depth,
                 strict_rate,
                 shared.clone(),
             )?;
@@ -272,7 +309,7 @@ mod macos_vt {
                 fps,
                 bitrate_bps,
                 max_qp_value,
-                ten_bit,
+                bit_depth,
                 strict_rate,
                 enc,
                 scaler: None,
@@ -302,7 +339,7 @@ mod macos_vt {
                 self.fps,
                 self.bitrate_bps,
                 next_qp,
-                self.ten_bit,
+                self.bit_depth,
                 self.strict_rate,
                 self.shared.clone(),
             ) {
@@ -400,7 +437,7 @@ mod macos_vt {
 
         fn submit_async(
             &mut self,
-            frame: &CapturedFrame,
+            frame: &mut CapturedFrame,
             recovery: RecoveryRequest,
             meta: EncodedVideoMeta,
             _sink: &VideoOutputSink,

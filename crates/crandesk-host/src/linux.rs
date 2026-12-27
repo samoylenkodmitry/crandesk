@@ -12,9 +12,39 @@ use crate::{CapturedFrame, CursorBitmapData, CursorCapturer, InputInjector, Scre
 use crandesk_proto::message::{DisplayInfo, InputAction, Key, MouseButton, mods};
 use crandesk_proto::now_ns;
 use crandesk_proto::wire::CursorPos;
+use parking_lot::Mutex;
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn pixel_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(4)))
+}
+
+/// Borrows a pre-allocated pixel buffer of exact length `len` from the Linux frame pool,
+/// avoiding per-frame 50 MB `mmap`/`munmap` page-fault and TLB-shootdown stalls on X11 hosts.
+pub(crate) fn take_pixel_buffer(len: usize) -> Vec<u8> {
+    let mut pool = pixel_pool().lock();
+    if let Some(pos) = pool.iter().position(|v| v.capacity() >= len) {
+        let mut buf = pool.swap_remove(pos);
+        buf.resize(len, 0);
+        return buf;
+    }
+    vec![0u8; len]
+}
+
+/// Returns a finished frame buffer to the Linux frame pool (capped at 4 reusable buffers).
+pub(crate) fn recycle_pixel_buffer(buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    let mut pool = pixel_pool().lock();
+    if pool.len() < 4 {
+        pool.push(buf);
+    }
+}
 
 type Display = c_void;
 type Window = c_ulong;
@@ -242,6 +272,8 @@ pub struct X11Capturer {
     client_viewport_px: Option<(u32, u32)>,
     image: *mut XImage,
     shm: Box<XShmSegmentInfo>,
+    shadow: Vec<u8>,
+    shadow_valid: bool,
     damage: Damage,
     has_damage: bool,
     first_frame: bool,
@@ -366,6 +398,8 @@ impl X11Capturer {
                 client_viewport_px: None,
                 image,
                 shm,
+                shadow: Vec::new(),
+                shadow_valid: false,
                 damage,
                 has_damage,
                 first_frame: true,
@@ -483,6 +517,7 @@ impl ScreenCapturer for X11Capturer {
         }
         self.crop_x = nx;
         self.crop_y = ny;
+        self.shadow_valid = false;
         let (sw, sh) =
             crate::compute_linux_stream_size(self.crop_w, self.crop_h, self.client_viewport_px);
         self.stream_w = sw;
@@ -562,26 +597,105 @@ impl ScreenCapturer for X11Capturer {
 
         let t_capture_ns = now_ns();
         unsafe {
-            if XShmGetImage(
-                self.dpy,
-                self.root,
-                self.image,
-                self.crop_x as c_int,
-                self.crop_y as c_int,
-                !0,
-            ) == 0
+            let full_stride = (*self.image).bytes_per_line as usize;
+            let len = full_stride * self.crop_h as usize;
+            let bpp = (*self.image).bits_per_pixel;
+            let partial_bbox = if self.shadow_valid
+                && bpp == 32
+                && full_stride == self.crop_w as usize * 4
+                && self.shadow.len() == len
+                && let Some(ref rects) = damage_rects
+                && !rects.is_empty()
             {
-                return Err("XShmGetImage failed".into());
+                let mut bx0 = self.crop_w;
+                let mut by0 = self.crop_h;
+                let mut bx1 = 0u32;
+                let mut by1 = 0u32;
+                for &(rx, ry, rw, rh) in rects {
+                    let x0 = rx.min(self.crop_w);
+                    let y0 = ry.min(self.crop_h);
+                    let x1 = rx.saturating_add(rw).min(self.crop_w);
+                    let y1 = ry.saturating_add(rh).min(self.crop_h);
+                    if x1 > x0 && y1 > y0 {
+                        bx0 = bx0.min(x0);
+                        by0 = by0.min(y0);
+                        bx1 = bx1.max(x1);
+                        by1 = by1.max(y1);
+                    }
+                }
+                if bx1 > bx0 && by1 > by0 {
+                    let bw = bx1 - bx0;
+                    let bh = by1 - by0;
+                    let crop_area = self.crop_w as u64 * self.crop_h as u64;
+                    if (bw as u64 * bh as u64) * 10 <= crop_area * 7 {
+                        Some((bx0, by0, bw, bh))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((bx, by, bw, bh)) = partial_bbox {
+                // Capture only the dirty bounding box over XShm (up to 55x faster than reading
+                // back a full 5760x2160 multi-monitor root framebuffer over PCIe).
+                let sub_stride = bw as usize * 4;
+                (*self.image).width = bw as c_int;
+                (*self.image).height = bh as c_int;
+                (*self.image).bytes_per_line = sub_stride as c_int;
+                let ok = XShmGetImage(
+                    self.dpy,
+                    self.root,
+                    self.image,
+                    (self.crop_x + bx) as c_int,
+                    (self.crop_y + by) as c_int,
+                    !0,
+                );
+                (*self.image).width = self.crop_w as c_int;
+                (*self.image).height = self.crop_h as c_int;
+                (*self.image).bytes_per_line = full_stride as c_int;
+                if ok == 0 {
+                    return Err("XShmGetImage (partial) failed".into());
+                }
+                let src = std::slice::from_raw_parts((*self.image).data as *const u8, sub_stride * bh as usize);
+                let bx_off = bx as usize * 4;
+                for row in 0..bh as usize {
+                    let dst_off = (by as usize + row) * full_stride + bx_off;
+                    let src_off = row * sub_stride;
+                    self.shadow[dst_off..dst_off + sub_stride]
+                        .copy_from_slice(&src[src_off..src_off + sub_stride]);
+                }
+            } else {
+                if XShmGetImage(
+                    self.dpy,
+                    self.root,
+                    self.image,
+                    self.crop_x as c_int,
+                    self.crop_y as c_int,
+                    !0,
+                ) == 0
+                {
+                    return Err("XShmGetImage failed".into());
+                }
+                if self.shadow.len() != len {
+                    self.shadow.resize(len, 0);
+                }
+                self.shadow
+                    .copy_from_slice(std::slice::from_raw_parts((*self.image).data as *const u8, len));
+                self.shadow_valid = true;
             }
-            let stride = (*self.image).bytes_per_line as usize;
-            let len = stride * self.crop_h as usize;
-            let pixels = std::slice::from_raw_parts((*self.image).data as *const u8, len).to_vec();
+
+            let mut pixels = take_pixel_buffer(len);
+            pixels.copy_from_slice(&self.shadow);
             Ok(Some(CapturedFrame {
                 width: self.crop_w,
                 height: self.crop_h,
                 target_width: self.stream_w,
                 target_height: self.stream_h,
-                stride,
+                stride: full_stride,
                 is_bgra: true,
                 pixels,
                 pre_encoded: None,
