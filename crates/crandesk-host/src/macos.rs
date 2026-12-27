@@ -320,6 +320,12 @@ fn compute_capture_and_stream_sizes(
     ((cap_w, cap_h), (stream_w, stream_h))
 }
 
+/// `SCStream` IOSurface pool capacity (not frame latency — `Output::did_output` always overwrites
+/// the single-slot mailbox with the newest frame). Must cover 1 retained `still_frame` + up to 2
+/// in-flight VideoToolbox frames + 1 unread capture slot + 1 free ScreenCaptureKit capture buffer;
+/// values below 4 starve ScreenCaptureKit's buffer pool and freeze capture after the first 1–2 frames.
+const SCSTREAM_QUEUE_DEPTH: isize = 5;
+
 impl MacCapturer {
     #[allow(clippy::too_many_arguments)]
     fn make_config(
@@ -352,7 +358,10 @@ impl MacCapturer {
                 yuv: prefer_yuv,
                 ten_bit,
                 shows_cursor: false,
-                queue_depth: 2,
+                // Pool capacity (not frame latency — `Output::did_output` always overwrites the
+                // single-slot mailbox with the newest frame). Must cover 1 `still_frame` + up to
+                // 2 VideoToolbox in-flight frames + 1 unread slot + 1 free SCStream capture buffer.
+                queue_depth: SCSTREAM_QUEUE_DEPTH,
                 source_rect,
             },
             chroma_444,
@@ -1514,6 +1523,12 @@ mod tests {
         );
         assert_eq!(cap_6k, (6400, 3600));
         assert_eq!(stream_6k, (3840, 2160));
+    }
+
+    #[test]
+    fn scstream_queue_depth_covers_still_frame_vt_inflight_and_capture_slot() {
+        // 1 retained still_frame + 2 VideoToolbox in-flight + 1 unread mailbox slot + 1 free capture buffer.
+        assert!(super::SCSTREAM_QUEUE_DEPTH >= 5);
     }
 
     #[test]
