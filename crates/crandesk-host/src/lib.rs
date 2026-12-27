@@ -10,9 +10,23 @@ pub mod android;
 #[cfg(target_os = "ios")]
 pub mod ios;
 #[cfg(target_os = "linux")]
+pub mod lavc_enc;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+/// Negotiated hardware video chroma/bit-depth profile for a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoProfile {
+    /// 8-bit 4:2:0 (`HEVC Main` / `H.264 High`): universal baseline compatibility.
+    #[default]
+    Yuv420_8,
+    /// 10-bit 4:2:0 (`HEVC Main10` / `P010` / `xf20`): 4x precision, eliminates banding.
+    Yuv420_10,
+    /// 8-bit 4:4:4 (`HEVC Main444` / `444f` / `rext`): full-resolution chroma for crisp colored text.
+    Yuv444_8,
+}
 
 use crandesk_proto::message::{DisplayInfo, InputAction, Key, WireVideoCodec, mods};
 use crandesk_proto::wire::CursorPos;
@@ -83,23 +97,27 @@ impl CapturedFrame {
             && let Some(ref pb) = self.native_pb
         {
             const K_420F: u32 = 0x3432_3066;
+            const K_444F: u32 = 0x3434_3466;
             #[link(name = "CoreVideo", kind = "framework")]
             unsafe extern "C" {
                 fn CVPixelBufferGetPixelFormatType(buf: *mut std::ffi::c_void) -> u32;
             }
             let fmt = unsafe { CVPixelBufferGetPixelFormatType(pb.raw() as *mut std::ffi::c_void) };
-            if fmt == K_420F {
+            if fmt == K_420F || fmt == K_444F {
+                let is_444 = fmt == K_444F;
                 let (w, h) = (self.width as usize, self.height as usize);
                 if let Some(bgra) = pb.with_planes(|y_plane, y_stride, uv_plane, uv_stride| {
                     let mut out = vec![0u8; w * h * 4];
                     for row in 0..h {
                         let yr = &y_plane[row * y_stride..];
-                        let uvr = &uv_plane[(row / 2) * uv_stride..];
+                        let uv_row = if is_444 { row } else { row / 2 };
+                        let uvr = &uv_plane[uv_row * uv_stride..];
                         let dst = &mut out[row * w * 4..(row + 1) * w * 4];
                         for col in 0..w {
                             let y = yr[col] as i32;
-                            let cb = uvr[col & !1] as i32 - 128;
-                            let cr = uvr[(col & !1) + 1] as i32 - 128;
+                            let uv_idx = if is_444 { col * 2 } else { col & !1 };
+                            let cb = uvr[uv_idx] as i32 - 128;
+                            let cr = uvr[uv_idx + 1] as i32 - 128;
                             // Full-range BT.709 integer approximation.
                             let r = (y + ((403 * cr) >> 8)).clamp(0, 255) as u8;
                             let g = (y - ((48 * cb + 120 * cr) >> 8)).clamp(0, 255) as u8;
@@ -181,6 +199,8 @@ pub trait ScreenCapturer: Send {
     fn displays(&self) -> Vec<DisplayInfo>;
     fn select_display(&mut self, index: u8) -> Result<(), String>;
     fn set_prefer_yuv(&mut self, _yuv: bool) {}
+    /// Selects the preferred hardware video chroma/bit-depth profile for zero-copy capture.
+    fn set_video_profile(&mut self, _profile: VideoProfile) {}
     /// Crops capture & encoding to a normalized region `[0.0, 1.0]` in full-display space.
     fn set_region(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
     /// Crops capture & encoding to a normalized region and stamps resulting frames with `tag`
@@ -229,7 +249,7 @@ pub trait VideoEncoder: Send {
     /// backpressure (encoder already busy), or `Err` on fatal encoder error.
     fn submit_async(
         &mut self,
-        frame: &CapturedFrame,
+        frame: &mut CapturedFrame,
         recovery: RecoveryRequest,
         meta: EncodedVideoMeta,
         sink: &VideoOutputSink,
@@ -253,6 +273,10 @@ pub trait VideoEncoder: Send {
     fn in_flight(&self) -> usize {
         0
     }
+    /// Waits up to `timeout` until the encoder worker is idle so poll-based capturers (Linux X11
+    /// `XShmGetImage`) capture fresh pixels right when the encoder is ready rather than queuing
+    /// stale frames in a mailbox or contending on PCIe/GPU bandwidth.
+    fn wait_idle(&self, _timeout: Duration) {}
 }
 
 /// Creates the best native capturer, cursor tracker, and input injector for this OS.
@@ -261,6 +285,20 @@ pub fn open_native_backend(
     width: u32,
     height: u32,
     fps: u32,
+) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>, Box<dyn CursorCapturer>), String> {
+    open_native_backend_with_profile(synthetic, width, height, fps, true, VideoProfile::Yuv420_8)
+}
+
+/// Creates the best native capturer, cursor tracker, and input injector pre-configured for the
+/// negotiated `prefer_yuv` and `video_profile` (avoiding an extra async stream reconfiguration
+/// round-trip at session startup on macOS ScreenCaptureKit).
+pub fn open_native_backend_with_profile(
+    synthetic: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    prefer_yuv: bool,
+    video_profile: VideoProfile,
 ) -> Result<(Box<dyn ScreenCapturer>, Box<dyn InputInjector>, Box<dyn CursorCapturer>), String> {
     if synthetic {
         let cap = synthetic::SyntheticCapturer::new(width, height, fps);
@@ -274,13 +312,16 @@ pub fn open_native_backend(
 
     #[cfg(target_os = "macos")]
     {
-        let cap = macos::MacCapturer::new(None, fps)?;
+        let cap = macos::MacCapturer::new_with_profile(None, fps, prefer_yuv, video_profile)?;
         return Ok((
             Box::new(cap),
             Box::new(macos::MacInput::new()),
             Box::new(macos::MacCursor::new()),
         ));
     }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = (prefer_yuv, video_profile);
 
     #[cfg(target_os = "linux")]
     {

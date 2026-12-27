@@ -58,8 +58,10 @@ impl FrameBuffer {
         }
         for (src, dst) in self
             .pixels
-            .chunks_exact(4)
-            .zip(out.chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
         {
             dst[0] = src[2];
             dst[1] = src[1];
@@ -176,8 +178,8 @@ impl TileEncoder {
                         let y = (py + row) as usize;
                         let src_off = y * stride + px as usize * 4;
                         let dst_off = y * packed_stride + px as usize * 4;
-                        if &pixels[src_off..src_off + row_bytes]
-                            != &self.prev[dst_off..dst_off + row_bytes]
+                        if pixels[src_off..src_off + row_bytes]
+                            != self.prev[dst_off..dst_off + row_bytes]
                         {
                             changed = true;
                             break;
@@ -463,7 +465,12 @@ impl TileDecoder {
             let src_row = &raw[src_off..src_off + row_bytes];
             let dst_row = &mut dst_rgba.pixels[dst_off..dst_off + row_bytes];
             if is_bgra {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -471,7 +478,7 @@ impl TileDecoder {
                 }
             } else {
                 dst_row.copy_from_slice(src_row);
-                for d in dst_row.chunks_exact_mut(4) {
+                for d in dst_row.as_chunks_mut::<4>().0 {
                     d[3] = 255;
                 }
             }

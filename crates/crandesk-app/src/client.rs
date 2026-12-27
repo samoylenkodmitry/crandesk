@@ -227,6 +227,19 @@ impl DecodeDropTracker {
     }
 }
 
+/// Elevates the current thread to Apple `QOS_CLASS_USER_INTERACTIVE` so UDP receive and
+/// hardware video decode threads run on performance cores ahead of background tasks.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn elevate_realtime_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 /// Live connection handle owned by the app or benchmark harness.
 pub struct ViewerSession {
     pub shared: Arc<Mutex<ViewerShared>>,
@@ -274,10 +287,17 @@ impl ViewerSession {
         }
 
         let client_nonce = cranvr_proto::identity::random_bytes().map_err(|e| e.to_string())?;
+        let client_video_caps = crate::video_dec::detect_client_video_caps();
         sess.ctrl_tx
             .send(&ControlMsg::ClientHello {
                 client_name: client_name.to_owned(),
-                caps: caps::VIEWER | caps::TILES | caps::H264 | caps::HEVC | caps::CURSOR | caps::INPUT,
+                caps: caps::VIEWER
+                    | caps::TILES
+                    | caps::H264
+                    | caps::HEVC
+                    | caps::CURSOR
+                    | caps::INPUT
+                    | client_video_caps,
                 candidates: local_candidates(DEFAULT_PORT),
                 preferred_codec,
                 max_fps,
@@ -409,6 +429,8 @@ impl ViewerSession {
         thread::Builder::new()
             .name("crandesk-client-vdec".into())
             .spawn(move || {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                elevate_realtime_qos();
                 let mut vdec = crate::video_dec::LowLatencyDecoder::new();
                 let mut pbuf = PacketBuf::new();
                 let mut last_fb = Instant::now();
@@ -640,6 +662,8 @@ impl ViewerSession {
         thread::Builder::new()
             .name("crandesk-client-udp".into())
             .spawn(move || {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                elevate_realtime_qos();
                 let mut buf = [0u8; 2048];
                 let mut pbuf = PacketBuf::new();
                 let mut asm = TilePacketAssembler::new();
