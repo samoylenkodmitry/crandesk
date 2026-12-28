@@ -441,6 +441,10 @@ impl FecVideoReassembler {
     /// 4:4:4 Wi-Fi IDR that is actively streaming shards every millisecond is NEVER discarded
     /// mid-reception before its trailing packets and RS-SIMD parity shards arrive.
     pub fn prune_expired_detailed(&mut self, max_age: Duration) -> PruneStats {
+        self.prune_expired_detailed_at(max_age, Instant::now())
+    }
+
+    fn prune_expired_detailed_at(&mut self, max_age: Duration, now: Instant) -> PruneStats {
         let mut stats = PruneStats::default();
         self.partials.retain(|_, p| {
             let max_total = if p.is_key {
@@ -448,7 +452,8 @@ impl FecVideoReassembler {
             } else {
                 max_age.saturating_mul(3)
             };
-            let keep = p.last_activity.elapsed() < max_age && p.created.elapsed() < max_total;
+            let keep = now.saturating_duration_since(p.last_activity) < max_age
+                && now.saturating_duration_since(p.created) < max_total;
             if !keep {
                 stats.frames += 1;
                 stats.missing_packets += (p.data_count as usize)
@@ -782,15 +787,22 @@ mod tests {
         let au: Vec<u8> = (0..(12 * shard_len)).map(|i| ((i * 5) & 0xff) as u8).collect();
         let packets = make_packets(&mut enc_fec, 7, &au, shard_len, 2);
 
-        // Push first half, wait 25ms, push another shard so `last_activity` refreshes while
-        // `created` exceeds a 30ms idle window: prune_expired(30ms) MUST NOT murder the live IDR!
+        // Push first half, then advance virtual time 200 ms past `created` while `last_activity`
+        // was refreshed at +180 ms: prune_expired(150ms) MUST NOT murder the live IDR!
         for (hdr, payload) in &packets[..6] {
             assert!(asm.push(hdr, payload).is_none());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let t0 = asm.partials.get(&7).unwrap().created;
         assert!(asm.push(&packets[6].0, &packets[6].1).is_none());
-        std::thread::sleep(Duration::from_millis(15));
-        assert_eq!(asm.prune_expired_detailed(Duration::from_millis(30)).frames, 0);
+        asm.partials.get_mut(&7).unwrap().last_activity = t0 + Duration::from_millis(180);
+        assert_eq!(
+            asm.prune_expired_detailed_at(
+                Duration::from_millis(150),
+                t0 + Duration::from_millis(200),
+            )
+            .frames,
+            0
+        );
         assert_eq!(asm.pending_len(), 1);
 
         // Remaining shards arrive and complete the IDR cleanly.
@@ -805,8 +817,11 @@ mod tests {
         // Conversely, a stalled IDR with zero new shards expires once silent >= max_age.
         let packets2 = make_packets(&mut enc_fec, 8, &au, shard_len, 2);
         assert!(asm.push(&packets2[0].0, &packets2[0].1).is_none());
-        std::thread::sleep(Duration::from_millis(35));
-        let exp = asm.prune_expired_detailed(Duration::from_millis(30));
+        let t1 = asm.partials.get(&8).unwrap().created;
+        let exp = asm.prune_expired_detailed_at(
+            Duration::from_millis(150),
+            t1 + Duration::from_millis(180),
+        );
         assert_eq!(exp.frames, 1);
         assert_eq!(exp.missing_packets, 11);
     }
