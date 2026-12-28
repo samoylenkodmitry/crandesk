@@ -425,13 +425,53 @@ fn classify_iface(name: &str, ip: IpAddr) -> PathKind {
     by_ip
 }
 
-/// Broadcasts a discovery query on UDP IPv4 broadcast + subnet broadcasts and collects replies.
+/// Returns unicast `/24` LAN probe targets (`1..=254`, excluding self) for up to 2 local RFC1918
+/// LAN/Wi-Fi interfaces so discovery still finds peers instantly when Wi-Fi routers drop or
+/// throttle L2 UDP broadcasts (common on 5 GHz bands) or a peer roams to a new DHCP IP.
+#[cfg(feature = "std")]
+fn lan_unicast_sweep_targets(local: &[CandidateAddr], port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::{SocketAddr, SocketAddrV4};
+
+    let mut prefixes: Vec<([u8; 3], u8)> = Vec::new();
+    for c in local {
+        if let IpAddr::V4(v4) = c.ip
+            && matches!(c.kind, PathKind::Lan | PathKind::Wifi)
+            && v4.is_private()
+        {
+            let o = v4.octets();
+            let prefix = [o[0], o[1], o[2]];
+            if !prefixes.iter().any(|(p, _)| *p == prefix) {
+                prefixes.push((prefix, o[3]));
+                if prefixes.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(prefixes.len() * 253);
+    for (p, own) in prefixes {
+        for last in 1u8..=254 {
+            if last == own {
+                continue;
+            }
+            out.push(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(p[0], p[1], p[2], last),
+                port,
+            )));
+        }
+    }
+    out
+}
+
+/// Broadcasts a discovery query on UDP IPv4 broadcast + subnet broadcasts AND runs a lightweight
+/// paced unicast `/24` sweep (~3.8 KB total) so discovery works reliably even when Wi-Fi routers
+/// filter L2 broadcasts or a peer roams across bands to a new DHCP address.
 #[cfg(feature = "std")]
 pub fn discover_lan(port: u16, timeout: std::time::Duration) -> Vec<(std::net::SocketAddr, Answer)> {
     use socket2::{Domain, Protocol, Socket, Type};
     use std::collections::HashMap;
     use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     let nonce = crate::now_ns();
     let query = Query::new(nonce).encode();
@@ -444,32 +484,53 @@ pub fn discover_lan(port: u16, timeout: std::time::Duration) -> Vec<(std::net::S
     let _ = sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
     let udp: UdpSocket = sock.into();
 
-    let mut targets = vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port))];
-    for c in local_candidates(port) {
+    let local = local_candidates(port);
+    let mut bcast_targets = vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port))];
+    for c in &local {
         if let IpAddr::V4(v4) = c.ip {
             let o = v4.octets();
             if c.kind == PathKind::Lan || c.kind == PathKind::Wifi {
-                targets.push(SocketAddr::V4(SocketAddrV4::new(
+                bcast_targets.push(SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::new(o[0], o[1], o[2], 255),
                     port,
                 )));
             }
         }
     }
-    for t in &targets {
+    let sweep_targets = lan_unicast_sweep_targets(&local, port);
+    for t in &bcast_targets {
         let _ = udp.send_to(&query, t);
     }
 
     let mut found: HashMap<[u8; FINGERPRINT_LEN], (SocketAddr, Answer)> = HashMap::new();
-    let deadline = Instant::now() + timeout;
-    let mut last_send = Instant::now();
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_bcast = Instant::now();
+    let mut sweep_idx = 0usize;
+    let mut sweep_pass = 0u8;
+    let mut last_sweep_batch = Instant::now() - Duration::from_millis(10);
     let mut buf = [0u8; 512];
     while Instant::now() < deadline {
-        if last_send.elapsed() >= std::time::Duration::from_millis(200) {
-            for t in &targets {
+        if last_bcast.elapsed() >= Duration::from_millis(220) {
+            for t in &bcast_targets {
                 let _ = udp.send_to(&query, t);
             }
-            last_send = Instant::now();
+            last_bcast = Instant::now();
+        }
+        // Paced unicast `/24` sweep: 32 x 15-byte probes every 4 ms (~32 ms per pass),
+        // with one retry pass at 400 ms to wake sleeping Wi-Fi peers.
+        if !sweep_targets.is_empty() && last_sweep_batch.elapsed() >= Duration::from_millis(4) {
+            if sweep_idx < sweep_targets.len() {
+                let end = (sweep_idx + 32).min(sweep_targets.len());
+                for t in &sweep_targets[sweep_idx..end] {
+                    let _ = udp.send_to(&query, t);
+                }
+                sweep_idx = end;
+                last_sweep_batch = Instant::now();
+            } else if sweep_pass == 0 && started.elapsed() >= Duration::from_millis(400) {
+                sweep_pass = 1;
+                sweep_idx = 0;
+            }
         }
         match udp.recv_from(&mut buf) {
             Ok((n, src)) => {
@@ -490,9 +551,11 @@ pub fn discover_lan(port: u16, timeout: std::time::Duration) -> Vec<(std::net::S
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(4));
             }
-            Err(_) => break,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(4));
+            }
         }
     }
     found.into_values().collect()
@@ -746,5 +809,38 @@ mod tests {
         let (_src, ans) = found.expect("probe_direct must succeed on retry");
         assert_eq!(ans.name, "sleepy-peer");
         assert_eq!(ans.fingerprint, [7u8; FINGERPRINT_LEN]);
+    }
+
+    #[test]
+    fn lan_unicast_sweep_targets_only_private_lan_prefixes_and_excludes_self() {
+        let local = vec![
+            CandidateAddr {
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                port: 9970,
+                kind: PathKind::Lan,
+            },
+            CandidateAddr {
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 20)),
+                port: 9970,
+                kind: PathKind::Tailscale,
+            },
+            CandidateAddr {
+                ip: IpAddr::V4(Ipv4Addr::new(169, 254, 12, 34)),
+                port: 9970,
+                kind: PathKind::Thunderbolt,
+            },
+            CandidateAddr {
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
+                port: 9970,
+                kind: PathKind::Lan,
+            },
+        ];
+        let targets = lan_unicast_sweep_targets(&local, 9970);
+        assert_eq!(targets.len(), 253);
+        assert!(targets.contains(&std::net::SocketAddr::from(([192, 168, 1, 25], 9970))));
+        assert!(!targets.contains(&std::net::SocketAddr::from(([192, 168, 1, 10], 9970))));
+        assert!(!targets.iter().any(|t| matches!(t.ip(), IpAddr::V4(v) if v.octets()[0] == 100)));
+        assert!(!targets.iter().any(|t| matches!(t.ip(), IpAddr::V4(v) if v.octets()[0] == 169)));
+        assert!(!targets.iter().any(|t| matches!(t.ip(), IpAddr::V4(v) if v.octets()[0] == 198)));
     }
 }

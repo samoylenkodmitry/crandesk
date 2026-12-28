@@ -93,22 +93,29 @@ impl KnownPeersStore {
         if fingerprint_hex.is_empty() {
             return;
         }
-        let mut merged: Vec<SocketAddr> = self
-            .peers
-            .get(fingerprint_hex)
-            .map(|p| {
-                p.endpoints
-                    .iter()
-                    .filter_map(|s| s.parse::<SocketAddr>().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Put freshly verified endpoints first so a peer that roams to a new DHCP IP on the same
+        // LAN immediately supersedes its stale old IP under the stable PathKind priority sort.
+        let mut merged: Vec<SocketAddr> = Vec::new();
         for &ep in new_endpoints {
             if ep.ip().is_loopback() || ep.ip().is_unspecified() {
                 continue;
             }
             if !merged.contains(&ep) {
                 merged.push(ep);
+            }
+        }
+        if let Some(prev) = self.peers.get(fingerprint_hex) {
+            for ep in prev
+                .endpoints
+                .iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok())
+            {
+                if ep.ip().is_loopback() || ep.ip().is_unspecified() {
+                    continue;
+                }
+                if !merged.contains(&ep) {
+                    merged.push(ep);
+                }
             }
         }
         if merged.is_empty() {
@@ -480,6 +487,12 @@ mod tests {
         let cands = reloaded.candidate_endpoints();
         // Loopback excluded; LAN prioritized before Tailscale.
         assert_eq!(cands, vec![lan, ts]);
+
+        // When the peer roams to a new DHCP LAN IP, the fresh IP moves ahead of the old LAN IP.
+        let lan_new = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)), 9970);
+        store.record("0f8c392887bb9a11", "host-a", &[lan_new]);
+        let reloaded2 = KnownPeersStore::load(&dir);
+        assert_eq!(reloaded2.candidate_endpoints(), vec![lan_new, lan, ts]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
