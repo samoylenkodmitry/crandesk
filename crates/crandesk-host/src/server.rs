@@ -4,7 +4,7 @@
 use crate::{open_native_backend_with_profile, video_enc};
 use crandesk_core::{
     AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE, PendingApprovalRecord, StreamChoice,
-    TileEncoder, TrustStore, choose_video_parity_count, clear_pending_approval,
+    TileEncoder, TrustStore, choose_video_parity_count_with_streak, clear_pending_approval,
     encode_video_parity_shards, packetize_tiles, poll_approval_decision, write_pending_approval,
 };
 use crandesk_proto::{
@@ -92,10 +92,6 @@ impl Drop for ActiveFlagGuard {
 
 /// Starts the CranDesk host listener, discovery responder, and per-session streaming workers.
 pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
-    #[cfg(target_os = "macos")]
-    if !cfg.synthetic {
-        crate::macos::reset_stuck_modifiers();
-    }
     let stop = Arc::new(AtomicBool::new(false));
     let fp = fingerprint(&cfg.identity.public_key());
     let host_caps = caps::HOST
@@ -477,6 +473,19 @@ impl InputQueue {
     }
 }
 
+/// Returns true iff `seq` is strictly newer than `last_seq` in 32-bit wrapping sequence space.
+/// Used to drop out-of-order UDP `PointerMoveAbs` packets so stale moves never jerk the cursor
+/// backwards mid-stroke over Wi-Fi while still allowing discrete TCP/UDP events via dedup.
+fn is_newer_input_seq(last_seq: Option<u32>, seq: u32) -> bool {
+    match last_seq {
+        None => true,
+        Some(prev) => {
+            let diff = seq.wrapping_sub(prev);
+            diff != 0 && diff < 0x8000_0000
+        }
+    }
+}
+
 struct CachedIdrState {
     payload: Option<(Vec<u8>, u16, u16, WireVideoCodec, bool, u8)>,
     /// True ONLY while `payload` is still the encoder's exact current reference frame (zero
@@ -786,6 +795,7 @@ fn serve_session(
     let ltr_tracker = Arc::new(Mutex::new(crate::LtrTracker::default()));
     let parity_ctrl = Arc::new(Mutex::new(ParityController::new(0.0, 0.30)));
     let packets_sent_window = Arc::new(AtomicU32::new(0));
+    let idr_loss_streak = Arc::new(AtomicU8::new(0));
 
     // Dedicated input injection queue & thread so OS event posting (`CGEventPost` / `XTest`)
     // NEVER blocks `crandesk-host-udp` from replying to RTT probes or processing feedback ACKs!
@@ -844,6 +854,7 @@ fn serve_session(
     let ltr_udp = ltr_tracker.clone();
     let parity_udp = parity_ctrl.clone();
     let packets_sent_udp = packets_sent_window.clone();
+    let idr_streak_udp = idr_loss_streak.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let disc_hints_s = peer_hints.clone();
@@ -856,6 +867,7 @@ fn serve_session(
             let mut pbuf = PacketBuf::new();
             let mut seen_order = std::collections::VecDeque::<u32>::with_capacity(256);
             let mut seen_set = std::collections::HashSet::<u32>::with_capacity(256);
+            let mut last_move_seq: Option<u32> = None;
             let mut mark_if_new = |seq: u32| -> bool {
                 if !seen_set.insert(seq) {
                     return false;
@@ -975,6 +987,15 @@ fn serve_session(
                                     continue;
                                 }
                                 if let Some((seq, _t_in, action)) = decode_input_datagram(plain) {
+                                    if matches!(
+                                        action,
+                                        crandesk_proto::message::InputAction::PointerMoveAbs { .. }
+                                    ) {
+                                        if !is_newer_input_seq(last_move_seq, seq) {
+                                            continue;
+                                        }
+                                        last_move_seq = Some(seq);
+                                    }
                                     if mark_if_new(seq) {
                                         last_seq_udp.fetch_max(seq, Ordering::AcqRel);
                                         enqueue_input(&in_q_udp, action);
@@ -990,43 +1011,54 @@ fn serve_session(
                                             .lock()
                                             .on_frames_confirmed_through(fb.last_complete_frame);
                                     }
-                                    if !fb.request_keyframe
-                                        || fb.lost_packets != FEEDBACK_FORCE_IDR_SENTINEL
-                                    {
-                                        let sent = packets_sent_udp.swap(0, Ordering::AcqRel);
-                                        if sent > 0 || fb.request_keyframe {
-                                            let expected = sent.max(1);
-                                            let (lost_pkts, units_lost) = if fb.request_keyframe {
-                                                let u = u32::from(fb.lost_packets).max(1);
-                                                (u.min(expected), u)
+                                    let sent = packets_sent_udp.swap(0, Ordering::AcqRel);
+                                    if sent > 0 || fb.request_keyframe {
+                                        let expected = sent.max(1);
+                                        let (lost_pkts, units_lost) = if fb.request_keyframe {
+                                            let pkts = if fb.lost_packets
+                                                == FEEDBACK_FORCE_IDR_SENTINEL
+                                            {
+                                                // Force-IDR / startup stall sentinel without a
+                                                // packet tally still indicates severe burst loss.
+                                                (expected / 5).max(1)
                                             } else {
-                                                (u32::from(fb.lost_packets).min(expected), 0)
+                                                u32::from(fb.lost_packets).max(1).min(expected)
                                             };
-                                            parity_udp.lock().on_report(&LossReport {
-                                                packets_expected: expected,
-                                                packets_received: expected
-                                                    .saturating_sub(lost_pkts),
-                                                packets_recovered: if fb.request_keyframe {
-                                                    0
-                                                } else {
-                                                    lost_pkts
-                                                },
-                                                units_complete: u32::from(!fb.request_keyframe),
-                                                units_recovered: u32::from(
-                                                    !fb.request_keyframe && lost_pkts > 0,
-                                                ),
-                                                units_lost,
-                                            });
-                                        }
+                                            (pkts, 1)
+                                        } else {
+                                            (u32::from(fb.lost_packets).min(expected), 0)
+                                        };
+                                        parity_udp.lock().on_report(&LossReport {
+                                            packets_expected: expected,
+                                            packets_received: expected.saturating_sub(lost_pkts),
+                                            packets_recovered: if fb.request_keyframe {
+                                                0
+                                            } else {
+                                                lost_pkts
+                                            },
+                                            units_complete: u32::from(!fb.request_keyframe),
+                                            units_recovered: u32::from(
+                                                !fb.request_keyframe && lost_pkts > 0,
+                                            ),
+                                            units_lost,
+                                        });
                                     }
                                     if fb.request_keyframe {
+                                        let next_streak = idr_streak_udp
+                                            .load(Ordering::Acquire)
+                                            .saturating_add(1)
+                                            .min(4);
+                                        idr_streak_udp.store(next_streak, Ordering::Release);
                                         let kind = if fb.lost_packets == FEEDBACK_FORCE_IDR_SENTINEL
+                                            || fb.last_complete_frame == 0
                                         {
                                             RECOVERY_IDR
                                         } else {
                                             RECOVERY_LTR
                                         };
                                         recovery_udp.fetch_max(kind, Ordering::AcqRel);
+                                    } else if fb.last_complete_frame > 0 {
+                                        idr_streak_udp.store(0, Ordering::Release);
                                     }
                                 }
                             }
@@ -1289,6 +1321,7 @@ fn serve_session(
         udp_tx: &crandesk_proto::session::DatagramTx,
         parity_ctrl: &Mutex<ParityController>,
         packets_sent_window: &AtomicU32,
+        idr_loss_streak: u8,
         au: &[u8],
         is_key: bool,
         is_ltr_frame: bool,
@@ -1309,8 +1342,13 @@ fn serve_session(
         // Always even so Reed-Solomon SIMD GF(2^16) shards require zero extra padding on data packets.
         let max_chunk = (max_payload - VIDEO_HEADER_LEN) & !1;
         let frag_count = au.len().div_ceil(max_chunk).max(1);
-        let parity_count =
-            choose_video_parity_count(udp_dst.ip(), frag_count, is_key, &parity_ctrl.lock());
+        let parity_count = choose_video_parity_count_with_streak(
+            udp_dst.ip(),
+            frag_count,
+            is_key,
+            &parity_ctrl.lock(),
+            idr_loss_streak,
+        );
         let total_packets = frag_count + parity_count as usize;
         let path_kind = crandesk_proto::message::PathKind::classify_ip(udp_dst.ip());
         let mut pacer = match path_kind {
@@ -1319,13 +1357,19 @@ fn serve_session(
             }
             _ => UdpBurstPacer::for_burst(udp_dst.ip(), total_packets),
         };
-        // Smooth giant (>500 KB) Wi-Fi/LAN IDR bursts below typical Wi-Fi AP drop thresholds
-        // while keeping all normal P-frames (<= 24 packets) at zero pacing latency.
-        if total_packets > 350
-            && !udp_dst.ip().is_loopback()
+        // Smooth Wi-Fi/LAN bursts (>120 packets, e.g. 720p..1080p IDRs) to ~128 Mbps
+        // (480 us / 8 pkts), and step down to ~75 Mbps (900 us / 8 pkts) for giant >300-packet
+        // 4:4:4 keyframes or consecutive IDR loss streaks so frame 1 lands cleanly without
+        // saturating Wi-Fi AP rings, while normal P-frames (<= 24 packets) stay at zero pacing.
+        if !udp_dst.ip().is_loopback()
             && path_kind != crandesk_proto::message::PathKind::Thunderbolt
         {
-            pacer.on_congestion();
+            if total_packets > 120 {
+                pacer.on_congestion();
+            }
+            if total_packets > 300 || (total_packets > 48 && idr_loss_streak >= 1) {
+                pacer.on_congestion();
+            }
         }
 
         let mut base_flags = video_flags::pack_region_tag(region_tag);
@@ -1457,6 +1501,7 @@ fn serve_session(
         let done_cb = session_done.clone();
         let parity_cb = parity_ctrl.clone();
         let pkts_sent_cb = packets_sent_window.clone();
+        let idr_streak_cb = idr_loss_streak.clone();
         let enc_gen_cb = encoder_gen.clone();
         #[cfg(target_os = "macos")]
         let ltr_cb = ltr_tracker.clone();
@@ -1480,6 +1525,7 @@ fn serve_session(
                 &udp_tx_cb,
                 &parity_cb,
                 &pkts_sent_cb,
+                idr_streak_cb.load(Ordering::Acquire),
                 &unit.au,
                 unit.is_key,
                 unit.ltr_token.is_some(),
@@ -1651,6 +1697,7 @@ fn serve_session(
                         &udp_tx,
                         &parity_ctrl,
                         &packets_sent_window,
+                        idr_loss_streak.load(Ordering::Acquire),
                         &au,
                         true,
                         false,
@@ -1718,7 +1765,11 @@ fn serve_session(
                                 last_send = Instant::now();
                                 continue;
                             }
-                            Ok(false) | Err(_) => {
+                            Ok(false) => {
+                                recovery_req.fetch_max(rec_code.max(RECOVERY_IDR), Ordering::AcqRel);
+                            }
+                            Err(e) => {
+                                log::warn!("recovery video submit failed: {e}");
                                 recovery_req.fetch_max(rec_code.max(RECOVERY_IDR), Ordering::AcqRel);
                             }
                         }
@@ -1780,10 +1831,19 @@ fn serve_session(
                         region_tag: cached.region_tag,
                         encoder_gen: encoder_gen.load(Ordering::Acquire),
                     };
-                    if !matches!(venc.submit_async(cached, rec, meta, &video_sink), Ok(true))
-                        && rec_code != RECOVERY_NONE
-                    {
-                        recovery_req.fetch_max(rec_code, Ordering::AcqRel);
+                    match venc.submit_async(cached, rec, meta, &video_sink) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if rec_code != RECOVERY_NONE {
+                                recovery_req.fetch_max(rec_code, Ordering::AcqRel);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("stillness video submit failed: {e}");
+                            if rec_code != RECOVERY_NONE {
+                                recovery_req.fetch_max(rec_code, Ordering::AcqRel);
+                            }
+                        }
                     }
                 }
             }
@@ -2164,5 +2224,19 @@ mod tests {
         // Reconfig invalidation clears cache.
         cache.invalidate();
         assert!(cache.retransmit_safe().is_none());
+    }
+
+    #[test]
+    fn is_newer_input_seq_rejects_out_of_order_and_handles_wraparound() {
+        use super::is_newer_input_seq;
+        assert!(is_newer_input_seq(None, 1));
+        assert!(is_newer_input_seq(Some(10), 11));
+        assert!(is_newer_input_seq(Some(10), 15));
+        assert!(!is_newer_input_seq(Some(10), 10));
+        assert!(!is_newer_input_seq(Some(10), 9));
+        assert!(!is_newer_input_seq(Some(10), 1));
+        // 32-bit wraparound
+        assert!(is_newer_input_seq(Some(u32::MAX), 0));
+        assert!(!is_newer_input_seq(Some(0), u32::MAX));
     }
 }

@@ -1081,6 +1081,7 @@ fn ViewerScreen(
         || state.is_ios
         || state.android_control_ready.is_some();
     let was_mobile_hud = remember(move || std::rc::Rc::new(std::cell::Cell::new(initial_mobile_hud)));
+    let show_synthetic_cursor = rememberMutableStateOf(move || initial_mobile_hud);
     let (fw, fh) = (state.frame_size.0.max(1) as f32, state.frame_size.1.max(1) as f32);
     let (dw, dh) = if state.display_size.0 > 1 && state.display_size.1 > 1 {
         (state.display_size.0 as f32, state.display_size.1 as f32)
@@ -1658,6 +1659,7 @@ fn ViewerScreen(
                     let top_clear_cell = top_clear_cell.clone();
                     let density_cell_canvas = density_cell.clone();
                     let cursor_cell_canvas = cursor_cell.clone();
+                    let show_synthetic_cursor_canvas = show_synthetic_cursor;
                     let sent_mods_ptr = sent_mods_ptr.clone();
                     let tool_canvas = tool.clone();
                     let drag_rect = drag_rect.clone();
@@ -1688,6 +1690,7 @@ fn ViewerScreen(
                         let pf_ptr = preview_fallback_gen_canvas.clone();
                         let tcc_ptr = top_clear_cell.with(Clone::clone);
                         let dens_ptr = density_cell_canvas.with(Clone::clone);
+                        let show_syn_ptr = show_synthetic_cursor_canvas;
                         move |scope| {
                             let h = h.clone();
                             let vs = vs.clone();
@@ -1802,6 +1805,9 @@ fn ViewerScreen(
                                             //  - 3-finger swipe: pan zoomed screen, or Mission Control/Spaces at 1.0x
                                             //  - 3-finger tap: middle click at cursor
                                             if event.source == PointerSource::Touch {
+                                                if !show_syn_ptr.get() {
+                                                    show_syn_ptr.set(true);
+                                                }
                                                 let mut g = gs.borrow_mut();
                                                 match event.kind {
                                                     PointerEventKind::Down => {
@@ -2306,6 +2312,9 @@ fn ViewerScreen(
                                             }
 
                                             // Desktop mouse handling + ZoomArea box-select + Pan / middle-drag pan.
+                                            if show_syn_ptr.get() {
+                                                show_syn_ptr.set(false);
+                                            }
                                             match event.kind {
                                                 PointerEventKind::Move => {
                                                     let mut g = gs.borrow_mut();
@@ -2366,6 +2375,7 @@ fn ViewerScreen(
                                                             g.drag_last = Some(event.position);
                                                         }
                                                     } else {
+                                                        cc.set((dx, dy));
                                                         h.0.on_input(InputAction::PointerMoveAbs {
                                                             x: dx,
                                                             y: dy,
@@ -2567,9 +2577,10 @@ fn ViewerScreen(
                         );
                     }
 
-                    // High-contrast local cursor pointer ring projected through `display_reg` so it
-                    // stays subpixel-accurate during active pinch and border overscroll.
-                    if cursor.is_some() {
+                    // High-contrast virtual trackpad cursor ring for mobile / touch input only.
+                    // Desktop sessions use the native OS cursor directly without a second ring
+                    // flickering underneath it.
+                    if cursor.is_some() && (is_mobile_hud || show_synthetic_cursor_canvas.get()) {
                         let (vw, vh) = view_size_canvas.with(|c| c.get());
                         let (ox, oy, rw, rh) = view_fit_rect(vw, vh, dw, dh, display_reg);
                         let (cx_disp, cy_disp) = cursor_cell_canvas.with(|c| c.get());

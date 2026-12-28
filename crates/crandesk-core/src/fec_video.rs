@@ -9,10 +9,24 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const MAX_VIDEO_AU_LEN: usize = 16 * 1024 * 1024;
-/// Baseline proactive parity share on multi-packet non-loopback IDRs (~10%, max 64 shards).
+/// Baseline proactive parity share on multi-packet non-loopback IDRs (~12%, max 96 shards).
 /// Protects large 4K / 4:4:4 Wi-Fi keyframes from burst packet drops in 0 RTT.
-const IDR_BASE_PARITY_SHARE: f32 = 0.10;
-const IDR_BASE_PARITY_CAP: usize = 64;
+const IDR_BASE_PARITY_SHARE: f32 = 0.12;
+const IDR_BASE_PARITY_CAP: usize = 96;
+/// Light proactive parity for large non-IDR Wi-Fi P-frames (>= 32 packets / ~44 KB, e.g. window
+/// drags or tab switches) so bursty Wi-Fi drops recover in 0 RTT without stalling for an IDR.
+const LARGE_PFRAME_MIN_SHARDS: usize = 32;
+const LARGE_PFRAME_PARITY_SHARE: f32 = 0.08;
+const LARGE_PFRAME_PARITY_CAP: usize = 24;
+
+/// Summary of incomplete frames retired during reassembler pruning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    /// Number of incomplete frames discarded.
+    pub frames: usize,
+    /// Total missing data packets across all discarded frames (for honest host FEC feedback).
+    pub missing_packets: usize,
+}
 
 /// Selects how many RS-SIMD parity shards to attach to a video frame of `data_count` fragments.
 /// Loopback links and single-packet frames always use `0` parity (zero overhead).
@@ -22,16 +36,38 @@ pub fn choose_video_parity_count(
     is_key: bool,
     controller: &ParityController,
 ) -> u8 {
+    choose_video_parity_count_with_streak(peer_ip, data_count, is_key, controller, 0)
+}
+
+/// Like [`choose_video_parity_count`], escalating proactive IDR parity when `idr_loss_streak`
+/// indicates consecutive recovery keyframes were dropped over congested Wi-Fi.
+pub fn choose_video_parity_count_with_streak(
+    peer_ip: IpAddr,
+    data_count: usize,
+    is_key: bool,
+    controller: &ParityController,
+    idr_loss_streak: u8,
+) -> u8 {
     if peer_ip.is_loopback() || data_count < 2 {
         return 0;
     }
     let dynamic = controller.parity_count(data_count);
-    let idr_floor = if is_key && data_count >= 4 {
-        parity_for(data_count, IDR_BASE_PARITY_SHARE).min(IDR_BASE_PARITY_CAP)
+    let proactive_floor = if is_key && data_count >= 4 {
+        let (share, cap) = match idr_loss_streak {
+            0 => (IDR_BASE_PARITY_SHARE, IDR_BASE_PARITY_CAP),
+            1 => (0.22, 144),
+            _ => (0.32, 192),
+        };
+        parity_for(data_count, share).min(cap)
+    } else if !is_key && data_count >= LARGE_PFRAME_MIN_SHARDS {
+        parity_for(data_count, LARGE_PFRAME_PARITY_SHARE).min(LARGE_PFRAME_PARITY_CAP)
     } else {
         0
     };
-    let mut parity = dynamic.max(idr_floor).min(u8::MAX as usize).min(data_count);
+    let mut parity = dynamic
+        .max(proactive_floor)
+        .min(u8::MAX as usize)
+        .min(data_count);
     while parity > 0 && parity_for(data_count, parity as f32 / data_count as f32) == 0 {
         parity -= 1;
     }
@@ -152,6 +188,7 @@ struct PartialFrame {
     parity_seen: Vec<u64>,
     parity_shards: Vec<(u16, Vec<u8>)>,
     created: Instant,
+    last_activity: Instant,
 }
 
 impl PartialFrame {
@@ -164,6 +201,7 @@ impl PartialFrame {
     ) -> Self {
         let data_words = (data_count as usize).div_ceil(64).max(1);
         let parity_words = (parity_count as usize).div_ceil(64);
+        let now = Instant::now();
         Self {
             buf: vec![0u8; total_len],
             data_seen: vec![0u64; data_words],
@@ -174,7 +212,8 @@ impl PartialFrame {
             is_key,
             parity_seen: vec![0u64; parity_words],
             parity_shards: Vec::new(),
-            created: Instant::now(),
+            created: now,
+            last_activity: now,
         }
     }
 
@@ -195,6 +234,7 @@ impl PartialFrame {
             self.buf[off..end].copy_from_slice(data);
             self.data_seen[i >> 6] |= 1u64 << (i & 63);
             self.data_received += 1;
+            self.last_activity = Instant::now();
         }
     }
 
@@ -210,6 +250,7 @@ impl PartialFrame {
         }
         self.parity_seen[word] |= bit;
         self.parity_shards.push((p_idx, data.to_vec()));
+        self.last_activity = Instant::now();
     }
 
     fn can_fec_recover(&self) -> bool {
@@ -239,6 +280,14 @@ impl FecVideoReassembler {
     /// Number of currently incomplete frames held in reassembly.
     pub fn pending_len(&self) -> usize {
         self.partials.len()
+    }
+
+    /// Returns `true` when at least one in-progress keyframe has received a packet within
+    /// `active_window`, letting the caller avoid requesting a duplicate colliding IDR mid-flight.
+    pub fn has_active_keyframe(&self, active_window: Duration) -> bool {
+        self.partials
+            .values()
+            .any(|p| p.is_key && p.last_activity.elapsed() < active_window)
     }
 
     /// Feeds one decoded `VideoHeader` and its fragment/parity payload bytes.
@@ -349,24 +398,71 @@ impl FecVideoReassembler {
     /// P-frames overtaking trailing RS-SIMD parity shards over Wi-Fi do not discard an
     /// in-progress IDR right before FEC reconstruction finishes.
     pub fn prune_older_than_seq(&mut self, max_seq: u32, max_behind: u32) -> usize {
-        let before = self.partials.len();
+        self.prune_older_than_seq_detailed(max_seq, max_behind)
+            .frames
+    }
+
+    /// Like [`Self::prune_older_than_seq`], also summing missing data packets across all retired
+    /// incomplete frames so the receiver reports accurate packet-loss feedback to the host.
+    pub fn prune_older_than_seq_detailed(&mut self, max_seq: u32, max_behind: u32) -> PruneStats {
+        let mut stats = PruneStats::default();
         self.partials.retain(|&seq, p| {
             let behind = max_seq.wrapping_sub(seq);
             let limit = if p.is_key {
-                max_behind.max(6)
+                if p.last_activity.elapsed() < Duration::from_millis(80) {
+                    max_behind.max(16)
+                } else {
+                    max_behind.max(6)
+                }
             } else {
                 max_behind
             };
-            behind <= limit || behind >= 10_000
+            let keep = behind <= limit || behind >= 10_000;
+            if !keep {
+                stats.frames += 1;
+                stats.missing_packets += (p.data_count as usize)
+                    .saturating_sub(p.data_received as usize)
+                    .max(1);
+            }
+            keep
         });
-        before.saturating_sub(self.partials.len())
+        stats
     }
 
-    /// Drops incomplete frames older than `max_age` and returns how many expired.
+    /// Drops incomplete frames that have been idle (no new shards received) for at least
+    /// `max_age`, or exceeded a generous total-flight ceiling, and returns how many expired.
     pub fn prune_expired(&mut self, max_age: Duration) -> usize {
-        let before = self.partials.len();
-        self.partials.retain(|_, p| p.created.elapsed() < max_age);
-        before.saturating_sub(self.partials.len())
+        self.prune_expired_detailed(max_age).frames
+    }
+
+    /// Like [`Self::prune_expired`], also summing missing data packets across expired frames.
+    ///
+    /// Measuring idle time (`last_activity`) instead of only `created` ensures a paced 500+ packet
+    /// 4:4:4 Wi-Fi IDR that is actively streaming shards every millisecond is NEVER discarded
+    /// mid-reception before its trailing packets and RS-SIMD parity shards arrive.
+    pub fn prune_expired_detailed(&mut self, max_age: Duration) -> PruneStats {
+        self.prune_expired_detailed_at(max_age, Instant::now())
+    }
+
+    fn prune_expired_detailed_at(&mut self, max_age: Duration, now: Instant) -> PruneStats {
+        let mut stats = PruneStats::default();
+        self.partials.retain(|_, p| {
+            let max_total = if p.is_key {
+                max_age.saturating_mul(6)
+            } else {
+                max_age.saturating_mul(3)
+            };
+            let keep = now.saturating_duration_since(p.last_activity) < max_age
+                && now.saturating_duration_since(p.created) < max_total;
+            if !keep {
+                stats.frames += 1;
+                stats.missing_packets += (p.data_count as usize)
+                    .saturating_sub(p.data_received as usize)
+                    .max(1);
+            }
+            keep
+        });
+        stats
     }
 }
 
@@ -641,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_and_small_pframes_stay_zero_parity_while_wifi_idrs_get_proactive_fec() {
+    fn loopback_and_small_pframes_stay_zero_parity_while_wifi_idrs_escalate_on_streak() {
         let ctrl = ParityController::new(0.0, 0.30);
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
@@ -649,8 +745,84 @@ mod tests {
         assert_eq!(choose_video_parity_count(loopback, 100, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 1, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 10, false, &ctrl), 0);
-        assert_eq!(choose_video_parity_count(lan, 100, true, &ctrl), 10);
-        assert_eq!(choose_video_parity_count(lan, 600, true, &ctrl), 60);
-        assert_eq!(choose_video_parity_count(lan, 900, true, &ctrl), 64);
+        assert_eq!(choose_video_parity_count(lan, 64, false, &ctrl), 6);
+        assert_eq!(choose_video_parity_count(lan, 100, true, &ctrl), 12);
+        assert_eq!(choose_video_parity_count(lan, 600, true, &ctrl), 72);
+        assert_eq!(choose_video_parity_count(lan, 900, true, &ctrl), 96);
+        assert_eq!(
+            choose_video_parity_count_with_streak(lan, 500, true, &ctrl, 1),
+            110
+        );
+        assert_eq!(
+            choose_video_parity_count_with_streak(lan, 500, true, &ctrl, 2),
+            160
+        );
+    }
+
+    #[test]
+    fn prune_detailed_reports_missing_packet_count() {
+        let mut enc_fec = Fec::new();
+        let mut asm = FecVideoReassembler::new();
+        let shard_len = 1316;
+        let au: Vec<u8> = (0..(20 * shard_len)).map(|i| (i & 0xff) as u8).collect();
+        let packets = make_packets(&mut enc_fec, 1, &au, shard_len, 2);
+        // Deliver only 13 of 20 data shards (7 missing).
+        for (hdr, payload) in &packets[..13] {
+            assert!(asm.push(hdr, payload).is_none());
+        }
+        assert!(asm.has_active_keyframe(Duration::from_millis(80)));
+        // Active IDR survives 10 overtaking P-frames (within 16-frame active slack), then
+        // retires with exact missing packet tally once >16 frames behind.
+        assert_eq!(asm.prune_older_than_seq_detailed(11, 2).frames, 0);
+        let stats = asm.prune_older_than_seq_detailed(20, 2);
+        assert_eq!(stats.frames, 1);
+        assert_eq!(stats.missing_packets, 7);
+    }
+
+    #[test]
+    fn actively_streaming_idr_survives_past_single_idle_window_then_completes() {
+        let mut enc_fec = Fec::new();
+        let mut asm = FecVideoReassembler::new();
+        let shard_len = 1316;
+        let au: Vec<u8> = (0..(12 * shard_len)).map(|i| ((i * 5) & 0xff) as u8).collect();
+        let packets = make_packets(&mut enc_fec, 7, &au, shard_len, 2);
+
+        // Push first half, then advance virtual time 200 ms past `created` while `last_activity`
+        // was refreshed at +180 ms: prune_expired(150ms) MUST NOT murder the live IDR!
+        for (hdr, payload) in &packets[..6] {
+            assert!(asm.push(hdr, payload).is_none());
+        }
+        let t0 = asm.partials.get(&7).unwrap().created;
+        assert!(asm.push(&packets[6].0, &packets[6].1).is_none());
+        asm.partials.get_mut(&7).unwrap().last_activity = t0 + Duration::from_millis(180);
+        assert_eq!(
+            asm.prune_expired_detailed_at(
+                Duration::from_millis(150),
+                t0 + Duration::from_millis(200),
+            )
+            .frames,
+            0
+        );
+        assert_eq!(asm.pending_len(), 1);
+
+        // Remaining shards arrive and complete the IDR cleanly.
+        let mut done = None;
+        for (hdr, payload) in &packets[7..12] {
+            if let Some(res) = asm.push(hdr, payload) {
+                done = Some(res);
+            }
+        }
+        assert_eq!(done.expect("active IDR completes cleanly").au, au);
+
+        // Conversely, a stalled IDR with zero new shards expires once silent >= max_age.
+        let packets2 = make_packets(&mut enc_fec, 8, &au, shard_len, 2);
+        assert!(asm.push(&packets2[0].0, &packets2[0].1).is_none());
+        let t1 = asm.partials.get(&8).unwrap().created;
+        let exp = asm.prune_expired_detailed_at(
+            Duration::from_millis(150),
+            t1 + Duration::from_millis(180),
+        );
+        assert_eq!(exp.frames, 1);
+        assert_eq!(exp.missing_packets, 11);
     }
 }
