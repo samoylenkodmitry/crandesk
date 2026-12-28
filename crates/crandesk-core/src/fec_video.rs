@@ -14,10 +14,10 @@ const MAX_VIDEO_AU_LEN: usize = 16 * 1024 * 1024;
 const IDR_BASE_PARITY_SHARE: f32 = 0.12;
 const IDR_BASE_PARITY_CAP: usize = 96;
 /// Light proactive parity for large non-IDR Wi-Fi P-frames (>= 32 packets / ~44 KB, e.g. window
-/// drags or tab switches) so bursty Wi-Fi drops recover in 0 RTT without stalling for an IDR.
+/// drags or progressive stillness refinement P-frames) so bursty Wi-Fi drops recover in 0 RTT.
 const LARGE_PFRAME_MIN_SHARDS: usize = 32;
-const LARGE_PFRAME_PARITY_SHARE: f32 = 0.08;
-const LARGE_PFRAME_PARITY_CAP: usize = 24;
+const LARGE_PFRAME_PARITY_SHARE: f32 = 0.10;
+const LARGE_PFRAME_PARITY_CAP: usize = 40;
 
 /// Summary of incomplete frames retired during reassembler pruning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -450,7 +450,7 @@ impl FecVideoReassembler {
             let max_total = if p.is_key {
                 max_age.saturating_mul(12)
             } else {
-                max_age.saturating_mul(3)
+                max_age.saturating_mul(5)
             };
             let keep = now.saturating_duration_since(p.last_activity) < max_age
                 && now.saturating_duration_since(p.created) < max_total;
@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(choose_video_parity_count(loopback, 100, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 1, true, &ctrl), 0);
         assert_eq!(choose_video_parity_count(lan, 10, false, &ctrl), 0);
-        assert_eq!(choose_video_parity_count(lan, 64, false, &ctrl), 6);
+        assert_eq!(choose_video_parity_count(lan, 64, false, &ctrl), 7);
         assert_eq!(choose_video_parity_count(lan, 100, true, &ctrl), 12);
         assert_eq!(choose_video_parity_count(lan, 600, true, &ctrl), 72);
         assert_eq!(choose_video_parity_count(lan, 900, true, &ctrl), 96);
