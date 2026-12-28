@@ -166,7 +166,9 @@ pub struct LinkAbrController {
     // Progressive calm / almost-still native sharpening state.
     calm_since: Option<Instant>,
     calm_sharpen_active: bool,
+    calm_sharpen_stage2: bool,
     calm_sharpen_started_at: Option<Instant>,
+    calm_sharpen_idr_until: Option<Instant>,
     calm_sharpen_cooldown_until: Option<Instant>,
     calm_sharpen_failures: u32,
 }
@@ -197,7 +199,9 @@ impl LinkAbrController {
             above_tier_since: None,
             calm_since: None,
             calm_sharpen_active: false,
+            calm_sharpen_stage2: false,
             calm_sharpen_started_at: None,
+            calm_sharpen_idr_until: None,
             calm_sharpen_cooldown_until: None,
             calm_sharpen_failures: 0,
         }
@@ -229,6 +233,8 @@ impl LinkAbrController {
             self.below_tier_since = None;
             self.above_tier_since = None;
             self.calm_sharpen_active = false;
+            self.calm_sharpen_stage2 = false;
+            self.calm_sharpen_idr_until = None;
             self.calm_sharpen_failures = 0;
         } else {
             self.started_at = now;
@@ -259,30 +265,29 @@ impl LinkAbrController {
 
         let calm_sharpen = self.calm_sharpen_active && self.tier != AbrTier::Ultra;
         let (pframe_pacing_bps, keyframe_pacing_bps) = if calm_sharpen {
-            // Pace the crisp native still IDR safely under the constrained link rate (slowing
-            // further if a previous calm-sharpen IDR encountered loss) so 2.4 GHz delivers crisp
-            // native 4:4:4 text with zero drops while mouse AC_VO input stays instant.
-            let base = self.target_bps.clamp(5_500_000, 14_000_000);
+            // Pace the crisp native still IDR gently at ~70% of link budget (slowing further if a
+            // previous calm-sharpen IDR dropped) so even a 400+ KB native 4:4:4 still IDR glides
+            // across crowded 2.4 GHz with zero AP buffer overflow and instant AC_VO mouse input.
+            let base = (self.target_bps.saturating_mul(70) / 100).clamp(2_800_000, 9_000_000);
             let shifted = base >> self.calm_sharpen_failures.min(2);
-            let key_pace = shifted.clamp(4_000_000, 14_000_000);
-            let p_pace = (self.target_bps.saturating_mul(2)).clamp(6_000_000, 24_000_000);
+            let key_pace = shifted.clamp(2_500_000, 9_000_000);
+            let p_pace = (self.target_bps.saturating_mul(2)).clamp(5_000_000, 24_000_000);
             (Some(p_pace), Some(key_pace))
         } else if self.target_bps < PACING_UNLOCK_BPS {
             (
                 Some((self.target_bps.saturating_mul(2)).max(5_000_000)),
-                Some((self.target_bps.saturating_mul(3) / 2).max(4_000_000)),
+                Some((self.target_bps.saturating_mul(3) / 2).max(3_500_000)),
             )
         } else {
             (None, None)
         };
 
         if calm_sharpen {
-            // When already in `Yuv420_8` (`Responsive`/`Survival`) on a tight link (<10 Mbps),
-            // promote to 100% native resolution + `max_qp` luma crispness in `Yuv420_8` first
-            // (cuts still IDR size ~3x and avoids a ScreenCaptureKit format swap); once the calm
-            // link crosses 10 Mbps — or if the tier (`Balanced`) is already in `Yuv444_8` — keep
-            // or promote to full `Yuv444_8` chroma.
-            let full_chroma = self.tier.prefer_full_chroma() || self.target_bps >= 10_000_000;
+            // Stage 1 (`Responsive`/`Survival` < 10 Mbps): promote to 100% native resolution +
+            // `max_qp` luma crispness in `Yuv420_8` (~3x smaller still IDR, zero capture format
+            // swap). Stage 2 (`Balanced`, or once calm link settles >= 10 Mbps): keep/promote to
+            // full `Yuv444_8` chroma.
+            let full_chroma = self.tier.prefer_full_chroma() || self.calm_sharpen_stage2;
             let enc_bps = if full_chroma {
                 self.target_bps.max(20_000_000)
             } else {
@@ -371,48 +376,50 @@ impl LinkAbrController {
         };
         let recv_bps = u64::from(sample.recv_kbps.unwrap_or(0)) * 1_000;
         let active_tx = sample.sent_bps >= IDLE_DELAY_GUARD_BPS;
+        let in_calm_idr_window = self.calm_sharpen_active
+            && self.calm_sharpen_idr_until.is_some_and(|until| now <= until);
 
         // 2. Classify congestion vs clean link.
         // Delay-only queuing signals only indicate self-inflicted video congestion when we are
-        // actually transmitting media (`active_tx`), preventing idle Wi-Fi beacon ping jitter
-        // (e.g. a 50 ms 2.4 GHz beacon) from slashing bitrate on a still or almost-still screen.
+        // actively streaming motion (`active_tx` outside our own paced still-sharpening IDR),
+        // preventing idle Wi-Fi beacon ping jitter or our own paced crisp still IDR from slashing
+        // bitrate or causing crisp/blur oscillation on a still desktop.
         let hard_loss = sample.frame_lost || sample.tx_enobufs;
-        let severe_pkt_loss = sample.packets_expected >= 8 && loss_ratio >= 0.04;
+        let severe_pkt_loss = !in_calm_idr_window && sample.packets_expected >= 8 && loss_ratio >= 0.04;
         let severe_queue = active_tx
+            && !in_calm_idr_window
             && (queue_delay_ms >= 45.0 || (rtt_ms >= 100.0 && queue_delay_ms >= 18.0));
         let moderate_queue = active_tx
+            && !in_calm_idr_window
             && (queue_delay_ms >= 22.0 || (rtt_ms >= 70.0 && queue_delay_ms >= 14.0));
-        let mild_pkt_loss = sample.packets_expected >= 12 && loss_ratio >= 0.015;
+        let mild_pkt_loss = !in_calm_idr_window && sample.packets_expected >= 12 && loss_ratio >= 0.015;
 
         if hard_loss || severe_pkt_loss || severe_queue || moderate_queue || mild_pkt_loss {
             self.clean_since = None;
             self.above_tier_since = None;
             self.calm_since = None;
 
-            if severe_queue || moderate_queue {
+            if (severe_queue || moderate_queue) && sample.sent_bps >= CALM_MEDIA_BPS {
                 self.active_queue_streak = self.active_queue_streak.saturating_add(1);
             } else {
                 self.active_queue_streak = 0;
             }
 
-            // If calm-sharpen is active, never throw away crisp native 4:4:4 on a single
-            // loss-free RTT bump (e.g. our own crisp native still IDR landing on 2.4 GHz or a
-            // brief popup menu). Still drop immediately on any real frame/packet loss or
-            // sustained (>=2 consecutive) active-motion queuing after the 1.2 s landing window.
+            // While calm-sharpen is active, NEVER cancel crisp native sharpness on RS-FEC
+            // recovered packets (`!hard_loss`, where the frame landed 100% intact) or single-probe
+            // RTT jitter. Only cancel on actual unrecovered frame loss (`hard_loss`) or sustained
+            // (>=3 consecutive) active-motion queuing (`sent_bps >= 2.5 Mbps`).
             if self.calm_sharpen_active {
-                let landing_window = self
-                    .calm_sharpen_started_at
-                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(1200));
-                let recent_sharpen = self
-                    .calm_sharpen_started_at
-                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(1800));
-                let should_cancel = if landing_window {
-                    hard_loss || severe_pkt_loss
-                } else {
-                    hard_loss || severe_pkt_loss || self.active_queue_streak >= 2
-                };
+                let recent_sharpen = in_calm_idr_window
+                    || self
+                        .calm_sharpen_started_at
+                        .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(2400));
+                let should_cancel =
+                    hard_loss || (!in_calm_idr_window && self.active_queue_streak >= 3);
                 if should_cancel {
                     self.calm_sharpen_active = false;
+                    self.calm_sharpen_stage2 = false;
+                    self.calm_sharpen_idr_until = None;
                     if hard_loss && recent_sharpen {
                         self.calm_sharpen_failures =
                             self.calm_sharpen_failures.saturating_add(1).min(4);
@@ -430,13 +437,13 @@ impl LinkAbrController {
                 let f = if self.loss_streak >= 3 { 0.55 } else { 0.65 };
                 (f, 220u64, 0.85)
             } else if severe_pkt_loss {
-                (0.75, 250u64, 0.88)
+                (0.85, 300u64, 0.90)
             } else if severe_queue {
-                (0.72, 250u64, 0.88)
+                (0.75, 250u64, 0.88)
             } else if moderate_queue {
-                (0.86, 300u64, 0.92)
+                (0.88, 300u64, 0.92)
             } else {
-                (0.92, 350u64, 0.95)
+                (0.94, 350u64, 0.95)
             };
 
             let cooldown_ok = self
@@ -444,8 +451,14 @@ impl LinkAbrController {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(cooldown_ms));
             if cooldown_ok {
                 let mut next = (self.target_bps as f64 * factor) as u64;
+                // Only anchor to receiver throughput when we were actively pushing meaningful
+                // volume or observing a real receiver bottleneck below send rate — never let a
+                // quiet desktop's 2-3 Mbps content rate collapse a 20 Mbps link estimate.
+                let saturated_or_bottlenecked = sample.sent_bps >= self.target_bps / 2
+                    || (sample.sent_bps >= CALM_MEDIA_BPS
+                        && recv_bps.saturating_mul(4) < sample.sent_bps.saturating_mul(3));
                 if recv_bps >= 1_500_000
-                    && (sample.sent_bps >= 1_500_000 || hard_loss)
+                    && saturated_or_bottlenecked
                     && recv_bps < self.target_bps
                 {
                     let anchor = ((recv_bps as f64 * anchor_mult) as u64).max(MIN_ABR_BITRATE_BPS);
@@ -469,14 +482,17 @@ impl LinkAbrController {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
 
             let ewma_ms = self.ewma_rtt_ms();
+            // Require true fast-LAN/5 GHz RTT (< 5.5 ms) for idle fast-upgrade so idle 2.4 GHz
+            // (9-13 ms) never falsely skyrockets to 30+ Mbps and crashes on the next motion burst.
             let fast_upgrade = clean_dur >= Duration::from_millis(1200)
                 && ewma_ms > 0.0
-                && ewma_ms < 14.0
-                && queue_delay_ms < 6.0;
+                && ewma_ms < 5.5
+                && queue_delay_ms < 3.0;
 
             // Calm / almost-still detection: screen is static or only emitting light cursor/typing
             // updates (`sent_bps < 2.5 Mbps`) with zero loss and low queuing delay.
-            let is_calm = sample.sent_bps < CALM_MEDIA_BPS && queue_delay_ms < 40.0;
+            let is_calm = (sample.sent_bps < CALM_MEDIA_BPS || in_calm_idr_window)
+                && queue_delay_ms < 40.0;
             if is_calm {
                 let calm_start = *self.calm_since.get_or_insert(now);
                 let cooldown_passed = self
@@ -488,12 +504,25 @@ impl LinkAbrController {
                     && now.duration_since(calm_start) >= Duration::from_millis(750)
                 {
                     self.calm_sharpen_active = true;
+                    self.calm_sharpen_stage2 =
+                        self.tier.prefer_full_chroma() || self.target_bps >= 10_000_000;
                     self.calm_sharpen_started_at = Some(now);
+                    self.calm_sharpen_idr_until = Some(now + Duration::from_millis(2200));
+                }
+                if self.calm_sharpen_active
+                    && !self.calm_sharpen_stage2
+                    && self.target_bps >= 10_000_000
+                    && self
+                        .calm_sharpen_started_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(1800))
+                {
+                    self.calm_sharpen_stage2 = true;
+                    self.calm_sharpen_idr_until = Some(now + Duration::from_millis(2200));
                 }
                 if self.calm_sharpen_active
                     && self
                         .calm_sharpen_started_at
-                        .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2))
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
                 {
                     self.calm_sharpen_failures = 0;
                 }
@@ -501,15 +530,16 @@ impl LinkAbrController {
                 self.calm_since = None;
                 // Keep `calm_sharpen_active` ON while clean! If heavy motion fits cleanly on the
                 // link at native resolution without drops or queuing, there is no reason to
-                // degrade — it drops back to the congested tier immediately if congestion returns.
+                // degrade — it drops back to the congested tier only if real congestion returns.
             }
 
             if past_holdoff && step_ready && self.target_bps < self.max_bitrate_bps {
-                let active_flow =
-                    sample.sent_bps >= self.target_bps / 3 || recv_bps >= self.target_bps / 3;
+                let active_flow = !in_calm_idr_window
+                    && (sample.sent_bps >= self.target_bps / 3
+                        || recv_bps >= self.target_bps / 3);
                 if fast_upgrade {
-                    // Link clearly upgraded (e.g. switched 2.4 GHz -> 5 GHz): ramp swiftly back to
-                    // full quality even on an idle desktop.
+                    // Link clearly upgraded (e.g. switched 2.4 GHz -> 5 GHz, RTT < 5.5 ms): ramp
+                    // swiftly back to full quality even on an idle desktop.
                     let next = (self.target_bps.saturating_mul(122) / 100)
                         .saturating_add(1_200_000);
                     self.target_bps = next.min(self.max_bitrate_bps);
@@ -521,9 +551,10 @@ impl LinkAbrController {
                     self.target_bps = next.min(self.max_bitrate_bps);
                     self.last_increase = Some(now);
                 } else if is_calm && (ewma_ms == 0.0 || ewma_ms < 40.0) {
-                    // Calm / almost-still desktop on a clean link: recover smoothly up to 16 Mbps
-                    // so a transient congestion spike never traps the session at 1.2 Mbps Survival.
-                    let calm_cap = 16_000_000u64.min(self.max_bitrate_bps);
+                    // Calm / almost-still desktop on a clean link: recover smoothly up to 12 Mbps
+                    // (enough to unlock Stage 2 native 4:4:4 sharpening without over-promising
+                    // unpaced 30 Mbps motion on a 2.4 GHz link).
+                    let calm_cap = 12_000_000u64.min(self.max_bitrate_bps);
                     if self.target_bps < calm_cap {
                         let next = (self.target_bps.saturating_mul(115) / 100)
                             .saturating_add(500_000);
@@ -535,9 +566,11 @@ impl LinkAbrController {
         }
 
         // 3. Hysteretic tier transitions (fast demotion on congestion, clean promotion on headroom).
-        self.update_tier(now, rtt_ms, queue_delay_ms, active_tx || hard_loss);
+        self.update_tier(now, rtt_ms, queue_delay_ms, (active_tx && !in_calm_idr_window) || hard_loss);
         if self.tier == AbrTier::Ultra {
             self.calm_sharpen_active = false;
+            self.calm_sharpen_stage2 = false;
+            self.calm_sharpen_idr_until = None;
         }
         self.decision()
     }
@@ -581,8 +614,8 @@ impl LinkAbrController {
             .clean_since
             .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(1200))
             && ewma_ms > 0.0
-            && ewma_ms < 14.0
-            && queue_delay_ms < 6.0;
+            && ewma_ms < 5.5
+            && queue_delay_ms < 3.0;
 
         // Post-demotion drain cooldown: 1.2 s after Ultra/Balanced, 2.0 s after Responsive so
         // stale AP-queue RTT does not needlessly cascade into Survival.
@@ -637,6 +670,8 @@ impl LinkAbrController {
                 self.last_tier_demote = Some(now);
                 self.below_tier_since = None;
                 self.calm_sharpen_active = false;
+                self.calm_sharpen_stage2 = false;
+                self.calm_sharpen_idr_until = None;
                 return;
             }
         } else {
@@ -672,6 +707,8 @@ impl LinkAbrController {
                 self.above_tier_since = None;
                 if self.tier == AbrTier::Ultra {
                     self.calm_sharpen_active = false;
+                    self.calm_sharpen_stage2 = false;
+                    self.calm_sharpen_idr_until = None;
                 }
             }
         } else {
@@ -877,16 +914,16 @@ mod tests {
         assert!(d_calm.keyframe_pacing_bps.is_some());
         assert!(d_calm.encoder_bitrate_bps >= 10_000_000);
 
-        // Sending the crisp 200 KB native still IDR briefly lifts RTT to 55 ms for one probe
-        // with zero loss: must NOT throw away calm_sharpen_active!
+        // Sending the crisp 200 KB native still IDR briefly lifts RTT to 55 ms and recovers 6%
+        // of packets via RS-FEC (zero frame loss): must NOT throw away calm_sharpen_active!
         now += Duration::from_millis(250);
         let d_landing = abr.on_sample(
             AbrSample {
                 rtt_us: Some(55_000),
                 recv_kbps: Some(6_000),
                 sent_bps: 6_000_000,
-                packets_expected: 40,
-                packets_lost: 0,
+                packets_expected: 100,
+                packets_lost: 6,
                 frame_lost: false,
                 tx_enobufs: false,
             },
@@ -894,8 +931,50 @@ mod tests {
         );
         assert!(
             d_landing.calm_sharpen_active,
-            "loss-free RTT bump while crisp native still IDR lands must keep calm_sharpen_active"
+            "FEC-recovered still IDR landing must keep calm_sharpen_active"
         );
+
+        // Even 3 seconds later on a still screen, RS-FEC recovering 5% of packets with zero frame
+        // drops and clean 14 ms RTT must NEVER cancel calm_sharpen or oscillate blur/crisp!
+        now += Duration::from_secs(3);
+        let d_fec_ok = abr.on_sample(
+            AbrSample {
+                rtt_us: Some(14_000),
+                recv_kbps: Some(300),
+                sent_bps: 300_000,
+                packets_expected: 20,
+                packets_lost: 1,
+                frame_lost: false,
+                tx_enobufs: false,
+            },
+            now,
+        );
+        assert!(
+            d_fec_ok.calm_sharpen_active,
+            "FEC-recovered packets without frame loss must never cancel calm_sharpen"
+        );
+        // Idle 2.4 GHz (11 ms RTT) must never falsely rocket target_bps to 30+ Mbps.
+        for _ in 0..20 {
+            now += Duration::from_millis(250);
+            abr.on_sample(
+                AbrSample {
+                    rtt_us: Some(11_000),
+                    recv_kbps: Some(250),
+                    sent_bps: 250_000,
+                    packets_expected: 4,
+                    packets_lost: 0,
+                    frame_lost: false,
+                    tx_enobufs: false,
+                },
+                now,
+            );
+        }
+        assert!(
+            abr.decision().target_bps <= 12_000_000,
+            "idle 2.4 GHz (11 ms RTT) must cap calm recovery at <= 12 Mbps, got {}",
+            abr.decision().target_bps
+        );
+        assert!(abr.decision().prefer_full_chroma);
     }
 
     #[test]
