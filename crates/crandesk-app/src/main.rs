@@ -4,7 +4,7 @@
 //!   crandesk --share                               # Open GUI window with sharing active
 //!   crandesk --connect <ip[:port]>                 # Open GUI viewer connected to host
 //!   crandesk --host [--synthetic] [--port 9970]    # Run headless host daemon
-//!   crandesk --bench <ip[:port]> [--seconds 3]     # Measure real RTT/Enc/Wire/Dec/E2E p50/p95/p99
+//!   crandesk --bench <ip[:port]> [--seconds 3] [--synthetic-input]  # Measure RTT/Enc/Wire/Dec/E2E
 
 use crandesk_app::client;
 use crandesk_core::{default_config_dir, load_or_create_identity, TrustStore};
@@ -29,6 +29,7 @@ fn main() {
     let mut connect_ep: Option<String> = None;
     let mut bench_ep: Option<String> = None;
     let mut bench_secs = 3u64;
+    let mut bench_synthetic_input = false;
     let mut bench_region: Option<(f32, f32, f32, f32)> = None;
     let mut codec = CodecMode::Auto;
     let mut host_name: Option<String> = None;
@@ -44,6 +45,7 @@ fn main() {
             }
             "--share" => share_on_start = true,
             "--synthetic" => synthetic = true,
+            "--synthetic-input" => bench_synthetic_input = true,
             "--auto-trust" => auto_trust = true,
             "--port" => {
                 i += 1;
@@ -119,7 +121,7 @@ fn main() {
     }
 
     if let Some(ep) = bench_ep {
-        run_bench(&ep, bench_secs, fps, codec, bench_region);
+        run_bench(&ep, bench_secs, fps, codec, bench_region, bench_synthetic_input);
         return;
     }
 
@@ -174,6 +176,7 @@ fn run_bench(
     fps: u32,
     codec: CodecMode,
     region: Option<(f32, f32, f32, f32)>,
+    synthetic_input: bool,
 ) {
     let dir = default_config_dir();
     let identity = load_or_create_identity(&dir).expect("load/create identity");
@@ -219,12 +222,14 @@ fn run_bench(
     let end = start + Duration::from_secs(seconds.max(1));
     let mut step = 0u32;
     while Instant::now() < end {
-        let t = (step as f32 * 0.03) % 1.0;
-        sess.send_input(InputAction::PointerMoveAbs {
-            x: 0.1 + 0.8 * t,
-            y: 0.5,
-        });
-        step += 1;
+        if synthetic_input {
+            let t = (step as f32 * 0.03) % 1.0;
+            sess.send_input(InputAction::PointerMoveAbs {
+                x: 0.1 + 0.8 * t,
+                y: 0.5,
+            });
+            step += 1;
+        }
         std::thread::sleep(Duration::from_millis(8));
     }
     drain_stop.store(true, std::sync::atomic::Ordering::Release);

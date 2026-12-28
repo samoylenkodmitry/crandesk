@@ -892,7 +892,7 @@ unsafe impl Send for MacInput {}
 impl MacInput {
     pub fn new() -> Self {
         let source = unsafe { mac_kb::create_private_event_source() };
-        let mut inp = Self {
+        Self {
             source,
             pressed_mask: 0,
             held_mods: 0,
@@ -901,9 +901,7 @@ impl MacInput {
             last_pt: None,
             last_click: None,
             bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
-        };
-        inp.reset_all_modifiers();
-        inp
+        }
     }
 
     fn reset_all_modifiers(&mut self) {
@@ -950,7 +948,9 @@ impl MacInput {
 
 impl Drop for MacInput {
     fn drop(&mut self) {
-        self.reset_all_modifiers();
+        if self.held_mods != 0 {
+            self.reset_all_modifiers();
+        }
         if self.pressed_mask != 0 {
             let pt = mouse_location().unwrap_or_default();
             unsafe {

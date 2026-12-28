@@ -240,6 +240,28 @@ fn elevate_realtime_qos() {
     }
 }
 
+/// Suppress host `KIND_CURSOR` echo packets for 200 ms after local pointer movement so delayed
+/// round-trip echoes never pull the cursor backwards mid-stroke.
+const LOCAL_CURSOR_ECHO_SUPPRESS_NS: u64 = 200_000_000;
+
+/// Returns true iff `seq` is strictly newer than `last_seq` in 32-bit wrapping sequence space.
+fn is_newer_cursor_seq(last_seq: Option<u32>, seq: u32) -> bool {
+    match last_seq {
+        None => true,
+        Some(prev) => {
+            let diff = seq.wrapping_sub(prev);
+            diff != 0 && diff < 0x8000_0000
+        }
+    }
+}
+
+/// Returns true when incoming remote cursor telemetry should be accepted rather than suppressed
+/// as a stale echo of recent local pointer motion.
+fn should_accept_remote_cursor(now_ns: u64, last_local_move_ns: u64) -> bool {
+    last_local_move_ns == 0
+        || now_ns.saturating_sub(last_local_move_ns) >= LOCAL_CURSOR_ECHO_SUPPRESS_NS
+}
+
 /// Live connection handle owned by the app or benchmark harness.
 pub struct ViewerSession {
     pub shared: Arc<Mutex<ViewerShared>>,
@@ -251,6 +273,7 @@ pub struct ViewerSession {
     last_viewport_px: Mutex<(u32, u32)>,
     input_seq: AtomicU32,
     input_times: Arc<Mutex<HashMap<u32, u64>>>,
+    last_local_move_ns: Arc<AtomicU64>,
 }
 
 impl ViewerSession {
@@ -659,6 +682,8 @@ impl ViewerSession {
         let rx_bytes_udp = rx_bytes.clone();
         let stats_win_udp = stats_win.clone();
         let ready_udp = udp_ready.clone();
+        let last_local_move_ns = Arc::new(AtomicU64::new(0));
+        let last_local_move_rx = last_local_move_ns.clone();
         thread::Builder::new()
             .name("crandesk-client-udp".into())
             .spawn(move || {
@@ -675,11 +700,13 @@ impl ViewerSession {
                 let connected_at = Instant::now();
                 let mut last_fb = Instant::now() - Duration::from_secs(1);
                 let mut last_health_fb = Instant::now();
+                let mut last_maint = Instant::now();
                 let mut fec_recovered_since_fb = 0u16;
                 let mut max_video_seq = 0u32;
                 let mut last_complete_seq = 0u32;
-                let mut any_frame_received = false;
+                let mut any_keyframe_synced = false;
                 let mut awaiting_recovery = false;
+                let mut last_cursor_seq: Option<u32> = None;
                 ready_udp.store(true, Ordering::Release);
 
                 while !stop_rx.load(Ordering::Acquire) {
@@ -705,6 +732,10 @@ impl ViewerSession {
                                             clk_rx.lock().add(ack.t0_ns, ack.t1_ns, ack.t2_ns, t_rx)
                                         {
                                             latest_rtt_ns = est.rtt_ns;
+                                            let mut sh = shared_rx.lock();
+                                            if sh.stats.samples == 0 {
+                                                sh.stats.rtt_ms = latest_rtt_ns as f32 / 1_000_000.0;
+                                            }
                                         }
                                         if let Some(best) = sel_rx.lock().record(PathSample {
                                             addr: src,
@@ -722,6 +753,16 @@ impl ViewerSession {
                                 }
                                 KIND_CURSOR => {
                                     if let Some(c) = CursorPos::decode(plain) {
+                                        if !is_newer_cursor_seq(last_cursor_seq, c.seq) {
+                                            continue;
+                                        }
+                                        last_cursor_seq = Some(c.seq);
+                                        if !should_accept_remote_cursor(
+                                            t_rx,
+                                            last_local_move_rx.load(Ordering::Acquire),
+                                        ) {
+                                            continue;
+                                        }
                                         let mut sh = shared_rx.lock();
                                         let (dw, dh) = sh.display_size;
                                         let (rx, ry, rw, rh) = sh.region;
@@ -742,7 +783,9 @@ impl ViewerSession {
                                         sh.cursor_disp = (fx, fy);
                                         sh.cursor_norm = new_norm;
                                         sh.cursor_visible = new_vis;
-                                        if changed {
+                                        if changed
+                                            && cfg!(any(target_os = "ios", target_os = "android"))
+                                        {
                                             sh.bump_ui();
                                         }
                                     }
@@ -763,7 +806,7 @@ impl ViewerSession {
                                                 log::warn!("tile decode err: {e:?}");
                                             }
                                             if decoded.is_ok() {
-                                                any_frame_received = true;
+                                                any_keyframe_synced = true;
                                                 let t_dec1 = now_ns();
                                                 sh.frame_size = (hdr.frame_w as u32, hdr.frame_h as u32);
                                                 if hdr.flags & tile_flags::KEYFRAME != 0 {
@@ -850,38 +893,8 @@ impl ViewerSession {
                                         let completed = video_asm.push(&hdr, frag);
                                         let mut trigger_recovery = false;
                                         if let Some(done) = completed {
-                                            any_frame_received = true;
-                                            if hdr.frame_seq.wrapping_sub(last_complete_seq) < 10_000
-                                            {
-                                                last_complete_seq = hdr.frame_seq;
-                                            }
                                             fec_recovered_since_fb = fec_recovered_since_fb
                                                 .saturating_add(done.recovered_shards);
-                                            // Report LTR confirmations immediately and periodically
-                                            // report FEC-recovered shard counts so the host's
-                                            // ParityController adapts proactively to Wi-Fi loss.
-                                            let report_health = is_ltr
-                                                || (fec_recovered_since_fb > 0
-                                                    && last_health_fb.elapsed()
-                                                        >= Duration::from_millis(150))
-                                                || last_health_fb.elapsed()
-                                                    >= Duration::from_millis(500);
-                                            if report_health {
-                                                let fb = Feedback {
-                                                    last_complete_frame: last_complete_seq,
-                                                    request_keyframe: false,
-                                                    lost_packets: fec_recovered_since_fb
-                                                        .min(FEEDBACK_FORCE_IDR_SENTINEL - 1),
-                                                };
-                                                let mut raw = [0u8; FEEDBACK_LEN];
-                                                fb.encode(&mut raw);
-                                                if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
-                                                    let _ = udp_r
-                                                        .send_to(pbuf.datagram(), *target_rx.lock());
-                                                }
-                                                fec_recovered_since_fb = 0;
-                                                last_health_fb = Instant::now();
-                                            }
                                             ready_jobs.clear();
                                             let job = VideoJob {
                                                 codec: hdr.codec,
@@ -906,19 +919,74 @@ impl ViewerSession {
                                                 trigger_recovery = true;
                                                 awaiting_recovery = true;
                                             }
-                                            for ready in ready_jobs.drain(..) {
-                                                if ready.is_key || ready.is_ltr_refresh {
-                                                    awaiting_recovery = false;
+                                            if ready_jobs.is_empty() {
+                                                // Orphaned P-frame completed before our first IDR
+                                                // ever arrived (e.g. initial IDR dropped over Wi-Fi):
+                                                // NEVER mark startup synced or ACK it as healthy!
+                                                // If an IDR is actively streaming in `video_asm`,
+                                                // let it finish instead of triggering a colliding IDR.
+                                                if !any_keyframe_synced
+                                                    && !video_asm.has_active_keyframe(
+                                                        Duration::from_millis(80),
+                                                    )
+                                                {
+                                                    awaiting_recovery = true;
+                                                    trigger_recovery = true;
                                                 }
-                                                let _ = vdec_tx.send(ready);
+                                            } else {
+                                                any_keyframe_synced = true;
+                                                let mut got_recovery = false;
+                                                for ready in ready_jobs.drain(..) {
+                                                    if ready
+                                                        .frame_seq
+                                                        .wrapping_sub(last_complete_seq)
+                                                        < 10_000
+                                                    {
+                                                        last_complete_seq = ready.frame_seq;
+                                                    }
+                                                    if ready.is_key || ready.is_ltr_refresh {
+                                                        awaiting_recovery = false;
+                                                        got_recovery = true;
+                                                    }
+                                                    let _ = vdec_tx.send(ready);
+                                                }
+                                                // Confirm recovery/LTR frames immediately and
+                                                // periodically report FEC-recovered shard counts
+                                                // so the host's ParityController & streak adapt.
+                                                let report_health = got_recovery
+                                                    || is_ltr
+                                                    || (fec_recovered_since_fb > 0
+                                                        && last_health_fb.elapsed()
+                                                            >= Duration::from_millis(150))
+                                                    || last_health_fb.elapsed()
+                                                        >= Duration::from_millis(500);
+                                                if report_health {
+                                                    let fb = Feedback {
+                                                        last_complete_frame: last_complete_seq,
+                                                        request_keyframe: false,
+                                                        lost_packets: fec_recovered_since_fb
+                                                            .min(FEEDBACK_FORCE_IDR_SENTINEL - 1),
+                                                    };
+                                                    let mut raw = [0u8; FEEDBACK_LEN];
+                                                    fb.encode(&mut raw);
+                                                    if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                                        let _ = udp_r.send_to(
+                                                            pbuf.datagram(),
+                                                            *target_rx.lock(),
+                                                        );
+                                                    }
+                                                    fec_recovered_since_fb = 0;
+                                                    last_health_fb = Instant::now();
+                                                }
                                             }
                                         }
                                         // Fast packet-loss detection: prune any incomplete frame > 2
                                         // behind the newest arrived frame and immediately gate
                                         // orphaned P-frames until a clean recovery IDR/LTR arrives.
-                                        let lost = video_asm.prune_older_than_seq(max_video_seq, 2);
-                                        if lost > 0 {
-                                            hist_rx.lock().record_dropped(lost as u64);
+                                        let lost_stats = video_asm
+                                            .prune_older_than_seq_detailed(max_video_seq, 2);
+                                        if lost_stats.frames > 0 {
+                                            hist_rx.lock().record_dropped(lost_stats.frames as u64);
                                             video_gate.on_lost_incomplete();
                                             awaiting_recovery = true;
                                             trigger_recovery = true;
@@ -926,11 +994,18 @@ impl ViewerSession {
                                         if trigger_recovery
                                             && last_fb.elapsed() > Duration::from_millis(200)
                                         {
+                                            let lost_packets = if lost_stats.missing_packets > 0 {
+                                                (lost_stats.missing_packets as u16)
+                                                    .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1)
+                                            } else if !any_keyframe_synced {
+                                                FEEDBACK_FORCE_IDR_SENTINEL
+                                            } else {
+                                                1
+                                            };
                                             let fb = Feedback {
                                                 last_complete_frame: last_complete_seq,
                                                 request_keyframe: true,
-                                                lost_packets: (lost.max(1) as u16)
-                                                    .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1),
+                                                lost_packets,
                                             };
                                             let mut raw = [0u8; FEEDBACK_LEN];
                                             fb.encode(&mut raw);
@@ -949,48 +1024,51 @@ impl ViewerSession {
                             if matches!(
                                 e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            // Static-desktop self-healing over lossy Wi-Fi:
-                            // (a) Prune any incomplete partial frame stalled >150 ms with no
-                            //     subsequent frame arriving and request a clean recovery IDR.
-                            // (b) If no first frame arrived within 250 ms of connecting, ask
-                            //     the host to retransmit its cached IDR immediately.
-                            // (c) While `awaiting_recovery` is active (e.g. a recovery Feedback
-                            //     or IDR was dropped over Wi-Fi), keep retrying every 220 ms so
-                            //     the viewer can NEVER permanently freeze on a static desktop.
-                            let expired = video_asm.prune_expired(Duration::from_millis(150));
-                            let stalled_startup = !any_frame_received
-                                && connected_at.elapsed() > Duration::from_millis(250);
-                            if expired > 0 {
-                                hist_rx.lock().record_dropped(expired as u64);
-                                video_gate.on_lost_incomplete();
-                                awaiting_recovery = true;
-                            }
-                            if (expired > 0 || stalled_startup || awaiting_recovery)
-                                && last_fb.elapsed() > Duration::from_millis(220)
-                            {
-                                let fb = Feedback {
-                                    last_complete_frame: last_complete_seq,
-                                    request_keyframe: true,
-                                    lost_packets: if stalled_startup
-                                        || (awaiting_recovery && expired == 0)
-                                    {
-                                        FEEDBACK_FORCE_IDR_SENTINEL
-                                    } else {
-                                        (expired as u16)
-                                            .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1)
-                                    },
-                                };
-                                let mut raw = [0u8; FEEDBACK_LEN];
-                                fb.encode(&mut raw);
-                                if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
-                                    let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
-                                }
-                                last_fb = Instant::now();
-                            }
-                        }
+                            ) => {}
                         Err(_) => break,
+                    }
+
+                    // Periodic self-healing maintenance runs regardless of incoming UDP cursor or
+                    // P-frame traffic so continuous traffic can NEVER starve stalled-IDR recovery:
+                    // (a) Prune any incomplete partial frame stalled >150 ms with actual missing
+                    //     packet count so the host's ParityController raises FEC immediately.
+                    // (b) If no first keyframe synced within 250 ms of connecting, request an IDR.
+                    // (c) While `awaiting_recovery` is active, retry every 220 ms until synced.
+                    if last_maint.elapsed() >= Duration::from_millis(40) {
+                        last_maint = Instant::now();
+                        let expired = video_asm.prune_expired_detailed(Duration::from_millis(150));
+                        let active_idr = video_asm.has_active_keyframe(Duration::from_millis(80));
+                        let stalled_startup = !any_keyframe_synced
+                            && !active_idr
+                            && connected_at.elapsed() > Duration::from_millis(250);
+                        if expired.frames > 0 {
+                            hist_rx.lock().record_dropped(expired.frames as u64);
+                            video_gate.on_lost_incomplete();
+                            awaiting_recovery = true;
+                        }
+                        if (expired.frames > 0
+                            || stalled_startup
+                            || (awaiting_recovery && !active_idr))
+                            && last_fb.elapsed() > Duration::from_millis(220)
+                        {
+                            let lost_packets = if expired.missing_packets > 0 {
+                                (expired.missing_packets as u16)
+                                    .clamp(1, FEEDBACK_FORCE_IDR_SENTINEL - 1)
+                            } else {
+                                FEEDBACK_FORCE_IDR_SENTINEL
+                            };
+                            let fb = Feedback {
+                                last_complete_frame: last_complete_seq,
+                                request_keyframe: true,
+                                lost_packets,
+                            };
+                            let mut raw = [0u8; FEEDBACK_LEN];
+                            fb.encode(&mut raw);
+                            if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                            }
+                            last_fb = Instant::now();
+                        }
                     }
                 }
             })
@@ -1170,6 +1248,7 @@ impl ViewerSession {
             last_viewport_px: Mutex::new((0, 0)),
             input_seq: AtomicU32::new(1),
             input_times,
+            last_local_move_ns,
         })
     }
 
@@ -1186,14 +1265,20 @@ impl ViewerSession {
             times.insert(seq, t_in);
         }
         if let InputAction::PointerMoveAbs { x, y } = action {
+            self.last_local_move_ns.store(t_in, Ordering::Release);
             let mut sh = self.shared.lock();
             let (rx, ry, rw, rh) = sh.region;
             let fx = x.clamp(0.0, 1.0);
             let fy = y.clamp(0.0, 1.0);
+            let was_vis = sh.cursor_visible;
             sh.cursor_disp = (fx, fy);
             sh.cursor_norm = ((fx - rx) / rw.max(0.001), (fy - ry) / rh.max(0.001));
             sh.cursor_visible = true;
-            sh.bump_ui();
+            // Desktop uses the native OS cursor directly; avoid triggering 500 Hz UI
+            // recompositions on every mouse move while keeping mobile's virtual cursor live.
+            if cfg!(any(target_os = "ios", target_os = "android")) || !was_vis {
+                sh.bump_ui();
+            }
         }
         let mut raw = Vec::with_capacity(64);
         encode_input_datagram(seq, t_in, &action, &mut raw);
@@ -1461,5 +1546,34 @@ mod tests {
         // Decoder recreation resets counters cleanly without false positives.
         tr.reset();
         assert_eq!(tr.on_submit(1, 1, 0, t0 + Duration::from_millis(450)), (0, false));
+    }
+
+    #[test]
+    fn cursor_seq_monotonicity_and_local_echo_suppression_prevent_jitter() {
+        use super::{
+            LOCAL_CURSOR_ECHO_SUPPRESS_NS, is_newer_cursor_seq, should_accept_remote_cursor,
+        };
+
+        assert!(is_newer_cursor_seq(None, 1));
+        assert!(is_newer_cursor_seq(Some(50), 51));
+        assert!(!is_newer_cursor_seq(Some(50), 50));
+        assert!(!is_newer_cursor_seq(Some(50), 49));
+        assert!(is_newer_cursor_seq(Some(u32::MAX), 0));
+        assert!(!is_newer_cursor_seq(Some(0), u32::MAX));
+
+        // Before any local pointer motion, remote host cursor updates are accepted.
+        assert!(should_accept_remote_cursor(1_000_000, 0));
+        // During and right after active local motion (<200 ms), stale host echoes are suppressed.
+        let t_move = 10_000_000_000u64;
+        assert!(!should_accept_remote_cursor(t_move + 15_000_000, t_move));
+        assert!(!should_accept_remote_cursor(
+            t_move + LOCAL_CURSOR_ECHO_SUPPRESS_NS - 1,
+            t_move
+        ));
+        // Once local motion settles for >=200 ms, remote updates resume cleanly.
+        assert!(should_accept_remote_cursor(
+            t_move + LOCAL_CURSOR_ECHO_SUPPRESS_NS,
+            t_move
+        ));
     }
 }

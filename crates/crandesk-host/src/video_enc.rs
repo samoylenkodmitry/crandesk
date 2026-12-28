@@ -121,8 +121,37 @@ mod macos_vt {
     };
 
     /// Desktop text quantizer cap: crisp 4:4:4 chroma fidelity while keeping Wi-Fi keyframe
-    /// bursts compact (~260 KB vs ~950 KB at QP 16) for zero dropped frames.
-    const DEFAULT_CRANDESK_MAX_QP: u8 = 18;
+    /// bursts compact for reliable zero-drop delivery.
+    const DEFAULT_CRANDESK_MAX_QP: u8 = 20;
+
+    /// Scales target bitrate cleanly by encoded pixel area relative to 4K UHD so 720p/1080p
+    /// streams do not receive 60 Mbps budgets that inflate single IDRs to 600+ KB over Wi-Fi.
+    pub(super) fn effective_bitrate_bps(requested_bps: u64, width: u32, height: u32) -> u64 {
+        let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
+        const UHD_PIXELS: u64 = 3840 * 2160;
+        let clamped_req = requested_bps.clamp(10_000_000, 160_000_000);
+        let scaled = ((clamped_req as u128 * pixels as u128) / UHD_PIXELS as u128) as u64;
+        scaled.clamp(10_000_000, clamped_req)
+    }
+
+    /// Advances the encoder's presentation timeline by at most `2` frame periods per frame so
+    /// idle desktop pauses cannot accumulate multi-megabyte VideoToolbox token buckets that turn
+    /// the next recovery IDR into a Wi-Fi-saturating burst.
+    pub(super) fn advance_presentation(
+        last_pres: Option<Duration>,
+        last_wall: Duration,
+        elapsed: Duration,
+        fps: u32,
+    ) -> Duration {
+        let max_step = Duration::from_secs_f64(2.0 / fps.clamp(1, 240) as f64);
+        match last_pres {
+            None => Duration::ZERO,
+            Some(last) => {
+                let delta = elapsed.saturating_sub(last_wall);
+                last + delta.clamp(Duration::from_micros(1), max_step)
+            }
+        }
+    }
     use parking_lot::Mutex;
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -171,6 +200,7 @@ mod macos_vt {
         sync_rx: Option<Receiver<EncodedFrame>>,
         staging: Vec<u8>,
         started: Instant,
+        last_wall: Duration,
         last_pres: Option<Duration>,
         next_submit_id: u64,
     }
@@ -286,9 +316,10 @@ mod macos_vt {
             } else {
                 (None, None)
             };
+            let effective_bps = effective_bitrate_bps(bitrate_bps, width, height);
             let shared = Arc::new(CallbackShared {
                 meta_queue: Mutex::new(VecDeque::with_capacity(8)),
-                adaptive_qp: Mutex::new(AdaptiveQp::new(bitrate_bps)),
+                adaptive_qp: Mutex::new(AdaptiveQp::new(effective_bps)),
                 sink,
                 sync_tx,
             });
@@ -296,7 +327,7 @@ mod macos_vt {
                 width,
                 height,
                 fps,
-                bitrate_bps,
+                effective_bps,
                 max_qp_value,
                 bit_depth,
                 strict_rate,
@@ -307,7 +338,7 @@ mod macos_vt {
                 width,
                 height,
                 fps,
-                bitrate_bps,
+                bitrate_bps: effective_bps,
                 max_qp_value,
                 bit_depth,
                 strict_rate,
@@ -318,6 +349,7 @@ mod macos_vt {
                 sync_rx,
                 staging: Vec::new(),
                 started: Instant::now(),
+                last_wall: Duration::ZERO,
                 last_pres: None,
                 next_submit_id: 1,
             })
@@ -366,9 +398,8 @@ mod macos_vt {
 
         fn next_presentation(&mut self) -> Duration {
             let elapsed = self.started.elapsed();
-            let pres = self
-                .last_pres
-                .map_or(elapsed, |last| elapsed.max(last + Duration::from_micros(1)));
+            let pres = advance_presentation(self.last_pres, self.last_wall, elapsed, self.fps);
+            self.last_wall = elapsed;
             self.last_pres = Some(pres);
             pres
         }
@@ -1077,5 +1108,46 @@ mod annex_b_tests {
             Some((au2, false))
         );
         assert!(combined.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn effective_bitrate_scales_by_resolution_and_presentation_caps_idle_gaps() {
+        use super::macos_vt::{advance_presentation, effective_bitrate_bps};
+        use std::time::Duration;
+
+        // 720p scales down to the 10 Mbps floor instead of keeping a 60 Mbps 4K budget.
+        assert_eq!(effective_bitrate_bps(60_000_000, 1280, 720), 10_000_000);
+        // 3200x1800 is ~69.4% of 4K pixel area (~41.6 Mbps).
+        let qhd_plus = effective_bitrate_bps(60_000_000, 3200, 1800);
+        assert!(
+            (40_000_000..=43_000_000).contains(&qhd_plus),
+            "expected ~41.7 Mbps for 3200x1800, got {qhd_plus}"
+        );
+        // 4K keeps full 60 Mbps budget.
+        assert_eq!(effective_bitrate_bps(60_000_000, 3840, 2160), 60_000_000);
+
+        // First frame starts at t=0; active 60 fps delta is preserved; 2 s idle pause is capped
+        // at 2 frame periods (~33.3 ms) so VideoToolbox never accrues a multi-MB burst budget.
+        let p0 = advance_presentation(None, Duration::ZERO, Duration::from_millis(5), 60);
+        assert_eq!(p0, Duration::ZERO);
+        let p1 = advance_presentation(
+            Some(p0),
+            Duration::from_millis(5),
+            Duration::from_millis(21),
+            60,
+        );
+        assert_eq!(p1, Duration::from_millis(16));
+        let p2 = advance_presentation(
+            Some(p1),
+            Duration::from_millis(21),
+            Duration::from_millis(2021),
+            60,
+        );
+        let delta = p2 - p1;
+        assert!(
+            delta >= Duration::from_millis(32) && delta <= Duration::from_millis(35),
+            "expected capped ~33.3 ms step after 2s pause, got {delta:?}"
+        );
     }
 }

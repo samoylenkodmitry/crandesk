@@ -11,7 +11,8 @@ pub mod tile;
 
 pub use adaptive::{AdaptiveController, StreamChoice};
 pub use fec_video::{
-    CompletedVideo, FecVideoReassembler, choose_video_parity_count, encode_video_parity_shards,
+    CompletedVideo, FecVideoReassembler, PruneStats, choose_video_parity_count,
+    choose_video_parity_count_with_streak, encode_video_parity_shards,
 };
 pub use pairing::{
     ApprovalDecision, KnownPeer, KnownPeersStore, PendingApprovalRecord, TrustStore, TrustedPeer,
