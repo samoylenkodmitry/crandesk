@@ -13,7 +13,7 @@ use crandesk_proto::{
     now_ns,
     session::{DatagramTx, client_handshake, tune_udp_interactive},
     wire::{
-        CursorPos, FEEDBACK_FORCE_IDR_SENTINEL, FEEDBACK_LEN, Feedback, KIND_CURSOR,
+        CursorPos, FEEDBACK_EXT_LEN, FEEDBACK_FORCE_IDR_SENTINEL, Feedback, KIND_CURSOR,
         KIND_PROBE_ACK, KIND_TILE, KIND_VIDEO, PROBE_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN,
         VideoHeader, encode_input_datagram, tile_flags, video_flags,
     },
@@ -447,6 +447,8 @@ impl ViewerSession {
         let hist = Arc::new(Mutex::new(LatencyHistogram::new()));
         let rx_bytes = Arc::new(AtomicU64::new(0));
         let stats_win = Arc::new(Mutex::new((Instant::now(), 0u32)));
+        let live_rtt_us = Arc::new(AtomicU32::new(0));
+        let live_recv_kbps = Arc::new(AtomicU32::new(0));
         let udp_ready = Arc::new(AtomicBool::new(false));
 
         // Dedicated hardware video decode thread so UDP receive & RTT probes never stall.
@@ -474,6 +476,8 @@ impl ViewerSession {
         let vdec_udp = udp.clone();
         let vdec_udp_tx = udp_tx.clone();
         let vdec_target = active_target.clone();
+        let vdec_live_rtt = live_rtt_us.clone();
+        let vdec_live_kbps = live_recv_kbps.clone();
         thread::Builder::new()
             .name("crandesk-client-vdec".into())
             .spawn(move || {
@@ -523,9 +527,11 @@ impl ViewerSession {
                                         last_complete_frame: last_seen_seq,
                                         request_keyframe: true,
                                         lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                                        rtt_us: vdec_live_rtt.load(Ordering::Relaxed),
+                                        recv_kbps: vdec_live_kbps.load(Ordering::Relaxed),
                                     };
-                                    let mut raw = [0u8; FEEDBACK_LEN];
-                                    fb.encode(&mut raw);
+                                    let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                                    fb.encode_ext(&mut raw);
                                     if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
                                         let _ =
                                             vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
@@ -587,9 +593,11 @@ impl ViewerSession {
                                     last_complete_frame: job.frame_seq,
                                     request_keyframe: true,
                                     lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                                    rtt_us: vdec_live_rtt.load(Ordering::Relaxed),
+                                    recv_kbps: vdec_live_kbps.load(Ordering::Relaxed),
                                 };
-                                let mut raw = [0u8; FEEDBACK_LEN];
-                                fb.encode(&mut raw);
+                                let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                                fb.encode_ext(&mut raw);
                                 if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
                                     let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
                                 }
@@ -623,9 +631,11 @@ impl ViewerSession {
                                 last_complete_frame: job.frame_seq,
                                 request_keyframe: true,
                                 lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                                rtt_us: vdec_live_rtt.load(Ordering::Relaxed),
+                                recv_kbps: vdec_live_kbps.load(Ordering::Relaxed),
                             };
-                            let mut raw = [0u8; FEEDBACK_LEN];
-                            fb.encode(&mut raw);
+                            let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                            fb.encode_ext(&mut raw);
                             if vdec_udp_tx.seal(&raw, &mut pbuf).is_ok() {
                                 let _ = vdec_udp.send_to(pbuf.datagram(), *vdec_target.lock());
                             }
@@ -707,6 +717,8 @@ impl ViewerSession {
         let in_times_rx = input_times.clone();
         let rx_bytes_udp = rx_bytes.clone();
         let stats_win_udp = stats_win.clone();
+        let live_rtt_udp = live_rtt_us.clone();
+        let live_kbps_udp = live_recv_kbps.clone();
         let ready_udp = udp_ready.clone();
         let last_local_move_ns = Arc::new(AtomicU64::new(0));
         let last_local_move_rx = last_local_move_ns.clone();
@@ -727,6 +739,8 @@ impl ViewerSession {
                 let mut last_fb = Instant::now() - Duration::from_secs(1);
                 let mut last_health_fb = Instant::now();
                 let mut last_maint = Instant::now();
+                let mut recv_win_start = Instant::now();
+                let mut recv_win_bytes = 0u64;
                 let mut fec_recovered_since_fb = 0u16;
                 let mut max_video_seq = 0u32;
                 let mut last_complete_seq = 0u32;
@@ -740,6 +754,16 @@ impl ViewerSession {
                         Ok((n, src)) => {
                             let t_rx = now_ns();
                             rx_bytes_udp.fetch_add(n as u64, Ordering::Relaxed);
+                            recv_win_bytes = recv_win_bytes.saturating_add(n as u64);
+                            let recv_el = recv_win_start.elapsed();
+                            if recv_el >= Duration::from_millis(250) {
+                                let kbps = ((recv_win_bytes as f64 * 8.0)
+                                    / (recv_el.as_secs_f64() * 1000.0))
+                                    .min(u32::MAX as f64) as u32;
+                                live_kbps_udp.store(kbps, Ordering::Relaxed);
+                                recv_win_bytes = 0;
+                                recv_win_start = Instant::now();
+                            }
                             let Ok(plain) = udp_rx.open(&mut buf[..n]) else {
                                 log::warn!("udp_rx.open failed (len={n})");
                                 continue;
@@ -754,6 +778,13 @@ impl ViewerSession {
                                             t_rx.saturating_sub(ack.t0_ns)
                                                 .saturating_sub(ack.t2_ns.saturating_sub(ack.t1_ns));
                                         let kind = PathKind::classify_ip(src.ip());
+                                        // Record instantaneous active-path RTT so host ABR sees
+                                        // both queuing spikes and rapid link upgrades immediately.
+                                        if *target_rx.lock() == src {
+                                            let rtt_us = (rtt_ns / 1_000)
+                                                .clamp(1, u32::MAX as u64) as u32;
+                                            live_rtt_udp.store(rtt_us, Ordering::Relaxed);
+                                        }
                                         if let Some(est) =
                                             clk_rx.lock().add(ack.t0_ns, ack.t1_ns, ack.t2_ns, t_rx)
                                         {
@@ -894,9 +925,11 @@ impl ViewerSession {
                                                     last_complete_frame: 0,
                                                     request_keyframe: true,
                                                     lost_packets: FEEDBACK_FORCE_IDR_SENTINEL,
+                                                    rtt_us: live_rtt_udp.load(Ordering::Relaxed),
+                                                    recv_kbps: live_kbps_udp.load(Ordering::Relaxed),
                                                 };
-                                                let mut raw = [0u8; FEEDBACK_LEN];
-                                                fb.encode(&mut raw);
+                                                let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                                                fb.encode_ext(&mut raw);
                                                 if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
                                                     let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
                                                 }
@@ -985,18 +1018,22 @@ impl ViewerSession {
                                                     || is_ltr
                                                     || (fec_recovered_since_fb > 0
                                                         && last_health_fb.elapsed()
-                                                            >= Duration::from_millis(150))
+                                                            >= Duration::from_millis(120))
                                                     || last_health_fb.elapsed()
-                                                        >= Duration::from_millis(500);
+                                                        >= Duration::from_millis(180);
                                                 if report_health {
                                                     let fb = Feedback {
                                                         last_complete_frame: last_complete_seq,
                                                         request_keyframe: false,
                                                         lost_packets: fec_recovered_since_fb
                                                             .min(FEEDBACK_FORCE_IDR_SENTINEL - 1),
+                                                        rtt_us: live_rtt_udp
+                                                            .load(Ordering::Relaxed),
+                                                        recv_kbps: live_kbps_udp
+                                                            .load(Ordering::Relaxed),
                                                     };
-                                                    let mut raw = [0u8; FEEDBACK_LEN];
-                                                    fb.encode(&mut raw);
+                                                    let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                                                    fb.encode_ext(&mut raw);
                                                     if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
                                                         let _ = udp_r.send_to(
                                                             pbuf.datagram(),
@@ -1034,9 +1071,11 @@ impl ViewerSession {
                                                 last_complete_frame: last_complete_seq,
                                                 request_keyframe: true,
                                                 lost_packets,
+                                                rtt_us: live_rtt_udp.load(Ordering::Relaxed),
+                                                recv_kbps: live_kbps_udp.load(Ordering::Relaxed),
                                             };
-                                            let mut raw = [0u8; FEEDBACK_LEN];
-                                            fb.encode(&mut raw);
+                                            let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                                            fb.encode_ext(&mut raw);
                                             if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
                                                 let _ = udp_r
                                                     .send_to(pbuf.datagram(), *target_rx.lock());
@@ -1074,6 +1113,15 @@ impl ViewerSession {
                             video_gate.on_lost_incomplete();
                             awaiting_recovery = true;
                         }
+                        let recv_el = recv_win_start.elapsed();
+                        if recv_el >= Duration::from_millis(250) {
+                            let kbps = ((recv_win_bytes as f64 * 8.0)
+                                / (recv_el.as_secs_f64() * 1000.0))
+                                .min(u32::MAX as f64) as u32;
+                            live_kbps_udp.store(kbps, Ordering::Relaxed);
+                            recv_win_bytes = 0;
+                            recv_win_start = Instant::now();
+                        }
                         if (expired.frames > 0
                             || stalled_startup
                             || (awaiting_recovery && !active_idr))
@@ -1089,13 +1137,36 @@ impl ViewerSession {
                                 last_complete_frame: last_complete_seq,
                                 request_keyframe: true,
                                 lost_packets,
+                                rtt_us: live_rtt_udp.load(Ordering::Relaxed),
+                                recv_kbps: live_kbps_udp.load(Ordering::Relaxed),
                             };
-                            let mut raw = [0u8; FEEDBACK_LEN];
-                            fb.encode(&mut raw);
+                            let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                            fb.encode_ext(&mut raw);
                             if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
                                 let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
                             }
                             last_fb = Instant::now();
+                        } else if any_keyframe_synced
+                            && !awaiting_recovery
+                            && last_health_fb.elapsed() >= Duration::from_millis(350)
+                        {
+                            // Periodic idle link-health heartbeat so host ABR sees Wi-Fi
+                            // recovery (e.g. 2.4 GHz -> 5 GHz switch) even on a static desktop.
+                            let fb = Feedback {
+                                last_complete_frame: last_complete_seq,
+                                request_keyframe: false,
+                                lost_packets: fec_recovered_since_fb
+                                    .min(FEEDBACK_FORCE_IDR_SENTINEL - 1),
+                                rtt_us: live_rtt_udp.load(Ordering::Relaxed),
+                                recv_kbps: live_kbps_udp.load(Ordering::Relaxed),
+                            };
+                            let mut raw = [0u8; FEEDBACK_EXT_LEN];
+                            fb.encode_ext(&mut raw);
+                            if udp_tx_fb.seal(&raw, &mut pbuf).is_ok() {
+                                let _ = udp_r.send_to(pbuf.datagram(), *target_rx.lock());
+                            }
+                            fec_recovered_since_fb = 0;
+                            last_health_fb = Instant::now();
                         }
                     }
                 }
@@ -1123,48 +1194,62 @@ impl ViewerSession {
         }
 
         // Thread 1: UDP probe loop (fast 25 ms startup burst locks onto true min RTT in <120 ms,
-        // then settles to 750 ms keepalive / path-racing cadence).
-        let send_probes = {
-            let udp = udp.clone();
-            let udp_tx = udp_tx.clone();
-            let selector = selector.clone();
-            let mut seq = 0u32;
-            move || {
-                let cands = selector.lock().candidates();
-                let mut pbuf = PacketBuf::new();
-                for (i, (addr, _kind)) in cands.into_iter().enumerate() {
-                    if !addr.is_ipv4() {
-                        continue;
-                    }
-                    seq = seq.wrapping_add(1);
-                    let probe = Probe {
-                        seq,
-                        path_tag: i as u16,
-                        t0_ns: now_ns(),
-                    };
-                    let mut raw = [0u8; PROBE_LEN];
-                    probe.encode(&mut raw);
-                    if udp_tx.seal(&raw, &mut pbuf).is_ok() {
-                        let _ = udp.send_to(pbuf.datagram(), addr);
-                    }
-                }
-            }
-        };
+        // then probes the active path every 200 ms for responsive ABR RTT tracking and races all
+        // candidates every 800 ms for instant LAN/Thunderbolt failover).
+        let probe_udp = udp.clone();
+        let probe_udp_tx = udp_tx.clone();
+        let probe_selector = selector.clone();
+        let probe_active_target = active_target.clone();
         let stop_probe = stop.clone();
         thread::Builder::new()
             .name("crandesk-client-probe".into())
             .spawn(move || {
-                let mut sender = send_probes;
+                let mut seq = 0u32;
                 let mut count = 0u32;
+                let mut pbuf = PacketBuf::new();
                 while !stop_probe.load(Ordering::Acquire) {
-                    sender();
+                    let probe_all = count < 12 || count % 4 == 0;
+                    if probe_all {
+                        let cands = probe_selector.lock().candidates();
+                        for (i, (addr, _kind)) in cands.into_iter().enumerate() {
+                            if !addr.is_ipv4() {
+                                continue;
+                            }
+                            seq = seq.wrapping_add(1);
+                            let probe = Probe {
+                                seq,
+                                path_tag: i as u16,
+                                t0_ns: now_ns(),
+                            };
+                            let mut raw = [0u8; PROBE_LEN];
+                            probe.encode(&mut raw);
+                            if probe_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                let _ = probe_udp.send_to(pbuf.datagram(), addr);
+                            }
+                        }
+                    } else {
+                        let active = *probe_active_target.lock();
+                        if active.is_ipv4() {
+                            seq = seq.wrapping_add(1);
+                            let probe = Probe {
+                                seq,
+                                path_tag: 0,
+                                t0_ns: now_ns(),
+                            };
+                            let mut raw = [0u8; PROBE_LEN];
+                            probe.encode(&mut raw);
+                            if probe_udp_tx.seal(&raw, &mut pbuf).is_ok() {
+                                let _ = probe_udp.send_to(pbuf.datagram(), active);
+                            }
+                        }
+                    }
                     count += 1;
                     let wait = if count < 6 {
                         Duration::from_millis(25)
                     } else if count < 12 {
                         Duration::from_millis(120)
                     } else {
-                        Duration::from_millis(750)
+                        Duration::from_millis(200)
                     };
                     thread::sleep(wait);
                 }

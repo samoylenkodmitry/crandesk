@@ -273,6 +273,13 @@ pub trait VideoEncoder: Send {
     fn in_flight(&self) -> usize {
         0
     }
+    /// Adjusts target bitrate dynamically in-place (zero session reopen when supported).
+    fn set_bitrate(&mut self, _bitrate_bps: u64) {}
+    /// Enables or disables the desktop crispness `max_qp` ceiling; returns `true` when the
+    /// encoder reopened its session (so the caller should force an IDR).
+    fn set_max_qp_enabled(&mut self, _enabled: bool) -> bool {
+        false
+    }
     /// Waits up to `timeout` until the encoder worker is idle so poll-based capturers (Linux X11
     /// `XShmGetImage`) capture fresh pixels right when the encoder is ready rather than queuing
     /// stale frames in a mailbox or contending on PCIe/GPU bandwidth.
