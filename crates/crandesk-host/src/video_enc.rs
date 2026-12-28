@@ -25,6 +25,7 @@ pub fn open_video_encoder(
     fps: u32,
     bitrate_bps: u64,
     profile: VideoProfile,
+    allow_max_qp_cap: bool,
     sink: Option<VideoOutputSink>,
     #[cfg(target_os = "macos")] ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
     #[cfg(not(target_os = "macos"))] _ltr_tracker: Option<()>,
@@ -39,12 +40,15 @@ pub fn open_video_encoder(
             fps,
             bitrate_bps,
             profile,
+            allow_max_qp_cap,
             sink,
             ltr_tracker,
         ) {
             Ok(e) => {
                 log::info!(
-                    "VideoToolbox {codec:?} {profile:?} encoder opened ({width}x{height}@{fps}, ltr={})",
+                    "VideoToolbox {codec:?} {profile:?} encoder opened ({width}x{height}@{fps}, {:.1} Mbps, max_qp={}, ltr={})",
+                    bitrate_bps as f64 / 1_000_000.0,
+                    allow_max_qp_cap,
                     e.ltr_enabled()
                 );
                 Some(Box::new(e) as Box<dyn VideoEncoder>)
@@ -57,6 +61,7 @@ pub fn open_video_encoder(
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = allow_max_qp_cap;
         if std::env::var("CRANDESK_FORCE_FFMPEG_CLI").ok().as_deref() != Some("1") {
             match crate::lavc_enc::LavcHwEncoder::open(
                 codec,
@@ -104,10 +109,25 @@ pub fn open_video_encoder(
             fps,
             bitrate_bps,
             profile,
+            allow_max_qp_cap,
             sink,
         );
         None
     }
+}
+
+/// Resolution-scaled maximum bitrate ceiling relative to 4K UHD so 720p/1080p streams do not
+/// receive unconstrained 60 Mbps budgets that inflate single IDRs over Wi-Fi, while still
+/// allowing congested ABR budgets below 10 Mbps to pass through untouched.
+pub fn pixel_bitrate_ceiling(max_requested_bps: u64, width: u32, height: u32) -> u64 {
+    let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
+    const UHD_PIXELS: u64 = 3840 * 2160;
+    let clamped_req = max_requested_bps.clamp(1_000_000, 160_000_000);
+    if clamped_req < 10_000_000 {
+        return clamped_req;
+    }
+    let scaled = ((clamped_req as u128 * pixels as u128) / UHD_PIXELS as u128) as u64;
+    scaled.clamp(10_000_000, clamped_req)
 }
 
 #[cfg(target_os = "macos")]
@@ -124,14 +144,10 @@ mod macos_vt {
     /// bursts compact for reliable zero-drop delivery.
     const DEFAULT_CRANDESK_MAX_QP: u8 = 20;
 
-    /// Scales target bitrate cleanly by encoded pixel area relative to 4K UHD so 720p/1080p
-    /// streams do not receive 60 Mbps budgets that inflate single IDRs to 600+ KB over Wi-Fi.
+    /// Scales target bitrate cleanly by encoded pixel area relative to 4K UHD while honoring
+    /// low congested ABR targets down to 1 Mbps.
     pub(super) fn effective_bitrate_bps(requested_bps: u64, width: u32, height: u32) -> u64 {
-        let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
-        const UHD_PIXELS: u64 = 3840 * 2160;
-        let clamped_req = requested_bps.clamp(10_000_000, 160_000_000);
-        let scaled = ((clamped_req as u128 * pixels as u128) / UHD_PIXELS as u128) as u64;
-        scaled.clamp(10_000_000, clamped_req)
+        super::pixel_bitrate_ceiling(requested_bps, width, height)
     }
 
     /// Advances the encoder's presentation timeline by at most `2` frame periods per frame so
@@ -191,6 +207,7 @@ mod macos_vt {
         fps: u32,
         bitrate_bps: u64,
         max_qp_value: Option<u8>,
+        allow_max_qp_cap: bool,
         bit_depth: BitDepth,
         strict_rate: bool,
         enc: Encoder,
@@ -284,6 +301,7 @@ mod macos_vt {
             fps: u32,
             bitrate_bps: u64,
             profile: VideoProfile,
+            allow_max_qp_cap: bool,
             sink: Option<VideoOutputSink>,
             ltr_tracker: Option<Arc<Mutex<LtrTracker>>>,
         ) -> Result<Self, String> {
@@ -317,18 +335,23 @@ mod macos_vt {
                 (None, None)
             };
             let effective_bps = effective_bitrate_bps(bitrate_bps, width, height);
+            let mut adaptive_qp = AdaptiveQp::new(effective_bps);
+            if !allow_max_qp_cap {
+                adaptive_qp.commit_cap(false, Instant::now());
+            }
             let shared = Arc::new(CallbackShared {
                 meta_queue: Mutex::new(VecDeque::with_capacity(8)),
-                adaptive_qp: Mutex::new(AdaptiveQp::new(effective_bps)),
+                adaptive_qp: Mutex::new(adaptive_qp),
                 sink,
                 sync_tx,
             });
+            let initial_qp = allow_max_qp_cap.then_some(max_qp_value).flatten();
             let enc = build_session(
                 width,
                 height,
                 fps,
                 effective_bps,
-                max_qp_value,
+                initial_qp,
                 bit_depth,
                 strict_rate,
                 shared.clone(),
@@ -340,6 +363,7 @@ mod macos_vt {
                 fps,
                 bitrate_bps: effective_bps,
                 max_qp_value,
+                allow_max_qp_cap,
                 bit_depth,
                 strict_rate,
                 enc,
@@ -356,6 +380,9 @@ mod macos_vt {
         }
 
         fn maybe_adapt_qp_cap(&mut self) -> bool {
+            if !self.allow_max_qp_cap {
+                return false;
+            }
             let Some(qp_val) = self.max_qp_value else {
                 return false;
             };
@@ -464,6 +491,59 @@ mod macos_vt {
 
         fn in_flight(&self) -> usize {
             self.enc.in_flight()
+        }
+
+        fn set_bitrate(&mut self, bitrate_bps: u64) {
+            let target = bitrate_bps.clamp(1_000_000, 160_000_000);
+            let diff = target.abs_diff(self.bitrate_bps);
+            // Skip tiny <5% jitter updates to avoid unnecessary VTSessionSetProperty churn.
+            if diff.saturating_mul(20) < self.bitrate_bps.max(1) {
+                return;
+            }
+            self.bitrate_bps = target;
+            self.enc.set_bitrate(target);
+        }
+
+        fn set_max_qp_enabled(&mut self, enabled: bool) -> bool {
+            if self.allow_max_qp_cap == enabled {
+                return false;
+            }
+            self.allow_max_qp_cap = enabled;
+            let Some(qp_val) = self.max_qp_value else {
+                return false;
+            };
+            let next_qp = enabled.then_some(qp_val);
+            match build_session(
+                self.width,
+                self.height,
+                self.fps,
+                self.bitrate_bps,
+                next_qp,
+                self.bit_depth,
+                self.strict_rate,
+                self.shared.clone(),
+            ) {
+                Ok(new_enc) => {
+                    log::info!(
+                        "VideoToolbox ABR max_qp -> {} (bitrate={:.1} Mbps)",
+                        if enabled { "ON" } else { "OFF" },
+                        self.bitrate_bps as f64 / 1_000_000.0
+                    );
+                    self.enc = new_enc;
+                    let mut aqp = AdaptiveQp::new(self.bitrate_bps);
+                    aqp.commit_cap(enabled, Instant::now());
+                    *self.shared.adaptive_qp.lock() = aqp;
+                    self.shared.meta_queue.lock().clear();
+                    if let Some(ref ltr) = self.ltr_tracker {
+                        ltr.lock().reset();
+                    }
+                    true
+                }
+                Err(e) => {
+                    log::warn!("VideoToolbox ABR max_qp swap failed: {e}");
+                    false
+                }
+            }
         }
 
         fn submit_async(

@@ -2,6 +2,7 @@
 //! dirty-tile LZ4 codec, multi-path RTT selection, adaptive tile/video switching,
 //! latency percentile histograms, and trusted peer store.
 
+pub mod abr;
 pub mod adaptive;
 pub mod fec_video;
 pub mod pairing;
@@ -9,6 +10,9 @@ pub mod path_select;
 pub mod stats;
 pub mod tile;
 
+pub use abr::{
+    AbrDecision, AbrSample, AbrTier, LinkAbrController, MIN_ABR_BITRATE_BPS, scale_stream_size,
+};
 pub use adaptive::{AdaptiveController, StreamChoice};
 pub use fec_video::{
     CompletedVideo, FecVideoReassembler, PruneStats, choose_video_parity_count,

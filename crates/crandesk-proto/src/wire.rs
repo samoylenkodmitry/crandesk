@@ -323,15 +323,24 @@ pub fn decode_input_datagram(buf: &[u8]) -> Option<(u32, u64, InputAction)> {
     Some((seq, t_input_ns, action))
 }
 
-/// Lightweight receiver-to-host feedback datagram (missing tile/video frame requests).
+/// Lightweight receiver-to-host feedback datagram (missing tile/video frame requests + real-time
+/// link RTT and received throughput telemetry for bidirectional adaptive bitrate control).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Feedback {
     pub last_complete_frame: u32,
     pub request_keyframe: bool,
     pub lost_packets: u16,
+    /// Latest measured active-path RTT in microseconds (`0` = legacy peer / unknown).
+    pub rtt_us: u32,
+    /// Client's measured received media throughput in kbps over recent window (`0` = idle/unknown).
+    pub recv_kbps: u32,
 }
 
+/// Legacy 8-byte wire length (accepted by all CranDesk versions).
 pub const FEEDBACK_LEN: usize = 8;
+/// Extended 16-byte wire length carrying `rtt_us` and `recv_kbps` (backward compatible: legacy
+/// hosts read bytes `0..8`; newer hosts default `rtt_us = 0, recv_kbps = 0` for 8-byte packets).
+pub const FEEDBACK_EXT_LEN: usize = 16;
 
 impl Feedback {
     pub fn encode(&self, out: &mut [u8; FEEDBACK_LEN]) {
@@ -341,14 +350,33 @@ impl Feedback {
         out[4..8].copy_from_slice(&self.last_complete_frame.to_le_bytes());
     }
 
+    pub fn encode_ext(&self, out: &mut [u8; FEEDBACK_EXT_LEN]) {
+        out[0] = KIND_FEEDBACK;
+        out[1] = u8::from(self.request_keyframe);
+        out[2..4].copy_from_slice(&self.lost_packets.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_complete_frame.to_le_bytes());
+        out[8..12].copy_from_slice(&self.rtt_us.to_le_bytes());
+        out[12..16].copy_from_slice(&self.recv_kbps.to_le_bytes());
+    }
+
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < FEEDBACK_LEN || buf[0] != KIND_FEEDBACK {
             return None;
         }
+        let (rtt_us, recv_kbps) = if buf.len() >= FEEDBACK_EXT_LEN {
+            (
+                u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            )
+        } else {
+            (0, 0)
+        };
         Some(Self {
             request_keyframe: buf[1] != 0,
             lost_packets: u16::from_le_bytes([buf[2], buf[3]]),
             last_complete_frame: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            rtt_us,
+            recv_kbps,
         })
     }
 }
@@ -356,6 +384,33 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_ext_roundtrips_and_decodes_legacy_8_byte_packets() {
+        let fb = Feedback {
+            last_complete_frame: 4242,
+            request_keyframe: true,
+            lost_packets: 7,
+            rtt_us: 18_450,
+            recv_kbps: 12_340,
+        };
+        let mut ext = [0u8; FEEDBACK_EXT_LEN];
+        fb.encode_ext(&mut ext);
+        assert_eq!(Feedback::decode(&ext), Some(fb));
+
+        let mut legacy = [0u8; FEEDBACK_LEN];
+        fb.encode(&mut legacy);
+        assert_eq!(
+            Feedback::decode(&legacy),
+            Some(Feedback {
+                last_complete_frame: 4242,
+                request_keyframe: true,
+                lost_packets: 7,
+                rtt_us: 0,
+                recv_kbps: 0,
+            })
+        );
+    }
 
     #[test]
     fn region_tag_cycles_1_through_7_and_preserves_video_flags() {

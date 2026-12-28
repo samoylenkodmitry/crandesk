@@ -21,7 +21,7 @@ use parking_lot::{Condvar, Mutex};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -827,6 +827,14 @@ impl LavcSession {
         }
     }
 
+    fn set_bitrate(&mut self, bitrate_bps: u64) {
+        let br_i = bitrate_bps.clamp(1_000_000, 160_000_000) as i64;
+        unsafe {
+            let _ = (self.av.av_opt_set_int)(self.ctx, c"b".as_ptr(), br_i, 0);
+            let _ = (self.av.av_opt_set_int)(self.ctx, c"maxrate".as_ptr(), br_i, 0);
+        }
+    }
+
     fn encode_bgra(
         &mut self,
         src: &[u8],
@@ -946,6 +954,7 @@ struct Mailbox {
     idle_cv: Condvar,
     stop: AtomicBool,
     in_flight: AtomicUsize,
+    pending_bitrate_bps: AtomicU64,
 }
 
 /// Pipelined asynchronous in-process Linux hardware encoder (`NVENC` / `VA-API`).
@@ -986,6 +995,7 @@ impl LavcHwEncoder {
                 idle_cv: Condvar::new(),
                 stop: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
+                pending_bitrate_bps: AtomicU64::new(0),
             });
             let mb = mailbox.clone();
             let worker = thread::Builder::new()
@@ -1006,6 +1016,10 @@ impl LavcHwEncoder {
                         let Some(job) = job else {
                             continue;
                         };
+                        let next_bps = mb.pending_bitrate_bps.swap(0, Ordering::AcqRel);
+                        if next_bps > 0 {
+                            sess.set_bitrate(next_bps);
+                        }
                         let res = sess.encode_bgra(
                             &job.pixels,
                             job.src_w,
@@ -1084,6 +1098,15 @@ impl VideoEncoder for LavcHwEncoder {
         self.mailbox
             .as_ref()
             .map_or(0, |mb| mb.in_flight.load(Ordering::Acquire))
+    }
+
+    fn set_bitrate(&mut self, bitrate_bps: u64) {
+        let clamped = bitrate_bps.clamp(1_000_000, 160_000_000);
+        if let Some(ref mb) = self.mailbox {
+            mb.pending_bitrate_bps.store(clamped, Ordering::Release);
+        } else if let Some(ref mut sess) = self.sync_session {
+            sess.set_bitrate(clamped);
+        }
     }
 
     fn wait_idle(&self, timeout: std::time::Duration) {

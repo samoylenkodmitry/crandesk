@@ -3,9 +3,11 @@
 
 use crate::{open_native_backend_with_profile, video_enc};
 use crandesk_core::{
-    AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE, PendingApprovalRecord, StreamChoice,
-    TileEncoder, TrustStore, choose_video_parity_count_with_streak, clear_pending_approval,
-    encode_video_parity_shards, packetize_tiles, poll_approval_decision, write_pending_approval,
+    AbrDecision, AbrSample, AbrTier, AdaptiveController, ApprovalDecision, DEFAULT_TILE_SIZE,
+    LinkAbrController, MIN_ABR_BITRATE_BPS, PendingApprovalRecord, StreamChoice, TileEncoder,
+    TrustStore, choose_video_parity_count_with_streak, clear_pending_approval,
+    encode_video_parity_shards, packetize_tiles, poll_approval_decision, scale_stream_size,
+    write_pending_approval,
 };
 use crandesk_proto::{
     Identity, MAGIC, MAX_LAN_UDP_PAYLOAD, PROTOCOL_VERSION, caps,
@@ -29,7 +31,7 @@ use crandesk_proto::{
 use cranvr_proto::{
     fec::{Fec, ParityController},
     message::LossReport,
-    udp_pace::{UdpBurstPacer, send_with_backpressure},
+    udp_pace::{UdpBurstPacer, send_with_backpressure, spin_pause},
     wire::PacketBuf,
 };
 #[cfg(not(target_os = "macos"))]
@@ -813,7 +815,13 @@ fn serve_session(
     let ltr_tracker = Arc::new(Mutex::new(crate::LtrTracker::default()));
     let parity_ctrl = Arc::new(Mutex::new(ParityController::new(0.0, 0.30)));
     let packets_sent_window = Arc::new(AtomicU32::new(0));
+    let video_bytes_sent_window = Arc::new(AtomicU64::new(0));
+    let last_sent_rate_at = Arc::new(Mutex::new(Instant::now()));
     let idr_loss_streak = Arc::new(AtomicU8::new(0));
+    let abr_ctrl = Arc::new(Mutex::new(LinkAbrController::new(
+        bitrate_bps,
+        Instant::now(),
+    )));
 
     // On macOS, `CGEventPost(kCGHIDEventTap)` completes in ~3 microseconds (non-blocking), so
     // injecting directly inside the realtime `crandesk-host-udp` thread eliminates Condvar/thread
@@ -887,7 +895,10 @@ fn serve_session(
     let ltr_udp = ltr_tracker.clone();
     let parity_udp = parity_ctrl.clone();
     let packets_sent_udp = packets_sent_window.clone();
+    let video_bytes_udp = video_bytes_sent_window.clone();
+    let last_sent_rate_udp = last_sent_rate_at.clone();
     let idr_streak_udp = idr_loss_streak.clone();
+    let abr_udp = abr_ctrl.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let disc_hints_s = peer_hints.clone();
@@ -914,6 +925,7 @@ fn serve_session(
                 }
                 true
             };
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut dispatch_input = |action: crandesk_proto::message::InputAction| {
                 #[cfg(target_os = "macos")]
                 {
@@ -998,6 +1010,7 @@ fn serve_session(
                                         let mut cur = peer_udp_rx.lock();
                                         if cur.is_none() {
                                             *cur = Some(src);
+                                            abr_udp.lock().set_path(src.ip(), Instant::now());
                                         }
                                     }
                                     let ack = ProbeAck {
@@ -1018,6 +1031,7 @@ fn serve_session(
                                 if last_peer_src != Some(src) {
                                     last_peer_src = Some(src);
                                     *peer_udp_rx.lock() = Some(src);
+                                    abr_udp.lock().set_path(src.ip(), Instant::now());
                                 }
                                 if !ctrl_allow_udp.load(Ordering::Acquire) {
                                     continue;
@@ -1042,6 +1056,7 @@ fn serve_session(
                                 if last_peer_src != Some(src) {
                                     last_peer_src = Some(src);
                                     *peer_udp_rx.lock() = Some(src);
+                                    abr_udp.lock().set_path(src.ip(), Instant::now());
                                 }
                                 if let Some(fb) = Feedback::decode(plain) {
                                     #[cfg(target_os = "macos")]
@@ -1050,38 +1065,68 @@ fn serve_session(
                                             .lock()
                                             .on_frames_confirmed_through(fb.last_complete_frame);
                                     }
+                                    let now = Instant::now();
                                     let sent = packets_sent_udp.swap(0, Ordering::AcqRel);
-                                    if sent > 0 || fb.request_keyframe {
-                                        let expected = sent.max(1);
-                                        let (lost_pkts, units_lost) = if fb.request_keyframe {
-                                            let pkts = if fb.lost_packets
-                                                == FEEDBACK_FORCE_IDR_SENTINEL
-                                            {
-                                                // Force-IDR / startup stall sentinel without a
-                                                // packet tally still indicates severe burst loss.
-                                                (expected / 5).max(1)
-                                            } else {
-                                                u32::from(fb.lost_packets).max(1).min(expected)
-                                            };
-                                            (pkts, 1)
+                                    let sent_bytes = video_bytes_udp.swap(0, Ordering::AcqRel);
+                                    let sent_bps = {
+                                        let mut prev = last_sent_rate_udp.lock();
+                                        let secs = now.duration_since(*prev).as_secs_f64();
+                                        *prev = now;
+                                        if secs >= 0.02 {
+                                            ((sent_bytes as f64 * 8.0) / secs) as u64
                                         } else {
-                                            (u32::from(fb.lost_packets).min(expected), 0)
-                                        };
-                                        parity_udp.lock().on_report(&LossReport {
-                                            packets_expected: expected,
-                                            packets_received: expected.saturating_sub(lost_pkts),
-                                            packets_recovered: if fb.request_keyframe {
-                                                0
+                                            0
+                                        }
+                                    };
+                                    let (expected_pkts, lost_pkts) =
+                                        if sent > 0 || fb.request_keyframe {
+                                            let expected = sent.max(1);
+                                            let (lost, units_lost) = if fb.request_keyframe {
+                                                let pkts = if fb.lost_packets
+                                                    == FEEDBACK_FORCE_IDR_SENTINEL
+                                                {
+                                                    // Force-IDR / startup stall sentinel without a
+                                                    // packet tally still indicates severe burst loss.
+                                                    (expected / 5).max(1)
+                                                } else {
+                                                    u32::from(fb.lost_packets)
+                                                        .max(1)
+                                                        .min(expected)
+                                                };
+                                                (pkts, 1)
                                             } else {
-                                                lost_pkts
-                                            },
-                                            units_complete: u32::from(!fb.request_keyframe),
-                                            units_recovered: u32::from(
-                                                !fb.request_keyframe && lost_pkts > 0,
-                                            ),
-                                            units_lost,
-                                        });
-                                    }
+                                                (u32::from(fb.lost_packets).min(expected), 0)
+                                            };
+                                            parity_udp.lock().on_report(&LossReport {
+                                                packets_expected: expected,
+                                                packets_received: expected.saturating_sub(lost),
+                                                packets_recovered: if fb.request_keyframe {
+                                                    0
+                                                } else {
+                                                    lost
+                                                },
+                                                units_complete: u32::from(!fb.request_keyframe),
+                                                units_recovered: u32::from(
+                                                    !fb.request_keyframe && lost > 0,
+                                                ),
+                                                units_lost,
+                                            });
+                                            (expected, lost)
+                                        } else {
+                                            (0, 0)
+                                        };
+                                    abr_udp.lock().on_sample(
+                                        AbrSample {
+                                            rtt_us: (fb.rtt_us > 0).then_some(fb.rtt_us),
+                                            recv_kbps: (fb.recv_kbps > 0).then_some(fb.recv_kbps),
+                                            sent_bps,
+                                            packets_expected: expected_pkts,
+                                            packets_lost: lost_pkts,
+                                            frame_lost: fb.request_keyframe,
+                                            tx_enobufs: false,
+                                        },
+                                        now,
+                                    );
                                     if fb.request_keyframe {
                                         let next_streak = idr_streak_udp
                                             .load(Ordering::Acquire)
@@ -1369,6 +1414,8 @@ fn serve_session(
         udp_tx: &crandesk_proto::session::DatagramTx,
         parity_ctrl: &Mutex<ParityController>,
         packets_sent_window: &AtomicU32,
+        video_bytes_sent_window: &AtomicU64,
+        abr_decision: AbrDecision,
         idr_loss_streak: u8,
         au: &[u8],
         is_key: bool,
@@ -1383,7 +1430,7 @@ fn serve_session(
         t_cap: u64,
         t_enc: u64,
         udp_dst: SocketAddr,
-    ) -> u32 {
+    ) -> (u32, bool) {
         st.frame_seq = st.frame_seq.wrapping_add(1);
         let fseq = st.frame_seq;
         let max_payload = max_udp_payload_for(udp_dst.ip());
@@ -1419,6 +1466,37 @@ fn serve_session(
                 pacer.on_congestion();
             }
         }
+        // Under ABR congestion (<35 Mbps target), apply rate-matched 4-packet micro-pacing so
+        // even medium 10-70 packet P-frames glide cleanly under a constrained Wi-Fi radio's
+        // drain rate instead of overflowing AP/NIC rings and spiking RTT.
+        let abr_pace_rate = if is_key {
+            abr_decision.keyframe_pacing_bps
+        } else {
+            abr_decision.pframe_pacing_bps
+        };
+        let rate_pace_us = abr_pace_rate.filter(|_| total_packets > 4).map(|bps| {
+            let bits_per_group = 4u64 * (max_payload as u64) * 8;
+            (bits_per_group.saturating_mul(1_000_000) / bps.max(1_000_000)).clamp(100, 4_500)
+        });
+        let pace_t0 = Instant::now();
+        let pace_budget = if is_key {
+            Duration::from_millis(35)
+        } else {
+            Duration::from_millis(14)
+        };
+        let pace_step = |idx: usize, pacer: &UdpBurstPacer| {
+            if let Some(us) = rate_pace_us {
+                if idx % 4 == 3 && idx + 1 < total_packets && pace_t0.elapsed() < pace_budget {
+                    if us <= 600 {
+                        spin_pause(Duration::from_micros(us));
+                    } else {
+                        thread::sleep(Duration::from_micros(us));
+                    }
+                }
+            } else {
+                pacer.after_packet(idx, total_packets);
+            }
+        };
 
         let mut base_flags = video_flags::pack_region_tag(region_tag);
         if is_key {
@@ -1434,6 +1512,7 @@ fn serve_session(
             base_flags |= video_flags::LTR_REFRESH;
         }
 
+        let mut hit_enobufs = false;
         for idx in 0..frag_count {
             let off = idx * max_chunk;
             let end = (off + max_chunk).min(au.len());
@@ -1463,11 +1542,13 @@ fn serve_session(
                     send_with_backpressure(|| udp.send_to(st.pbuf.datagram(), udp_dst));
                 if let Err(e) = res {
                     log::warn!("video udp.send_to failed (len={}): {e}", st.pbuf.datagram().len());
+                    hit_enobufs = true;
                 } else if congested {
+                    hit_enobufs = true;
                     pacer.on_congestion();
                 }
             }
-            pacer.after_packet(idx, total_packets);
+            pace_step(idx, &pacer);
         }
 
         if parity_count > 0 {
@@ -1514,19 +1595,26 @@ fn serve_session(
                                 "video fec udp.send_to failed (len={}): {e}",
                                 pbuf.datagram().len()
                             );
+                            hit_enobufs = true;
                         } else if congested {
+                            hit_enobufs = true;
                             pacer.on_congestion();
                         }
                     }
-                    pacer.after_packet(frag_count + p_idx as usize, total_packets);
+                    pace_step(frag_count + p_idx as usize, &pacer);
                 },
             );
         }
         packets_sent_window.fetch_add(total_packets as u32, Ordering::Relaxed);
+        video_bytes_sent_window.fetch_add(
+            (au.len() + total_packets * VIDEO_HEADER_LEN + (parity_count as usize) * max_chunk)
+                as u64,
+            Ordering::Relaxed,
+        );
         if is_key {
             st.last_idr_sent = Instant::now();
         }
-        fseq
+        (fseq, hit_enobufs)
     }
 
     let sender_state = Arc::new(Mutex::new(VideoSenderState {
@@ -1549,6 +1637,8 @@ fn serve_session(
         let done_cb = session_done.clone();
         let parity_cb = parity_ctrl.clone();
         let pkts_sent_cb = packets_sent_window.clone();
+        let bytes_sent_cb = video_bytes_sent_window.clone();
+        let abr_cb = abr_ctrl.clone();
         let idr_streak_cb = idr_loss_streak.clone();
         let enc_gen_cb = encoder_gen.clone();
         #[cfg(target_os = "macos")]
@@ -1566,13 +1656,16 @@ fn serve_session(
             let Some(udp_dst) = *peer_cb.lock() else {
                 return;
             };
+            let abr_dec = abr_cb.lock().decision();
             let mut st = st_arc.lock();
-            let fseq = send_video_au(
+            let (fseq, hit_enobufs) = send_video_au(
                 &mut st,
                 &udp_cb,
                 &udp_tx_cb,
                 &parity_cb,
                 &pkts_sent_cb,
+                &bytes_sent_cb,
+                abr_dec,
                 idr_streak_cb.load(Ordering::Acquire),
                 &unit.au,
                 unit.is_key,
@@ -1588,6 +1681,15 @@ fn serve_session(
                 unit.t_encode_ns,
                 udp_dst,
             );
+            if hit_enobufs {
+                abr_cb.lock().on_sample(
+                    AbrSample {
+                        tx_enobufs: true,
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                );
+            }
             #[cfg(target_os = "macos")]
             if let Some(tok) = unit.ltr_token {
                 ltr_cb.lock().note_sent_ns(fseq, tok, now_ns());
@@ -1608,7 +1710,16 @@ fn serve_session(
     let mut tile_enc = TileEncoder::new(DEFAULT_TILE_SIZE);
     let mut adaptive = AdaptiveController::new();
     let mut video_encoder: Option<Box<dyn crate::VideoEncoder>> = None;
-    let mut video_dims = (0u32, 0u32, 0u32, 0u32, WireVideoCodec::H264);
+    let mut video_dims = (
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        WireVideoCodec::H264,
+        video_profile,
+    );
+    let mut active_profile = video_profile;
+    let mut last_abr_tier = AbrTier::Ultra;
     let mut hw_video_available = true;
     #[cfg(target_os = "macos")]
     if cfg.allow_video
@@ -1627,17 +1738,18 @@ fn serve_session(
             enc_fps,
             bitrate_bps,
             video_profile,
+            true,
             Some(video_sink.clone()),
             Some(ltr_tracker.clone()),
         );
         if video_encoder.is_some() {
-            video_dims = (sw, sh, sw, sh, WireVideoCodec::Hevc);
+            video_dims = (sw, sh, sw, sh, WireVideoCodec::Hevc, video_profile);
         }
     }
     let mut sent_initial_sync = false;
     let mut last_send = Instant::now() - Duration::from_secs(1);
     #[cfg(target_os = "macos")]
-    let mut still_frame: Option<(crate::CapturedFrame, Instant, bool)> = None;
+    let mut still_frame: Option<(crate::CapturedFrame, Instant, bool, (u32, u32))> = None;
 
     while !session_done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
         let target = *peer_udp.lock();
@@ -1691,9 +1803,11 @@ fn serve_session(
             capturer.set_client_viewport(vw, vh);
             #[cfg(target_os = "macos")]
             if let Some((sw, sh)) = capturer.current_stream_size()
-                && let Some((ref mut cached, ref mut at, ref mut needs_refresh)) = still_frame
-                && (cached.target_width != sw || cached.target_height != sh)
+                && let Some((ref mut cached, ref mut at, ref mut needs_refresh, ref mut raw_sz)) =
+                    still_frame
+                && *raw_sz != (sw, sh)
             {
+                *raw_sz = (sw, sh);
                 cached.target_width = sw;
                 cached.target_height = sh;
                 *at = Instant::now() - Duration::from_secs(1);
@@ -1702,7 +1816,52 @@ fn serve_session(
         }
         pref_codec = codec_mode;
         max_fps = fps;
-        bitrate_bps = br;
+        if br != bitrate_bps {
+            bitrate_bps = br;
+            abr_ctrl.lock().set_max_bitrate(bitrate_bps);
+        }
+
+        // Evaluate current bidirectional ABR tier, chroma profile, bitrate, and FPS cap.
+        let (abr_dec, abr_ewma_rtt_ms) = {
+            let guard = abr_ctrl.lock();
+            (guard.decision(), guard.ewma_rtt_ms())
+        };
+        let effective_profile = if abr_dec.prefer_full_chroma {
+            video_profile
+        } else {
+            crate::VideoProfile::Yuv420_8
+        };
+        if effective_profile != active_profile {
+            active_profile = effective_profile;
+            capturer.set_video_profile(effective_profile);
+        }
+        if abr_dec.tier != last_abr_tier {
+            let promoted = abr_dec.tier < last_abr_tier;
+            log::info!(
+                "ABR tier {} -> {} (target={:.1} Mbps, scale={:.2}x, profile={effective_profile:?}, max_qp={}, fps_cap={:?}, rtt={:.1} ms)",
+                last_abr_tier.label(),
+                abr_dec.tier.label(),
+                abr_dec.target_bps as f64 / 1_000_000.0,
+                abr_dec.resolution_scale,
+                abr_dec.allow_max_qp_cap,
+                abr_dec.fps_cap,
+                abr_ewma_rtt_ms
+            );
+            last_abr_tier = abr_dec.tier;
+            // When bandwidth recovers on a static desktop, immediately schedule a crisp refresh
+            // frame so text snaps back to native resolution & 4:4:4 without waiting for mouse motion.
+            if promoted {
+                #[cfg(target_os = "macos")]
+                if let Some((_, ref mut at, ref mut needs_refresh, _)) = still_frame {
+                    *at = Instant::now() - Duration::from_secs(1);
+                    *needs_refresh = true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    capturer.request_static_capture();
+                }
+            }
+        }
 
         #[cfg(target_os = "linux")]
         if let Some(ref venc) = video_encoder {
@@ -1746,6 +1905,8 @@ fn serve_session(
                         &udp_tx,
                         &parity_ctrl,
                         &packets_sent_window,
+                        &video_bytes_sent_window,
+                        abr_dec,
                         idr_loss_streak.load(Ordering::Acquire),
                         &au,
                         true,
@@ -1765,16 +1926,25 @@ fn serve_session(
                     continue;
                 }
                 #[cfg(target_os = "macos")]
-                if let Some((ref mut cached, _, ref mut needs_refresh)) = still_frame
+                if let Some((ref mut cached, _, ref mut needs_refresh, raw_sz)) = still_frame
                     && video_encoder.as_ref().is_some_and(|v| v.in_flight() == 0)
                 {
                     cached.t_capture_ns = now_ns();
-                    let (sw, sh) = cached.stream_size();
+                    let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, abr_dec.resolution_scale);
+                    cached.target_width = sw;
+                    cached.target_height = sh;
+                    let actual_bps = abr_dec
+                        .target_bps
+                        .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
+                        .max(MIN_ABR_BITRATE_BPS);
                     if let Some(ref venc) = video_encoder
-                        && video_dims != (sw, sh, sw, sh, venc.codec())
+                        && video_dims != (sw, sh, sw, sh, venc.codec(), effective_profile)
                     {
                         let wc = venc.codec();
-                        let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+                        let enc_fps = active_display
+                            .refresh_hz
+                            .min(abr_dec.fps_cap.map_or(max_fps, |cap| max_fps.min(cap)))
+                            .clamp(1, 240);
                         encoder_gen.fetch_add(1, Ordering::AcqRel);
                         drop(video_encoder.take());
                         sender_state.lock().cached_idr.invalidate();
@@ -1785,18 +1955,25 @@ fn serve_session(
                             sw,
                             sh,
                             enc_fps,
-                            bitrate_bps,
-                            video_profile,
+                            actual_bps,
+                            effective_profile,
+                            abr_dec.allow_max_qp_cap,
                             Some(video_sink.clone()),
                             Some(ltr_tracker.clone()),
                         );
-                        video_dims = (sw, sh, sw, sh, wc);
+                        video_dims = (sw, sh, sw, sh, wc, effective_profile);
                     }
                     if let Some(ref mut venc) = video_encoder {
+                        venc.set_bitrate(actual_bps);
+                        let qp_swapped = venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap);
                         let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
-                        let rec = match rec_code {
-                            RECOVERY_LTR => crate::RecoveryRequest::LtrOrIdr,
-                            _ => crate::RecoveryRequest::ForceIdr,
+                        let rec = if qp_swapped {
+                            crate::RecoveryRequest::ForceIdr
+                        } else {
+                            match rec_code {
+                                RECOVERY_LTR => crate::RecoveryRequest::LtrOrIdr,
+                                _ => crate::RecoveryRequest::ForceIdr,
+                            }
                         };
                         let meta = crate::EncodedVideoMeta {
                             width: sw as u16,
@@ -1830,21 +2007,31 @@ fn serve_session(
                     capturer.request_static_capture();
                 }
             }
-            // (b) 110 ms post-motion stillness crispness refinement (snaps text back to peak QP).
+            // (b) 110 ms post-motion stillness crispness refinement (snaps text back to peak QP
+            // and also re-sharpens a static desktop immediately when ABR promotes back to Ultra).
             #[cfg(target_os = "macos")]
-            if let Some((ref mut cached, at, ref mut needs_refresh)) = still_frame
+            if let Some((ref mut cached, at, ref mut needs_refresh, raw_sz)) = still_frame
                 && *needs_refresh
                 && at.elapsed() >= Duration::from_millis(110)
                 && video_encoder.as_ref().is_none_or(|v| v.in_flight() == 0)
             {
                 *needs_refresh = false;
                 cached.t_capture_ns = now_ns();
-                let (sw, sh) = cached.stream_size();
+                let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, abr_dec.resolution_scale);
+                cached.target_width = sw;
+                cached.target_height = sh;
+                let actual_bps = abr_dec
+                    .target_bps
+                    .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
+                    .max(MIN_ABR_BITRATE_BPS);
                 if let Some(ref venc) = video_encoder
-                    && video_dims != (sw, sh, sw, sh, venc.codec())
+                    && video_dims != (sw, sh, sw, sh, venc.codec(), effective_profile)
                 {
                     let wc = venc.codec();
-                    let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+                    let enc_fps = active_display
+                        .refresh_hz
+                        .min(abr_dec.fps_cap.map_or(max_fps, |cap| max_fps.min(cap)))
+                        .clamp(1, 240);
                     encoder_gen.fetch_add(1, Ordering::AcqRel);
                     drop(video_encoder.take());
                     sender_state.lock().cached_idr.invalidate();
@@ -1855,17 +2042,20 @@ fn serve_session(
                         sw,
                         sh,
                         enc_fps,
-                        bitrate_bps,
-                        video_profile,
+                        actual_bps,
+                        effective_profile,
+                        abr_dec.allow_max_qp_cap,
                         Some(video_sink.clone()),
                         Some(ltr_tracker.clone()),
                     );
-                    video_dims = (sw, sh, sw, sh, wc);
+                    video_dims = (sw, sh, sw, sh, wc, effective_profile);
                     recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                 }
                 if let Some(ref mut venc) = video_encoder {
+                    venc.set_bitrate(actual_bps);
+                    let qp_swapped = venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap);
                     let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
-                    let rec = if rec_code != RECOVERY_NONE {
+                    let rec = if qp_swapped || rec_code != RECOVERY_NONE {
                         crate::RecoveryRequest::ForceIdr
                     } else {
                         crate::RecoveryRequest::None
@@ -1899,9 +2089,10 @@ fn serve_session(
             continue;
         };
 
-        // Respect max_fps without dropping vsync-jittered SCStream frames (60 Hz callbacks can
-        // legitimately arrive 15.5 ms apart; 80% guard prevents halving 60 fps -> 30 fps).
-        let min_interval = Duration::from_secs_f64(0.80 / max_fps.max(1) as f64);
+        // Respect max_fps (and any active ABR congestion FPS cap) without dropping vsync-jittered
+        // SCStream frames when unconstrained (80% guard prevents halving 60 fps -> 30 fps).
+        let eff_max_fps = abr_dec.fps_cap.map_or(max_fps, |cap| max_fps.min(cap)).max(1);
+        let min_interval = Duration::from_secs_f64(0.80 / eff_max_fps as f64);
         let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
         let mut recovery = match rec_code {
             RECOVERY_IDR => crate::RecoveryRequest::ForceIdr,
@@ -1912,11 +2103,9 @@ fn serve_session(
             recovery = crate::RecoveryRequest::ForceIdr;
         }
         let force = !matches!(recovery, crate::RecoveryRequest::None);
-        if !force
-            && !frame.has_native_pb()
-            && frame.pre_encoded.is_none()
-            && last_send.elapsed() < min_interval
-        {
+        let pace_fps = abr_dec.fps_cap.is_some()
+            || (!frame.has_native_pb() && frame.pre_encoded.is_none());
+        if !force && pace_fps && last_send.elapsed() < min_interval {
             continue;
         }
         let ack_seq = last_input_seq.load(Ordering::Acquire);
@@ -2028,14 +2217,24 @@ fn serve_session(
             } else {
                 WireVideoCodec::H264
             };
-            let (sw, sh) = frame.stream_size();
+            let (raw_sw, raw_sh) = frame.stream_size();
+            let (sw, sh) = scale_stream_size(raw_sw, raw_sh, abr_dec.resolution_scale);
+            frame.target_width = sw;
+            frame.target_height = sh;
+            let actual_bps = abr_dec
+                .target_bps
+                .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
+                .max(MIN_ABR_BITRATE_BPS);
             // On macOS, VtEncoder downscales arbitrary capture sizes dynamically via
             // VTPixelTransferSession; on Linux, FFmpeg rawvideo stdin requires exact input dims.
             #[cfg(target_os = "macos")]
-            let desired_dims = (sw, sh, sw, sh, wc);
+            let desired_dims = (sw, sh, sw, sh, wc, effective_profile);
             #[cfg(not(target_os = "macos"))]
-            let desired_dims = (frame.width, frame.height, sw, sh, wc);
-            let enc_fps = active_display.refresh_hz.min(max_fps).clamp(1, 240);
+            let desired_dims = (frame.width, frame.height, sw, sh, wc, effective_profile);
+            let enc_fps = active_display
+                .refresh_hz
+                .min(abr_dec.fps_cap.map_or(max_fps, |cap| max_fps.min(cap)))
+                .clamp(1, 240);
             if video_encoder.is_none() || video_dims != desired_dims {
                 // Bump generation and drop the previous encoder BEFORE opening the new one so
                 // any frames flushed during old session teardown are discarded instead of racing
@@ -2054,8 +2253,9 @@ fn serve_session(
                     sw,
                     sh,
                     enc_fps,
-                    bitrate_bps,
-                    video_profile,
+                    actual_bps,
+                    effective_profile,
+                    abr_dec.allow_max_qp_cap,
                     Some(video_sink.clone()),
                     ltr_arg,
                 );
@@ -2066,6 +2266,10 @@ fn serve_session(
                 recovery = crate::RecoveryRequest::ForceIdr;
             }
             if let Some(ref mut venc) = video_encoder {
+                venc.set_bitrate(actual_bps);
+                if venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap) {
+                    recovery = crate::RecoveryRequest::ForceIdr;
+                }
                 let meta = crate::EncodedVideoMeta {
                     width: sw as u16,
                     height: sh as u16,
@@ -2087,8 +2291,8 @@ fn serve_session(
                                     crate::CapturedFrame {
                                         width: frame.width,
                                         height: frame.height,
-                                        target_width: frame.target_width,
-                                        target_height: frame.target_height,
+                                        target_width: raw_sw,
+                                        target_height: raw_sh,
                                         stride: frame.stride,
                                         is_bgra: frame.is_bgra,
                                         pixels: Vec::new(),
@@ -2102,6 +2306,7 @@ fn serve_session(
                                     },
                                     Instant::now(),
                                     true,
+                                    (raw_sw, raw_sh),
                                 ));
                             }
                         } else if rec_code != RECOVERY_NONE || frame.force_idr {
