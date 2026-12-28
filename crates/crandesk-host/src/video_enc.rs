@@ -1230,4 +1230,154 @@ mod annex_b_tests {
             "expected capped ~33.3 ms step after 2s pause, got {delta:?}"
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_place_bitrate_drop_preserves_still_region_and_progressive_p_frames_refine() {
+        use cranvr_vt::{BitDepth, ChromaLocation, Decoder, Encoder, EncoderConfig, PixelBuffer};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let w = 640usize;
+        let h = 360usize;
+        let make_frame = |phase: usize| -> (PixelBuffer, Vec<u8>) {
+            let mut pb = PixelBuffer::new_bgra(w, h).unwrap();
+            let mut ref_y = vec![0u8; w * h];
+            pb.with_bgra_mut(|data, stride| {
+                for y in 0..h {
+                    let row = &mut data[y * stride..y * stride + w * 4];
+                    for x in 0..w {
+                        let moving = x >= (w * 65 / 100);
+                        let (r, g, b) = if !moving {
+                            let line = (y % 20) < 10;
+                            let stroke = ((x % 8) == 1 || (y % 20) == 2) && ((x % 8) < 6);
+                            if line && stroke {
+                                (235u8, 238u8, 244u8)
+                            } else {
+                                (26u8, 28u8, 34u8)
+                            }
+                        } else {
+                            let sy = y.wrapping_add(phase * 17);
+                            let line = (sy % 20) < 10;
+                            let stroke = ((x % 8) == 1 || (sy % 20) == 2) && ((x % 8) < 6);
+                            if line && stroke {
+                                (245u8, 200u8, 100u8)
+                            } else {
+                                (32u8, 36u8, 46u8)
+                            }
+                        };
+                        let o = x * 4;
+                        row[o] = b;
+                        row[o + 1] = g;
+                        row[o + 2] = r;
+                        row[o + 3] = 255;
+                        let yf = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                        ref_y[y * w + x] = yf.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            });
+            (pb, ref_y)
+        };
+        let psnr_region = |a: &[u8], b: &[u8], x0: usize, x1: usize| -> f64 {
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for y in 0..h {
+                for x in x0..x1 {
+                    let d = a[y * w + x] as f64 - b[y * w + x] as f64;
+                    sum += d * d;
+                    cnt += 1;
+                }
+            }
+            let mse = sum / cnt.max(1) as f64;
+            if mse <= 1e-9 {
+                99.0
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            }
+        };
+
+        let frames: Vec<(PixelBuffer, Vec<u8>)> = (0..8).map(make_frame).collect();
+        let cfg = EncoderConfig {
+            width: w as u32,
+            height: h as u32,
+            fps: 30.0,
+            bitrate_bps: 3_000_000,
+            full_range: true,
+            strict_rate: false,
+            key_every: None,
+            max_qp: None,
+            real_time: true,
+            chroma_location: ChromaLocation::Left,
+            bit_depth: BitDepth::Eight444,
+        };
+        let (tx, rx) = mpsc::channel();
+        let enc = Encoder::new(&cfg, tx).unwrap();
+        let (dtx, drx) = mpsc::channel();
+        let mut dec: Option<Decoder> = None;
+
+        let mut run_one = |i: usize, phase: usize, key: bool| -> (f64, f64) {
+            let (ref pb, ref ref_y) = frames[phase];
+            enc.encode(
+                pb,
+                Duration::from_micros(i as u64 * 33_333),
+                i as u64 + 1,
+                key,
+            )
+            .unwrap();
+            let ef = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if dec.is_none() {
+                dec = Some(
+                    Decoder::with_luma(ef.config_nals.as_ref().unwrap(), dtx.clone()).unwrap(),
+                );
+            }
+            dec.as_mut()
+                .unwrap()
+                .decode(ef.timestamp_ns, &ef.data)
+                .unwrap();
+            let df = drx.recv_timeout(Duration::from_secs(5)).unwrap();
+            (
+                psnr_region(ref_y, &df.luma, 0, w * 65 / 100),
+                psnr_region(ref_y, &df.luma, w * 65 / 100, w),
+            )
+        };
+
+        let (still_idr, _) = run_one(0, 0, true);
+        enc.set_bitrate(10_000_000);
+        let mut still_refined = still_idr;
+        for i in 1..=6 {
+            let (sp, _) = run_one(i, 0, false);
+            still_refined = sp;
+        }
+        assert!(
+            still_refined >= still_idr,
+            "progressive P-frames must improve or preserve still PSNR ({still_idr:.1} -> {still_refined:.1} dB)"
+        );
+
+        // Drop bitrate IN-PLACE to 600 kbps while the right 35% scrolls: the still left 65% must
+        // NEVER blur!
+        enc.set_bitrate(600_000);
+        let mut still_min = 99.0f64;
+        let mut move_during = 0.0f64;
+        for i in 7..=16 {
+            let (sp, mp) = run_one(i, (i - 6) % 8, false);
+            still_min = still_min.min(sp);
+            move_during = mp;
+        }
+        assert!(
+            still_min >= still_refined - 0.5,
+            "still desktop regions must not blur during in-place motion throttle ({still_refined:.1} -> min {still_min:.1} dB)"
+        );
+
+        // Once motion stops, lifting bitrate in-place with P-frames (NO IDR) refines the moved area.
+        enc.set_bitrate(10_000_000);
+        let mut move_refined = move_during;
+        for i in 17..=22 {
+            let (_, mp) = run_one(i, 2, false);
+            move_refined = mp;
+        }
+        assert!(
+            move_refined >= 38.0,
+            "post-motion progressive P-frames must converge to >=38 dB, got {move_refined:.1} dB"
+        );
+    }
 }
