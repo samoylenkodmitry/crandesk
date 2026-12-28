@@ -606,6 +606,22 @@ impl AppController {
         !self.disk_cache.lock().pending_approvals.is_empty()
     }
 
+    /// Reads the cached pending-approval flag with zero disk I/O (safe on the UI main thread).
+    pub fn has_pending_approvals_cached(&self) -> bool {
+        !self.disk_cache.lock().pending_approvals.is_empty()
+    }
+
+    /// Reads the UI epoch with zero disk I/O (safe on the UI main thread's `about_to_wait`).
+    pub fn ui_epoch_fast(&self) -> u64 {
+        let sh_epoch = self.shared.lock().ui_epoch;
+        let l_epoch = self.lobby_epoch.load(Ordering::Acquire);
+        #[cfg(target_os = "android")]
+        let a_epoch = android_host_jni::state_epoch();
+        #[cfg(not(target_os = "android"))]
+        let a_epoch = 0u64;
+        sh_epoch.wrapping_add(l_epoch).wrapping_add(a_epoch).max(1)
+    }
+
     pub fn autostart_enabled(&self) -> bool {
         autostart::is_enabled()
     }

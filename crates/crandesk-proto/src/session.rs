@@ -200,6 +200,17 @@ pub fn tune_tcp(stream: &TcpStream) {
 
 /// Tunes a UDP socket for low-latency bursts without dropping keyframes or stalling in Wi-Fi power-save.
 pub fn tune_udp(sock: &UdpSocket) {
+    tune_udp_with_qos(sock, 0x80, 5);
+}
+
+/// Tunes a client UDP socket carrying tiny interactive input/probe/feedback packets for highest
+/// 802.11e WMM Voice (`AC_VO`, DSCP EF) hardware priority so mouse moves, clicks, and keystrokes
+/// jump strictly ahead of both bulk (`AC_BE`) traffic and 4K video (`AC_VI`) bursts.
+pub fn tune_udp_interactive(sock: &UdpSocket) {
+    tune_udp_with_qos(sock, 0xB8, 6);
+}
+
+fn tune_udp_with_qos(sock: &UdpSocket, ip_tos: i32, apple_service_type: i32) {
     let sock_ref = socket2::SockRef::from(sock);
     let _ = sock_ref.set_send_buffer_size(SOCKET_BUFFER);
     let _ = sock_ref.set_recv_buffer_size(SOCKET_BUFFER);
@@ -207,9 +218,7 @@ pub fn tune_udp(sock: &UdpSocket) {
     {
         use std::os::unix::io::AsRawFd;
         let fd = sock.as_raw_fd();
-        // DSCP CS4 (0x80) maps to 802.11e WMM AC_VI (Video) which preserves AMPDU aggregation
-        // and larger TXOP bursts for 4K video/IDR packets while keeping higher priority than BE.
-        let tos: libc::c_int = 0x80;
+        let tos: libc::c_int = ip_tos;
         unsafe {
             libc::setsockopt(
                 fd,
@@ -219,11 +228,10 @@ pub fn tune_udp(sock: &UdpSocket) {
                 std::mem::size_of_val(&tos) as libc::socklen_t,
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
-            const NET_SERVICE_TYPE_VI: libc::c_int = 5; // Interactive Video WMM AC_VI queue
-            let svc = NET_SERVICE_TYPE_VI;
+            let svc: libc::c_int = apple_service_type;
             unsafe {
                 libc::setsockopt(
                     fd,
@@ -234,7 +242,11 @@ pub fn tune_udp(sock: &UdpSocket) {
                 );
             }
         }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = apple_service_type;
     }
+    #[cfg(not(unix))]
+    let _ = (ip_tos, apple_service_type);
 }
 
 /// Runs the client side of the X25519 + Ed25519 mutual handshake over `stream`.
@@ -399,4 +411,56 @@ pub fn host_handshake(
             cipher: channels.udp_rx,
         },
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{tune_udp, tune_udp_interactive};
+    use std::net::UdpSocket;
+    use std::os::unix::io::AsRawFd;
+
+    fn getsockopt_i32(sock: &UdpSocket, level: libc::c_int, optname: libc::c_int) -> Option<i32> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                level,
+                optname,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(val)
+    }
+
+    #[test]
+    fn tune_udp_interactive_sets_dscp_ef_and_apple_voice_service_type() {
+        let sock_video = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp(&sock_video);
+        let sock_vo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_udp_interactive(&sock_vo);
+
+        assert_eq!(
+            getsockopt_i32(&sock_video, libc::IPPROTO_IP, libc::IP_TOS),
+            Some(0x80)
+        );
+        assert_eq!(
+            getsockopt_i32(&sock_vo, libc::IPPROTO_IP, libc::IP_TOS),
+            Some(0xB8)
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            assert_eq!(
+                getsockopt_i32(&sock_video, libc::SOL_SOCKET, SO_NET_SERVICE_TYPE),
+                Some(5)
+            );
+            assert_eq!(
+                getsockopt_i32(&sock_vo, libc::SOL_SOCKET, SO_NET_SERVICE_TYPE),
+                Some(6)
+            );
+        }
+    }
 }
