@@ -1480,7 +1480,7 @@ fn serve_session(
         });
         let pace_t0 = Instant::now();
         let pace_budget = if is_key {
-            Duration::from_millis(35)
+            Duration::from_millis(450)
         } else {
             Duration::from_millis(14)
         };
@@ -1628,6 +1628,7 @@ fn serve_session(
     }));
 
     let encoder_gen = Arc::new(AtomicU64::new(1));
+    let last_heavy_motion_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     let video_sink: crate::VideoOutputSink = {
         let st_arc = sender_state.clone();
@@ -1641,6 +1642,7 @@ fn serve_session(
         let abr_cb = abr_ctrl.clone();
         let idr_streak_cb = idr_loss_streak.clone();
         let enc_gen_cb = encoder_gen.clone();
+        let heavy_motion_cb = last_heavy_motion_at.clone();
         #[cfg(target_os = "macos")]
         let ltr_cb = ltr_tracker.clone();
         Arc::new(move |unit: crate::EncodedVideoUnit| {
@@ -1656,6 +1658,9 @@ fn serve_session(
             let Some(udp_dst) = *peer_cb.lock() else {
                 return;
             };
+            if !unit.is_key && unit.au.len() >= 30_000 {
+                *heavy_motion_cb.lock() = Some(Instant::now());
+            }
             let abr_dec = abr_cb.lock().decision();
             let mut st = st_arc.lock();
             let (fseq, hit_enobufs) = send_video_au(
@@ -1720,6 +1725,8 @@ fn serve_session(
     );
     let mut active_profile = video_profile;
     let mut last_abr_tier = AbrTier::Ultra;
+    let mut last_calm_sharpen = false;
+    let mut last_refined_heavy_at: Option<Instant> = None;
     let mut hw_video_available = true;
     #[cfg(target_os = "macos")]
     if cfg.allow_video
@@ -1831,35 +1838,70 @@ fn serve_session(
         } else {
             crate::VideoProfile::Yuv420_8
         };
-        if effective_profile != active_profile {
+        let profile_changed = effective_profile != active_profile;
+        let profile_promoted = profile_changed && abr_dec.prefer_full_chroma;
+        if profile_changed {
             active_profile = effective_profile;
             capturer.set_video_profile(effective_profile);
         }
-        if abr_dec.tier != last_abr_tier {
-            let promoted = abr_dec.tier < last_abr_tier;
+        if abr_dec.tier != last_abr_tier
+            || abr_dec.calm_sharpen_active != last_calm_sharpen
+            || profile_changed
+        {
+            let promoted = abr_dec.tier < last_abr_tier
+                || (abr_dec.calm_sharpen_active && !last_calm_sharpen)
+                || profile_promoted;
             log::info!(
-                "ABR tier {} -> {} (target={:.1} Mbps, scale={:.2}x, profile={effective_profile:?}, max_qp={}, fps_cap={:?}, rtt={:.1} ms)",
+                "ABR tier {} -> {} (calm_sharpen={}, target={:.1} Mbps, enc={:.1} Mbps, scale={:.2}x, profile={effective_profile:?}, max_qp={}, fps_cap={:?}, rtt={:.1} ms)",
                 last_abr_tier.label(),
                 abr_dec.tier.label(),
+                abr_dec.calm_sharpen_active,
                 abr_dec.target_bps as f64 / 1_000_000.0,
+                abr_dec.encoder_bitrate_bps as f64 / 1_000_000.0,
                 abr_dec.resolution_scale,
                 abr_dec.allow_max_qp_cap,
                 abr_dec.fps_cap,
                 abr_ewma_rtt_ms
             );
             last_abr_tier = abr_dec.tier;
-            // When bandwidth recovers on a static desktop, immediately schedule a crisp refresh
-            // frame so text snaps back to native resolution & 4:4:4 without waiting for mouse motion.
+            last_calm_sharpen = abr_dec.calm_sharpen_active;
+            // When bandwidth recovers or calm-sharpen activates on a static/almost-still desktop,
+            // schedule a crisp native refresh IDR (giving ScreenCaptureKit 110 ms to deliver a
+            // fresh 444f frame first, falling back to `still_frame` if the screen is 100% static).
             if promoted {
+                sender_state.lock().cached_idr.invalidate();
+                recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                 #[cfg(target_os = "macos")]
                 if let Some((_, ref mut at, ref mut needs_refresh, _)) = still_frame {
-                    *at = Instant::now() - Duration::from_secs(1);
+                    *at = Instant::now();
                     *needs_refresh = true;
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     capturer.request_static_capture();
                 }
+            }
+        }
+        // Progressive post-motion stillness sharpening: if heavy motion (>=30 KB P-frames)
+        // settled into calm/almost-still viewing for >=550 ms while `max_qp` crispness is allowed,
+        // emit ONE crisp IDR so VideoToolbox replaces any high-QP motion macroblocks even if tiny
+        // blinking-cursor / hover frames are still arriving.
+        if abr_dec.allow_max_qp_cap
+            && let Some(heavy_at) = *last_heavy_motion_at.lock()
+            && last_refined_heavy_at != Some(heavy_at)
+            && heavy_at.elapsed() >= Duration::from_millis(550)
+        {
+            last_refined_heavy_at = Some(heavy_at);
+            sender_state.lock().cached_idr.invalidate();
+            recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
+            #[cfg(target_os = "macos")]
+            if let Some((_, ref mut at, ref mut needs_refresh, _)) = still_frame {
+                *at = Instant::now() - Duration::from_secs(1);
+                *needs_refresh = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                capturer.request_static_capture();
             }
         }
 
@@ -1934,7 +1976,7 @@ fn serve_session(
                     cached.target_width = sw;
                     cached.target_height = sh;
                     let actual_bps = abr_dec
-                        .target_bps
+                        .encoder_bitrate_bps
                         .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                         .max(MIN_ABR_BITRATE_BPS);
                     if let Some(ref venc) = video_encoder
@@ -2021,7 +2063,7 @@ fn serve_session(
                 cached.target_width = sw;
                 cached.target_height = sh;
                 let actual_bps = abr_dec
-                    .target_bps
+                    .encoder_bitrate_bps
                     .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                     .max(MIN_ABR_BITRATE_BPS);
                 if let Some(ref venc) = video_encoder
@@ -2222,7 +2264,7 @@ fn serve_session(
             frame.target_width = sw;
             frame.target_height = sh;
             let actual_bps = abr_dec
-                .target_bps
+                .encoder_bitrate_bps
                 .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                 .max(MIN_ABR_BITRATE_BPS);
             // On macOS, VtEncoder downscales arbitrary capture sizes dynamically via
