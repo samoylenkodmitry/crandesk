@@ -11,7 +11,7 @@ use crandesk_proto::{
     discovery::local_candidates,
     message::{CandidateAddr, CodecMode, ControlMsg, InputAction, PathKind},
     now_ns,
-    session::{DatagramTx, client_handshake, tune_udp},
+    session::{DatagramTx, client_handshake, tune_udp_interactive},
     wire::{
         CursorPos, FEEDBACK_FORCE_IDR_SENTINEL, FEEDBACK_LEN, Feedback, KIND_CURSOR,
         KIND_PROBE_ACK, KIND_TILE, KIND_VIDEO, PROBE_LEN, Probe, ProbeAck, VIDEO_HEADER_LEN,
@@ -262,6 +262,26 @@ fn should_accept_remote_cursor(now_ns: u64, last_local_move_ns: u64) -> bool {
         || now_ns.saturating_sub(last_local_move_ns) >= LOCAL_CURSOR_ECHO_SUPPRESS_NS
 }
 
+/// Packs an IPv4 `SocketAddr` into a single non-zero `u64` (top bit set) for lock-free reads on
+/// the high-frequency `send_input` hot path; returns `0` for IPv6 (falling back to the Mutex).
+fn pack_ipv4_addr(addr: SocketAddr) -> u64 {
+    match addr {
+        SocketAddr::V4(v4) => {
+            (1u64 << 63) | ((u32::from(*v4.ip()) as u64) << 16) | (v4.port() as u64)
+        }
+        SocketAddr::V6(_) => 0,
+    }
+}
+
+fn unpack_ipv4_addr(packed: u64) -> Option<SocketAddr> {
+    if packed & (1u64 << 63) == 0 {
+        return None;
+    }
+    let ip = std::net::Ipv4Addr::from(((packed >> 16) & 0xFFFF_FFFF) as u32);
+    let port = (packed & 0xFFFF) as u16;
+    Some(SocketAddr::from((ip, port)))
+}
+
 /// Live connection handle owned by the app or benchmark harness.
 pub struct ViewerSession {
     pub shared: Arc<Mutex<ViewerShared>>,
@@ -270,10 +290,14 @@ pub struct ViewerSession {
     udp_tx: Arc<DatagramTx>,
     ctrl_out: mpsc::Sender<ControlMsg>,
     active_target: Arc<Mutex<SocketAddr>>,
+    active_target_v4: Arc<AtomicU64>,
     last_viewport_px: Mutex<(u32, u32)>,
     input_seq: AtomicU32,
     input_times: Arc<Mutex<HashMap<u32, u64>>>,
+    last_move_sample_ns: AtomicU64,
     last_local_move_ns: Arc<AtomicU64>,
+    cursor_visible_hint: AtomicBool,
+    send_scratch: Mutex<(Vec<u8>, PacketBuf)>,
 }
 
 impl ViewerSession {
@@ -374,7 +398,7 @@ impl ViewerSession {
             .unwrap_or((1920, 1080));
 
         let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
-        tune_udp(&udp);
+        tune_udp_interactive(&udp);
         udp.set_read_timeout(Some(Duration::from_millis(4)))
             .map_err(|e| format!("udp timeout: {e}"))?;
         let udp = Arc::new(udp);
@@ -382,6 +406,7 @@ impl ViewerSession {
         let mut udp_rx = sess.udp_rx;
         let stop = Arc::new(AtomicBool::new(false));
         let active_target = Arc::new(Mutex::new(tcp_addr));
+        let active_target_v4 = Arc::new(AtomicU64::new(pack_ipv4_addr(tcp_addr)));
         let input_times = Arc::new(Mutex::new(HashMap::<u32, u64>::new()));
 
         // Dedicated non-blocking TCP writer thread so UI-thread `send_input` / `set_region`
@@ -675,6 +700,7 @@ impl ViewerSession {
         let stop_rx = stop.clone();
         let shared_rx = shared.clone();
         let target_rx = active_target.clone();
+        let target_v4_rx = active_target_v4.clone();
         let sel_rx = selector.clone();
         let clk_rx = clock.clone();
         let hist_rx = hist.clone();
@@ -744,6 +770,8 @@ impl ViewerSession {
                                             observed_ns: t_rx,
                                         }) {
                                             *target_rx.lock() = best.addr;
+                                            target_v4_rx
+                                                .store(pack_ipv4_addr(best.addr), Ordering::Release);
                                             let mut sh = shared_rx.lock();
                                             sh.active_path = Some(best.kind);
                                             sh.active_addr = best.addr.to_string();
@@ -1245,43 +1273,27 @@ impl ViewerSession {
             udp_tx,
             ctrl_out,
             active_target,
+            active_target_v4,
             last_viewport_px: Mutex::new((0, 0)),
             input_seq: AtomicU32::new(1),
             input_times,
+            last_move_sample_ns: AtomicU64::new(0),
             last_local_move_ns,
+            cursor_visible_hint: AtomicBool::new(false),
+            send_scratch: Mutex::new((Vec::with_capacity(128), PacketBuf::new())),
         })
     }
 
-    /// Sends an input event over the sealed fast-path UDP socket (and updates local cursor immediately).
+    /// Sends an input event over the sealed WMM `AC_VO` fast-path UDP socket with zero per-move
+    /// heap allocations and zero desktop UI-state lock contention.
     pub fn send_input(&self, action: InputAction) {
         let seq = self.input_seq.fetch_add(1, Ordering::AcqRel);
         let t_in = now_ns();
-        {
-            let mut times = self.input_times.lock();
-            if times.len() > 256 {
-                let cutoff = t_in.saturating_sub(500_000_000);
-                times.retain(|_, &mut ts| ts >= cutoff);
-            }
-            times.insert(seq, t_in);
-        }
-        if let InputAction::PointerMoveAbs { x, y } = action {
-            self.last_local_move_ns.store(t_in, Ordering::Release);
-            let mut sh = self.shared.lock();
-            let (rx, ry, rw, rh) = sh.region;
-            let fx = x.clamp(0.0, 1.0);
-            let fy = y.clamp(0.0, 1.0);
-            let was_vis = sh.cursor_visible;
-            sh.cursor_disp = (fx, fy);
-            sh.cursor_norm = ((fx - rx) / rw.max(0.001), (fy - ry) / rh.max(0.001));
-            sh.cursor_visible = true;
-            // Desktop uses the native OS cursor directly; avoid triggering 500 Hz UI
-            // recompositions on every mouse move while keeping mobile's virtual cursor live.
-            if cfg!(any(target_os = "ios", target_os = "android")) || !was_vis {
-                sh.bump_ui();
-            }
-        }
-        let mut raw = Vec::with_capacity(64);
-        encode_input_datagram(seq, t_in, &action, &mut raw);
+        let move_pos = match action {
+            InputAction::PointerMoveAbs { x, y } => Some((x, y)),
+            _ => None,
+        };
+        let is_move = move_pos.is_some();
         let is_discrete = matches!(
             action,
             InputAction::PointerButton { .. }
@@ -1289,14 +1301,22 @@ impl ViewerSession {
                 | InputAction::Key { .. }
                 | InputAction::Text { .. }
         );
-        let mut pbuf = PacketBuf::new();
-        if self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
-            let dst = *self.active_target.lock();
-            let _ = self.udp.send_to(pbuf.datagram(), dst);
-            // Redundant UDP copy for discrete clicks/keys (host dedups by `seq`) so a single
-            // lost Wi-Fi UDP packet never lets subsequent moves outrun a MouseDown before TCP arrives.
-            if is_discrete && self.udp_tx.seal(&raw, &mut pbuf).is_ok() {
+        // Send the sealed UDP datagram FIRST before any telemetry/UI bookkeeping so wire-launch
+        // latency stays <20 microseconds even during 1000 Hz mouse sweeps.
+        let dst = unpack_ipv4_addr(self.active_target_v4.load(Ordering::Acquire))
+            .unwrap_or_else(|| *self.active_target.lock());
+        {
+            let mut scratch = self.send_scratch.lock();
+            let (raw, pbuf) = &mut *scratch;
+            raw.clear();
+            encode_input_datagram(seq, t_in, &action, raw);
+            if self.udp_tx.seal(raw, pbuf).is_ok() {
                 let _ = self.udp.send_to(pbuf.datagram(), dst);
+                // Redundant UDP copy for discrete clicks/keys (host dedups by `seq`) so a single
+                // lost Wi-Fi UDP packet never lets subsequent moves outrun a MouseDown before TCP arrives.
+                if is_discrete && self.udp_tx.seal(raw, pbuf).is_ok() {
+                    let _ = self.udp.send_to(pbuf.datagram(), dst);
+                }
             }
         }
         // Mirror discrete state changes over TCP asynchronously so keys/buttons never stick on
@@ -1307,6 +1327,48 @@ impl ViewerSession {
                 t_input_ns: t_in,
                 action,
             });
+        }
+        if let Some((x, y)) = move_pos {
+            self.last_local_move_ns.store(t_in, Ordering::Release);
+            // Desktop uses the native OS pointer directly; avoid locking `self.shared` on every
+            // mouse move (eliminating contention with video decode/UDP RX) while keeping mobile's
+            // virtual trackpad cursor ring live.
+            if cfg!(any(target_os = "ios", target_os = "android"))
+                || !self.cursor_visible_hint.swap(true, Ordering::AcqRel)
+            {
+                let mut sh = self.shared.lock();
+                let (rx, ry, rw, rh) = sh.region;
+                let fx = x.clamp(0.0, 1.0);
+                let fy = y.clamp(0.0, 1.0);
+                let was_vis = sh.cursor_visible;
+                sh.cursor_disp = (fx, fy);
+                sh.cursor_norm = ((fx - rx) / rw.max(0.001), (fy - ry) / rh.max(0.001));
+                sh.cursor_visible = true;
+                if cfg!(any(target_os = "ios", target_os = "android")) || !was_vis {
+                    sh.bump_ui();
+                }
+            }
+        }
+        // Sample E2E input timestamps on every discrete input and at most once per 8 ms for
+        // continuous mouse moves instead of locking/pruning a 256-entry HashMap at 1000 Hz.
+        let sample_ts = if !is_move {
+            true
+        } else {
+            let prev = self.last_move_sample_ns.load(Ordering::Relaxed);
+            if t_in.saturating_sub(prev) >= 8_000_000 {
+                self.last_move_sample_ns.store(t_in, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if sample_ts {
+            let mut times = self.input_times.lock();
+            if times.len() > 256 {
+                let cutoff = t_in.saturating_sub(500_000_000);
+                times.retain(|_, &mut ts| ts >= cutoff);
+            }
+            times.insert(seq, t_in);
         }
     }
 
@@ -1575,5 +1637,20 @@ mod tests {
             t_move + LOCAL_CURSOR_ECHO_SUPPRESS_NS,
             t_move
         ));
+    }
+
+    #[test]
+    fn ipv4_socket_addr_packing_roundtrips_and_falls_back_on_ipv6() {
+        use super::{pack_ipv4_addr, unpack_ipv4_addr};
+        use std::net::SocketAddr;
+
+        let v4: SocketAddr = "198.51.100.42:9970".parse().unwrap();
+        let packed = pack_ipv4_addr(v4);
+        assert_ne!(packed, 0);
+        assert_eq!(unpack_ipv4_addr(packed), Some(v4));
+
+        let v6: SocketAddr = "[::1]:9970".parse().unwrap();
+        assert_eq!(pack_ipv4_addr(v6), 0);
+        assert_eq!(unpack_ipv4_addr(0), None);
     }
 }

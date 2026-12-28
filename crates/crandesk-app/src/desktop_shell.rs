@@ -200,9 +200,11 @@ impl DesktopIntegration for TrayBridgeIntegration {
             self.bridge.inner.lock().waker = Some(context.waker());
         }
 
-        let cur_epoch = self.ctrl.ui_epoch();
+        // Avoid disk I/O (`refresh_disk_cache_if_stale`) on the UI main thread after every mouse
+        // move; `crandesk-tray-watch` refreshes disk state every 300 ms in the background.
+        let cur_epoch = self.ctrl.ui_epoch_fast();
         let epoch_changed = self.bridge.last_epoch.swap(cur_epoch, Ordering::AcqRel) != cur_epoch;
-        let auto_open_for_approval = self.ctrl.has_pending_approvals();
+        let auto_open_for_approval = self.ctrl.has_pending_approvals_cached();
 
         let (show_now, connect_ep, open_state, rev_state) = {
             let mut st = self.bridge.inner.lock();

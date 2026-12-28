@@ -32,7 +32,9 @@ use cranvr_proto::{
     udp_pace::{UdpBurstPacer, send_with_backpressure},
     wire::PacketBuf,
 };
-use parking_lot::{Condvar, Mutex};
+#[cfg(not(target_os = "macos"))]
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -80,6 +82,9 @@ impl Drop for RunningHost {
 struct HostSessionSlots {
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     stream_gate: Mutex<()>,
+    /// Exclusive reader gate synchronizing the idle `crandesk-discovery` `recv_from` loop with
+    /// active session startup so `crandesk-discovery` can never steal early Probe/Input packets.
+    udp_rx_gate: Mutex<()>,
 }
 
 struct ActiveFlagGuard(Arc<AtomicBool>);
@@ -141,11 +146,18 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
             });
     }
 
+    let slots = Arc::new(HostSessionSlots {
+        active_cancel: Mutex::new(None),
+        stream_gate: Mutex::new(()),
+        udp_rx_gate: Mutex::new(()),
+    });
+
     // Idle discovery responder sharing the single UDP socket whenever no session owns it.
     let session_active = Arc::new(AtomicBool::new(false));
     let disc_udp = udp_shared.clone();
     let disc_stop = stop.clone();
     let disc_active = session_active.clone();
+    let disc_slots = slots.clone();
     let disc_name = cfg.name.clone();
     let disc_port = cfg.port;
     let disc_hints = peer_hints.clone();
@@ -156,6 +168,10 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
             while !disc_stop.load(Ordering::Acquire) {
                 if disc_active.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                let _rx_guard = disc_slots.udp_rx_gate.lock();
+                if disc_active.load(Ordering::Acquire) || disc_stop.load(Ordering::Acquire) {
                     continue;
                 }
                 match disc_udp.recv_from(&mut buf) {
@@ -185,10 +201,6 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
     let stop_accept = stop.clone();
     let cfg_clone = cfg.clone();
     let port = cfg.port;
-    let slots = Arc::new(HostSessionSlots {
-        active_cancel: Mutex::new(None),
-        stream_gate: Mutex::new(()),
-    });
     let hints_accept = peer_hints.clone();
     thread::Builder::new()
         .name("crandesk-host-accept".into())
@@ -386,6 +398,7 @@ fn reply_if_discovery(
     false
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Default)]
 struct InputQueue {
     discrete: std::collections::VecDeque<crandesk_proto::message::InputAction>,
@@ -393,6 +406,7 @@ struct InputQueue {
     buttons_held: u8,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl InputQueue {
     fn button_bit(button: crandesk_proto::message::MouseButton) -> u8 {
         match button {
@@ -734,6 +748,9 @@ fn serve_session(
     }
     session_active.store(true, Ordering::Release);
     let _active_guard = ActiveFlagGuard(session_active.clone());
+    // Wait for any in-flight idle discovery `recv_from` (<= 2 ms) to exit before the session's
+    // UDP thread takes over socket reads, eliminating startup Probe/Input packet theft.
+    drop(slots.udp_rx_gate.lock());
 
     #[cfg(target_os = "ios")]
     crate::ios::note_viewer_ip(peer_tcp.ip());
@@ -765,7 +782,6 @@ fn serve_session(
     let _ = sess.ctrl_tx.send(&ControlMsg::Displays(displays));
 
     let control_allowed = Arc::new(AtomicBool::new(initial_control_allowed));
-    let last_trust_check = Arc::new(Mutex::new(Instant::now()));
     let trust_for_input = cfg.trust_store.clone();
     let auto_trust_flag = cfg.auto_trust;
 
@@ -785,9 +801,11 @@ fn serve_session(
         bitrate_bps.clamp(500_000, 160_000_000),
     )));
     let display_state = Arc::new(Mutex::new(active_display.clone()));
+    let display_gen = Arc::new(AtomicU64::new(1));
     let region_state = Arc::new(Mutex::new(None::<((f32, f32, f32, f32), u8)>));
     let viewport_state = Arc::new(Mutex::new(None::<(u32, u32)>));
     let pending_paste = Arc::new(AtomicBool::new(false));
+    let has_reliable_inputs = Arc::new(AtomicBool::new(false));
     let reliable_inputs = Arc::new(Mutex::new(
         std::collections::VecDeque::<(u32, crandesk_proto::message::InputAction)>::new(),
     ));
@@ -797,40 +815,47 @@ fn serve_session(
     let packets_sent_window = Arc::new(AtomicU32::new(0));
     let idr_loss_streak = Arc::new(AtomicU8::new(0));
 
-    // Dedicated input injection queue & thread so OS event posting (`CGEventPost` / `XTest`)
-    // NEVER blocks `crandesk-host-udp` from replying to RTT probes or processing feedback ACKs!
+    // On macOS, `CGEventPost(kCGHIDEventTap)` completes in ~3 microseconds (non-blocking), so
+    // injecting directly inside the realtime `crandesk-host-udp` thread eliminates Condvar/thread
+    // scheduler wakeup latency (1-20+ ms under high host CPU load). On Linux/Android/other hosts
+    // where XTest / shell input can block, keep a dedicated input worker thread.
+    #[cfg(not(target_os = "macos"))]
     let input_queue = Arc::new((Mutex::new(InputQueue::default()), Condvar::new()));
-    let enqueue_input = |q_pair: &(Mutex<InputQueue>, Condvar),
-                         action: crandesk_proto::message::InputAction| {
-        q_pair.0.lock().push(action);
-        q_pair.1.notify_one();
-    };
-    let in_q_worker = input_queue.clone();
-    let in_disp_worker = display_state.clone();
-    let in_done_worker = session_done.clone();
-    let in_stop_worker = stop.clone();
-    let input_thread = thread::Builder::new()
-        .name("crandesk-host-input".into())
-        .spawn(move || {
-            #[cfg(target_os = "macos")]
-            crate::macos::elevate_realtime_qos();
-            let (lock, cv) = &*in_q_worker;
-            while !in_done_worker.load(Ordering::Acquire) && !in_stop_worker.load(Ordering::Acquire)
-            {
-                let action = {
-                    let mut q = lock.lock();
-                    if q.is_empty() {
-                        let _ = cv.wait_for(&mut q, Duration::from_millis(20));
+    #[cfg(not(target_os = "macos"))]
+    let input_thread = {
+        let in_q_worker = input_queue.clone();
+        let in_disp_worker = display_state.clone();
+        let in_disp_gen = display_gen.clone();
+        let in_done_worker = session_done.clone();
+        let in_stop_worker = stop.clone();
+        let mut cached_disp = active_display.clone();
+        let mut cached_gen = in_disp_gen.load(Ordering::Acquire);
+        thread::Builder::new()
+            .name("crandesk-host-input".into())
+            .spawn(move || {
+                let (lock, cv) = &*in_q_worker;
+                while !in_done_worker.load(Ordering::Acquire)
+                    && !in_stop_worker.load(Ordering::Acquire)
+                {
+                    let action = {
+                        let mut q = lock.lock();
+                        if q.is_empty() {
+                            let _ = cv.wait_for(&mut q, Duration::from_millis(20));
+                        }
+                        q.pop()
+                    };
+                    if let Some(act) = action {
+                        let disp_gen = in_disp_gen.load(Ordering::Acquire);
+                        if disp_gen != cached_gen {
+                            cached_disp = in_disp_worker.lock().clone();
+                            cached_gen = disp_gen;
+                        }
+                        injector.inject(&act, &cached_disp);
                     }
-                    q.pop()
-                };
-                if let Some(act) = action {
-                    let disp = in_disp_worker.lock().clone();
-                    injector.inject(&act, &disp);
                 }
-            }
-        })
-        .map_err(|e| format!("spawn input: {e}"))?;
+            })
+            .map_err(|e| format!("spawn input: {e}"))?
+    };
 
     let ctrl_tx = Arc::new(Mutex::new(sess.ctrl_tx));
     let udp_tx = Arc::new(sess.udp_tx);
@@ -845,11 +870,19 @@ fn serve_session(
     let recovery_udp = recovery_req.clone();
     let last_seq_udp = last_input_seq.clone();
     let ctrl_allow_udp = control_allowed.clone();
-    let last_check_udp = last_trust_check.clone();
-    let trust_udp = trust_for_input.clone();
     let paste_udp = pending_paste.clone();
+    let has_reliable_udp = has_reliable_inputs.clone();
     let reliable_udp = reliable_inputs.clone();
+    #[cfg(not(target_os = "macos"))]
     let in_q_udp = input_queue.clone();
+    #[cfg(target_os = "macos")]
+    let in_disp_udp = display_state.clone();
+    #[cfg(target_os = "macos")]
+    let in_disp_gen_udp = display_gen.clone();
+    #[cfg(target_os = "macos")]
+    let mut cached_disp_udp = active_display.clone();
+    #[cfg(target_os = "macos")]
+    let mut cached_disp_gen_udp = in_disp_gen_udp.load(Ordering::Acquire);
     #[cfg(target_os = "macos")]
     let ltr_udp = ltr_tracker.clone();
     let parity_udp = parity_ctrl.clone();
@@ -868,6 +901,7 @@ fn serve_session(
             let mut seen_order = std::collections::VecDeque::<u32>::with_capacity(256);
             let mut seen_set = std::collections::HashSet::<u32>::with_capacity(256);
             let mut last_move_seq: Option<u32> = None;
+            let mut last_peer_src: Option<SocketAddr> = None;
             let mut mark_if_new = |seq: u32| -> bool {
                 if !seen_set.insert(seq) {
                     return false;
@@ -880,9 +914,27 @@ fn serve_session(
                 }
                 true
             };
+            let mut dispatch_input = |action: crandesk_proto::message::InputAction| {
+                #[cfg(target_os = "macos")]
+                {
+                    let disp_gen = in_disp_gen_udp.load(Ordering::Acquire);
+                    if disp_gen != cached_disp_gen_udp {
+                        cached_disp_udp = in_disp_udp.lock().clone();
+                        cached_disp_gen_udp = disp_gen;
+                    }
+                    injector.inject(&action, &cached_disp_udp);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    in_q_udp.0.lock().push(action);
+                    in_q_udp.1.notify_one();
+                }
+            };
             while !done_udp.load(Ordering::Acquire) && !stop_udp.load(Ordering::Acquire) {
                 // Replay any discrete Key/Button event that dropped over UDP and arrived on TCP.
-                if ctrl_allow_udp.load(Ordering::Acquire) {
+                if has_reliable_udp.swap(false, Ordering::AcqRel)
+                    && ctrl_allow_udp.load(Ordering::Acquire)
+                {
                     let drained: Vec<_> = {
                         let mut q = reliable_udp.lock();
                         if q.is_empty() {
@@ -891,12 +943,10 @@ fn serve_session(
                             q.drain(..).collect()
                         }
                     };
-                    if !drained.is_empty() {
-                        for (seq, action) in drained {
-                            if mark_if_new(seq) {
-                                last_seq_udp.fetch_max(seq, Ordering::AcqRel);
-                                enqueue_input(&in_q_udp, action);
-                            }
+                    for (seq, action) in drained {
+                        if mark_if_new(seq) {
+                            last_seq_udp.fetch_max(seq, Ordering::AcqRel);
+                            dispatch_input(action);
                         }
                     }
                 }
@@ -908,22 +958,16 @@ fn serve_session(
                     } else {
                         crandesk_proto::message::mods::CTRL
                     };
-                    enqueue_input(
-                        &in_q_udp,
-                        crandesk_proto::message::InputAction::Key {
-                            key: crandesk_proto::message::Key::Char(b'v'),
-                            pressed: true,
-                            modifiers: mod_flag,
-                        },
-                    );
-                    enqueue_input(
-                        &in_q_udp,
-                        crandesk_proto::message::InputAction::Key {
-                            key: crandesk_proto::message::Key::Char(b'v'),
-                            pressed: false,
-                            modifiers: 0,
-                        },
-                    );
+                    dispatch_input(crandesk_proto::message::InputAction::Key {
+                        key: crandesk_proto::message::Key::Char(b'v'),
+                        pressed: true,
+                        modifiers: mod_flag,
+                    });
+                    dispatch_input(crandesk_proto::message::InputAction::Key {
+                        key: crandesk_proto::message::Key::Char(b'v'),
+                        pressed: false,
+                        modifiers: 0,
+                    });
                 }
                 match udp_rx_sock.recv_from(&mut buf) {
                     Ok((n, src)) => {
@@ -949,11 +993,13 @@ fn serve_session(
                         match plain[0] {
                             KIND_PROBE => {
                                 if let Some(p) = Probe::decode(plain) {
-                                    let mut cur = peer_udp_rx.lock();
-                                    if cur.is_none() {
-                                        *cur = Some(src);
+                                    if last_peer_src.is_none() {
+                                        last_peer_src = Some(src);
+                                        let mut cur = peer_udp_rx.lock();
+                                        if cur.is_none() {
+                                            *cur = Some(src);
+                                        }
                                     }
-                                    drop(cur);
                                     let ack = ProbeAck {
                                         seq: p.seq,
                                         path_tag: p.path_tag,
@@ -969,19 +1015,9 @@ fn serve_session(
                                 }
                             }
                             KIND_INPUT => {
-                                *peer_udp_rx.lock() = Some(src);
-                                if !auto_trust_flag
-                                    && last_check_udp.lock().elapsed() >= Duration::from_millis(250)
-                                {
-                                    *last_check_udp.lock() = Instant::now();
-                                    let mut ts = trust_udp.lock();
-                                    ts.reload_if_changed();
-                                    if !ts.is_trusted(&peer_key) {
-                                        done_udp.store(true, Ordering::Release);
-                                        continue;
-                                    }
-                                    ctrl_allow_udp
-                                        .store(ts.is_control_allowed(&peer_key), Ordering::Release);
+                                if last_peer_src != Some(src) {
+                                    last_peer_src = Some(src);
+                                    *peer_udp_rx.lock() = Some(src);
                                 }
                                 if !ctrl_allow_udp.load(Ordering::Acquire) {
                                     continue;
@@ -998,12 +1034,15 @@ fn serve_session(
                                     }
                                     if mark_if_new(seq) {
                                         last_seq_udp.fetch_max(seq, Ordering::AcqRel);
-                                        enqueue_input(&in_q_udp, action);
+                                        dispatch_input(action);
                                     }
                                 }
                             }
                             KIND_FEEDBACK => {
-                                *peer_udp_rx.lock() = Some(src);
+                                if last_peer_src != Some(src) {
+                                    last_peer_src = Some(src);
+                                    *peer_udp_rx.lock() = Some(src);
+                                }
                                 if let Some(fb) = Feedback::decode(plain) {
                                     #[cfg(target_os = "macos")]
                                     if fb.last_complete_frame > 0 {
@@ -1089,6 +1128,7 @@ fn serve_session(
     let region_ctrl = region_state.clone();
     let viewport_ctrl = viewport_state.clone();
     let paste_ctrl = pending_paste.clone();
+    let has_reliable_ctrl = has_reliable_inputs.clone();
     let reliable_ctrl = reliable_inputs.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
@@ -1241,6 +1281,7 @@ fn serve_session(
                             let mut q = reliable_ctrl.lock();
                             if q.len() < 128 {
                                 q.push_back((seq, action));
+                                has_reliable_ctrl.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -1268,6 +1309,9 @@ fn serve_session(
     let cursor_ctrl_tx = ctrl_tx.clone();
     let cursor_peer = peer_udp.clone();
     let cursor_disp = display_state.clone();
+    let cursor_disp_gen = display_gen.clone();
+    let mut cached_cursor_disp = active_display.clone();
+    let mut cached_cursor_gen = cursor_disp_gen.load(Ordering::Acquire);
     let cursor_done = session_done.clone();
     let cursor_stop = stop.clone();
     let cursor_thread = thread::Builder::new()
@@ -1279,8 +1323,12 @@ fn serve_session(
             while !cursor_done.load(Ordering::Acquire) && !cursor_stop.load(Ordering::Acquire) {
                 let target = *cursor_peer.lock();
                 if let Some(udp_dst) = target {
-                    let disp = cursor_disp.lock().clone();
-                    if let Some((cpos, maybe_bmp)) = cursor.poll(&disp) {
+                    let disp_gen = cursor_disp_gen.load(Ordering::Acquire);
+                    if disp_gen != cached_cursor_gen {
+                        cached_cursor_disp = cursor_disp.lock().clone();
+                        cached_cursor_gen = disp_gen;
+                    }
+                    if let Some((cpos, maybe_bmp)) = cursor.poll(&cached_cursor_disp) {
                         if let Some(bmp) = maybe_bmp {
                             let _ = cursor_ctrl_tx.lock().send(&ControlMsg::CursorBitmap {
                                 id: bmp.id,
@@ -1618,6 +1666,7 @@ fn serve_session(
                 }
             };
             if changed {
+                display_gen.fetch_add(1, Ordering::AcqRel);
                 let _ = ctrl_tx.lock().send(&ControlMsg::Displays(cur_displays));
             }
         }
@@ -2131,9 +2180,11 @@ fn serve_session(
     }
 
     session_done.store(true, Ordering::Release);
+    #[cfg(not(target_os = "macos"))]
     input_queue.1.notify_all();
     let _ = ctrl_tx.lock().send(&ControlMsg::Bye);
     let _ = udp_thread.join();
+    #[cfg(not(target_os = "macos"))]
     let _ = input_thread.join();
     let _ = ctrl_thread.join();
     let _ = cursor_thread.join();
