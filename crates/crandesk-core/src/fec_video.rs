@@ -448,7 +448,7 @@ impl FecVideoReassembler {
         let mut stats = PruneStats::default();
         self.partials.retain(|_, p| {
             let max_total = if p.is_key {
-                max_age.saturating_mul(6)
+                max_age.saturating_mul(12)
             } else {
                 max_age.saturating_mul(3)
             };

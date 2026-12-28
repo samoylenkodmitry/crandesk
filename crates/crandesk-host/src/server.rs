@@ -791,6 +791,7 @@ fn serve_session(
     const RECOVERY_LTR: u8 = 1;
     const RECOVERY_IDR: u8 = 2;
     let recovery_req = Arc::new(AtomicU8::new(RECOVERY_IDR));
+    let client_recovery_pending = Arc::new(AtomicBool::new(false));
     let last_input_seq = Arc::new(AtomicU32::new(0));
     let peer_udp = Arc::new(Mutex::new(None::<SocketAddr>));
     let pref_state = Arc::new(Mutex::new((
@@ -876,6 +877,7 @@ fn serve_session(
     let done_udp = session_done.clone();
     let stop_udp = stop.clone();
     let recovery_udp = recovery_req.clone();
+    let client_rec_udp = client_recovery_pending.clone();
     let last_seq_udp = last_input_seq.clone();
     let ctrl_allow_udp = control_allowed.clone();
     let paste_udp = pending_paste.clone();
@@ -1128,6 +1130,7 @@ fn serve_session(
                                         now,
                                     );
                                     if fb.request_keyframe {
+                                        client_rec_udp.store(true, Ordering::Release);
                                         let next_streak = idr_streak_udp
                                             .load(Ordering::Acquire)
                                             .saturating_add(1)
@@ -1466,31 +1469,42 @@ fn serve_session(
                 pacer.on_congestion();
             }
         }
-        // Under ABR congestion (<35 Mbps target), apply rate-matched 4-packet micro-pacing so
-        // even medium 10-70 packet P-frames glide cleanly under a constrained Wi-Fi radio's
-        // drain rate instead of overflowing AP/NIC rings and spiking RTT.
+        // Under ABR congestion (<35 Mbps target), apply exact deadline-scheduled micro-pacing so
+        // keyframes and medium P-frames glide smoothly at the true target wire rate (down to
+        // 2.5 Mbps with 1-2 packet steps) instead of bursting into crowded Wi-Fi AP rings.
         let abr_pace_rate = if is_key {
             abr_decision.keyframe_pacing_bps
         } else {
             abr_decision.pframe_pacing_bps
         };
-        let rate_pace_us = abr_pace_rate.filter(|_| total_packets > 4).map(|bps| {
-            let bits_per_group = 4u64 * (max_payload as u64) * 8;
-            (bits_per_group.saturating_mul(1_000_000) / bps.max(1_000_000)).clamp(100, 4_500)
+        let pace_group = abr_pace_rate.map_or(4usize, |bps| {
+            if bps < 6_000_000 {
+                1
+            } else if bps < 14_000_000 {
+                2
+            } else {
+                4
+            }
         });
         let pace_t0 = Instant::now();
         let pace_budget = if is_key {
-            Duration::from_millis(450)
+            Duration::from_millis(1200)
         } else {
-            Duration::from_millis(14)
+            Duration::from_millis(16)
         };
         let pace_step = |idx: usize, pacer: &UdpBurstPacer| {
-            if let Some(us) = rate_pace_us {
-                if idx % 4 == 3 && idx + 1 < total_packets && pace_t0.elapsed() < pace_budget {
-                    if us <= 600 {
-                        spin_pause(Duration::from_micros(us));
-                    } else {
-                        thread::sleep(Duration::from_micros(us));
+            if let Some(bps) = abr_pace_rate.filter(|_| total_packets > 4) {
+                if idx % pace_group == pace_group - 1 && idx + 1 < total_packets {
+                    let sent_bits = (idx as u64 + 1) * (max_payload as u64) * 8;
+                    let expected_us =
+                        sent_bits.saturating_mul(1_000_000) / bps.max(1_000_000);
+                    let target = pace_t0 + Duration::from_micros(expected_us).min(pace_budget);
+                    if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                        if wait <= Duration::from_micros(600) {
+                            spin_pause(wait);
+                        } else {
+                            thread::sleep(wait);
+                        }
                     }
                 }
             } else {
@@ -1628,7 +1642,9 @@ fn serve_session(
     }));
 
     let encoder_gen = Arc::new(AtomicU64::new(1));
-    let last_heavy_motion_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    // Tracks recent heavy motion P-frames: `(latest_heavy, prev_heavy, latest_was_giant)`.
+    let heavy_motion_state: Arc<Mutex<(Option<Instant>, Option<Instant>, bool)>> =
+        Arc::new(Mutex::new((None, None, false)));
 
     let video_sink: crate::VideoOutputSink = {
         let st_arc = sender_state.clone();
@@ -1642,7 +1658,7 @@ fn serve_session(
         let abr_cb = abr_ctrl.clone();
         let idr_streak_cb = idr_loss_streak.clone();
         let enc_gen_cb = encoder_gen.clone();
-        let heavy_motion_cb = last_heavy_motion_at.clone();
+        let heavy_motion_cb = heavy_motion_state.clone();
         #[cfg(target_os = "macos")]
         let ltr_cb = ltr_tracker.clone();
         Arc::new(move |unit: crate::EncodedVideoUnit| {
@@ -1658,8 +1674,11 @@ fn serve_session(
             let Some(udp_dst) = *peer_cb.lock() else {
                 return;
             };
-            if !unit.is_key && unit.au.len() >= 30_000 {
-                *heavy_motion_cb.lock() = Some(Instant::now());
+            if !unit.is_key && unit.au.len() >= 25_000 {
+                let mut hm = heavy_motion_cb.lock();
+                hm.1 = hm.0;
+                hm.0 = Some(Instant::now());
+                hm.2 = unit.au.len() >= 60_000;
             }
             let abr_dec = abr_cb.lock().decision();
             let mut st = st_arc.lock();
@@ -1724,6 +1743,8 @@ fn serve_session(
         video_profile,
     );
     let mut active_profile = video_profile;
+    let mut active_abr_scale = 1.0f32;
+    let mut active_max_qp = true;
     let mut last_abr_tier = AbrTier::Ultra;
     let mut last_calm_sharpen = false;
     let mut last_refined_heavy_at: Option<Instant> = None;
@@ -1833,13 +1854,47 @@ fn serve_session(
             let guard = abr_ctrl.lock();
             (guard.decision(), guard.ewma_rtt_ms())
         };
-        let effective_profile = if abr_dec.prefer_full_chroma {
+        // Never blur an already-crisp still or calm screen! Tearing down a native `3200x1800`
+        // `max_qp=ON` encoder to emit a blurry `1920x1080` or `max_qp=OFF` downgrade IDR on a tiny
+        // blinking-cursor/hover frame wastes MORE bandwidth than a 4 KB P-frame and visibly
+        // oscillates crisp <-> blurry. Only apply quality downgrades during real heavy motion or
+        // client-requested dropped-frame recovery; upgrades always apply immediately.
+        let (last_heavy_at, heavy_motion_active) = {
+            let (latest, prev, giant) = *heavy_motion_state.lock();
+            let active = latest.is_some_and(|t| {
+                (giant && t.elapsed() < Duration::from_millis(600))
+                    || (t.elapsed() < Duration::from_millis(1200)
+                        && prev.is_some_and(|p| p.elapsed() < Duration::from_millis(1400)))
+            });
+            (latest, active)
+        };
+        let allow_quality_downgrade =
+            heavy_motion_active || client_recovery_pending.load(Ordering::Acquire);
+        let hold_crisp = video_encoder.is_some() && !allow_quality_downgrade;
+        let effective_scale = if hold_crisp {
+            abr_dec.resolution_scale.max(active_abr_scale)
+        } else {
+            abr_dec.resolution_scale
+        };
+        let effective_max_qp = if hold_crisp {
+            abr_dec.allow_max_qp_cap || active_max_qp
+        } else {
+            abr_dec.allow_max_qp_cap
+        };
+        let effective_profile = if abr_dec.prefer_full_chroma
+            || (hold_crisp && active_profile == crate::VideoProfile::Yuv444_8)
+        {
             video_profile
         } else {
             crate::VideoProfile::Yuv420_8
         };
+        let effective_enc_bps = if hold_crisp && effective_max_qp {
+            abr_dec.encoder_bitrate_bps.max(12_000_000)
+        } else {
+            abr_dec.encoder_bitrate_bps
+        };
         let profile_changed = effective_profile != active_profile;
-        let profile_promoted = profile_changed && abr_dec.prefer_full_chroma;
+        let profile_promoted = profile_changed && effective_profile == crate::VideoProfile::Yuv444_8;
         if profile_changed {
             active_profile = effective_profile;
             capturer.set_video_profile(effective_profile);
@@ -1852,14 +1907,15 @@ fn serve_session(
                 || (abr_dec.calm_sharpen_active && !last_calm_sharpen)
                 || profile_promoted;
             log::info!(
-                "ABR tier {} -> {} (calm_sharpen={}, target={:.1} Mbps, enc={:.1} Mbps, scale={:.2}x, profile={effective_profile:?}, max_qp={}, fps_cap={:?}, rtt={:.1} ms)",
+                "ABR tier {} -> {} (calm_sharpen={}, hold_crisp={}, target={:.1} Mbps, enc={:.1} Mbps, scale={:.2}x, profile={effective_profile:?}, max_qp={}, fps_cap={:?}, rtt={:.1} ms)",
                 last_abr_tier.label(),
                 abr_dec.tier.label(),
                 abr_dec.calm_sharpen_active,
+                hold_crisp,
                 abr_dec.target_bps as f64 / 1_000_000.0,
                 abr_dec.encoder_bitrate_bps as f64 / 1_000_000.0,
-                abr_dec.resolution_scale,
-                abr_dec.allow_max_qp_cap,
+                effective_scale,
+                effective_max_qp,
                 abr_dec.fps_cap,
                 abr_ewma_rtt_ms
             );
@@ -1882,12 +1938,12 @@ fn serve_session(
                 }
             }
         }
-        // Progressive post-motion stillness sharpening: if heavy motion (>=30 KB P-frames)
+        // Progressive post-motion stillness sharpening: if heavy motion (>=25 KB P-frames)
         // settled into calm/almost-still viewing for >=550 ms while `max_qp` crispness is allowed,
         // emit ONE crisp IDR so VideoToolbox replaces any high-QP motion macroblocks even if tiny
         // blinking-cursor / hover frames are still arriving.
-        if abr_dec.allow_max_qp_cap
-            && let Some(heavy_at) = *last_heavy_motion_at.lock()
+        if effective_max_qp
+            && let Some(heavy_at) = last_heavy_at
             && last_refined_heavy_at != Some(heavy_at)
             && heavy_at.elapsed() >= Duration::from_millis(550)
         {
@@ -1938,6 +1994,7 @@ fn serve_session(
                 }
                 if let Some((au, w, h, wc, baked, rtag)) = safe_idr {
                     recovery_req.store(RECOVERY_NONE, Ordering::Release);
+                    client_recovery_pending.store(false, Ordering::Release);
                     let mut st = sender_state.lock();
                     let now = now_ns();
                     let ack_seq = last_input_seq.load(Ordering::Acquire);
@@ -1972,11 +2029,10 @@ fn serve_session(
                     && video_encoder.as_ref().is_some_and(|v| v.in_flight() == 0)
                 {
                     cached.t_capture_ns = now_ns();
-                    let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, abr_dec.resolution_scale);
+                    let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, effective_scale);
                     cached.target_width = sw;
                     cached.target_height = sh;
-                    let actual_bps = abr_dec
-                        .encoder_bitrate_bps
+                    let actual_bps = effective_enc_bps
                         .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                         .max(MIN_ABR_BITRATE_BPS);
                     if let Some(ref venc) = video_encoder
@@ -1999,16 +2055,20 @@ fn serve_session(
                             enc_fps,
                             actual_bps,
                             effective_profile,
-                            abr_dec.allow_max_qp_cap,
+                            effective_max_qp,
                             Some(video_sink.clone()),
                             Some(ltr_tracker.clone()),
                         );
                         video_dims = (sw, sh, sw, sh, wc, effective_profile);
+                        active_abr_scale = effective_scale;
+                        active_max_qp = effective_max_qp;
                     }
                     if let Some(ref mut venc) = video_encoder {
                         venc.set_bitrate(actual_bps);
-                        let qp_swapped = venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap);
+                        let qp_swapped = venc.set_max_qp_enabled(effective_max_qp);
+                        active_max_qp = effective_max_qp;
                         let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
+                        client_recovery_pending.store(false, Ordering::Release);
                         let rec = if qp_swapped {
                             crate::RecoveryRequest::ForceIdr
                         } else {
@@ -2059,11 +2119,10 @@ fn serve_session(
             {
                 *needs_refresh = false;
                 cached.t_capture_ns = now_ns();
-                let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, abr_dec.resolution_scale);
+                let (sw, sh) = scale_stream_size(raw_sz.0, raw_sz.1, effective_scale);
                 cached.target_width = sw;
                 cached.target_height = sh;
-                let actual_bps = abr_dec
-                    .encoder_bitrate_bps
+                let actual_bps = effective_enc_bps
                     .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                     .max(MIN_ABR_BITRATE_BPS);
                 if let Some(ref venc) = video_encoder
@@ -2086,17 +2145,21 @@ fn serve_session(
                         enc_fps,
                         actual_bps,
                         effective_profile,
-                        abr_dec.allow_max_qp_cap,
+                        effective_max_qp,
                         Some(video_sink.clone()),
                         Some(ltr_tracker.clone()),
                     );
                     video_dims = (sw, sh, sw, sh, wc, effective_profile);
+                    active_abr_scale = effective_scale;
+                    active_max_qp = effective_max_qp;
                     recovery_req.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                 }
                 if let Some(ref mut venc) = video_encoder {
                     venc.set_bitrate(actual_bps);
-                    let qp_swapped = venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap);
+                    let qp_swapped = venc.set_max_qp_enabled(effective_max_qp);
+                    active_max_qp = effective_max_qp;
                     let rec_code = recovery_req.swap(RECOVERY_NONE, Ordering::AcqRel);
+                    client_recovery_pending.store(false, Ordering::Release);
                     let rec = if qp_swapped || rec_code != RECOVERY_NONE {
                         crate::RecoveryRequest::ForceIdr
                     } else {
@@ -2260,11 +2323,10 @@ fn serve_session(
                 WireVideoCodec::H264
             };
             let (raw_sw, raw_sh) = frame.stream_size();
-            let (sw, sh) = scale_stream_size(raw_sw, raw_sh, abr_dec.resolution_scale);
+            let (sw, sh) = scale_stream_size(raw_sw, raw_sh, effective_scale);
             frame.target_width = sw;
             frame.target_height = sh;
-            let actual_bps = abr_dec
-                .encoder_bitrate_bps
+            let actual_bps = effective_enc_bps
                 .min(video_enc::pixel_bitrate_ceiling(bitrate_bps, sw, sh))
                 .max(MIN_ABR_BITRATE_BPS);
             // On macOS, VtEncoder downscales arbitrary capture sizes dynamically via
@@ -2297,7 +2359,7 @@ fn serve_session(
                     enc_fps,
                     actual_bps,
                     effective_profile,
-                    abr_dec.allow_max_qp_cap,
+                    effective_max_qp,
                     Some(video_sink.clone()),
                     ltr_arg,
                 );
@@ -2305,12 +2367,18 @@ fn serve_session(
                     hw_video_available = false;
                 }
                 video_dims = desired_dims;
+                active_abr_scale = effective_scale;
+                active_max_qp = effective_max_qp;
                 recovery = crate::RecoveryRequest::ForceIdr;
             }
             if let Some(ref mut venc) = video_encoder {
                 venc.set_bitrate(actual_bps);
-                if venc.set_max_qp_enabled(abr_dec.allow_max_qp_cap) {
+                if venc.set_max_qp_enabled(effective_max_qp) {
                     recovery = crate::RecoveryRequest::ForceIdr;
+                }
+                active_max_qp = effective_max_qp;
+                if !matches!(recovery, crate::RecoveryRequest::None) {
+                    client_recovery_pending.store(false, Ordering::Release);
                 }
                 let meta = crate::EncodedVideoMeta {
                     width: sw as u16,
