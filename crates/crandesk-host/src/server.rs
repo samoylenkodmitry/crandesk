@@ -194,7 +194,11 @@ pub fn start_host(cfg: HostConfig) -> Result<RunningHost, String> {
                             e.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        // Never permanently kill LAN discovery on transient Wi-Fi roam / SSID
+                        // switch errors (`ENETDOWN`, `ENETRESET`, `ECONNRESET`).
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         })
@@ -792,6 +796,8 @@ fn serve_session(
     const RECOVERY_IDR: u8 = 2;
     let recovery_req = Arc::new(AtomicU8::new(RECOVERY_IDR));
     let client_recovery_pending = Arc::new(AtomicBool::new(false));
+    let session_epoch = Instant::now();
+    let last_client_activity_ms = Arc::new(AtomicU64::new(0));
     let last_input_seq = Arc::new(AtomicU32::new(0));
     let peer_udp = Arc::new(Mutex::new(None::<SocketAddr>));
     let pref_state = Arc::new(Mutex::new((
@@ -901,6 +907,7 @@ fn serve_session(
     let last_sent_rate_udp = last_sent_rate_at.clone();
     let idr_streak_udp = idr_loss_streak.clone();
     let abr_udp = abr_ctrl.clone();
+    let activity_udp = last_client_activity_ms.clone();
     let disc_name_s = cfg.name.clone();
     let disc_port_s = cfg.port;
     let disc_hints_s = peer_hints.clone();
@@ -1004,6 +1011,10 @@ fn serve_session(
                         if plain.is_empty() {
                             continue;
                         }
+                        activity_udp.store(
+                            session_epoch.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
                         match plain[0] {
                             KIND_PROBE => {
                                 if let Some(p) = Probe::decode(plain) {
@@ -1157,7 +1168,11 @@ fn serve_session(
                             e.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        // Survive transient OS socket errors during Wi-Fi band switches without
+                        // dropping UDP discovery replies or input handling.
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
         })
@@ -1178,6 +1193,8 @@ fn serve_session(
     let paste_ctrl = pending_paste.clone();
     let has_reliable_ctrl = has_reliable_inputs.clone();
     let reliable_ctrl = reliable_inputs.clone();
+    let activity_ctrl = last_client_activity_ms.clone();
+    let peer_udp_ctrl = peer_udp.clone();
     let ctrl_thread = thread::Builder::new()
         .name("crandesk-host-ctrl".into())
         .spawn(move || {
@@ -1185,6 +1202,18 @@ fn serve_session(
             let mut last_poll = Instant::now();
             let mut host_region_tag: u8 = 1;
             while !done_ctrl.load(Ordering::Acquire) && !stop_ctrl.load(Ordering::Acquire) {
+                // Reap half-open zombie sessions (e.g. after Wi-Fi SSID/IP change) if the client
+                // sends neither UDP probes/feedback nor TCP control messages for > 12 seconds.
+                if peer_udp_ctrl.lock().is_some() {
+                    let now_ms = session_epoch.elapsed().as_millis() as u64;
+                    let last_ms = activity_ctrl.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last_ms) >= 12_000 {
+                        log::info!(
+                            "ending stale session from {peer_tcp} (no client traffic for 12 s)"
+                        );
+                        break;
+                    }
+                }
                 if !auto_trust_flag && last_poll.elapsed() >= Duration::from_millis(250) {
                     last_poll = Instant::now();
                     let mut ts = trust_ctrl.lock();
@@ -1195,146 +1224,158 @@ fn serve_session(
                     ctrl_allow_ctrl.store(ts.is_control_allowed(&peer_key), Ordering::Release);
                 }
                 match ctrl_rx.recv() {
-                    Ok(ControlMsg::Ping { seq, t0_ns }) => {
-                        let t1_ns = now_ns();
-                        let _ = ctrl_tx_rx.lock().send(&ControlMsg::Pong {
-                            seq,
-                            t0_ns,
-                            t1_ns,
-                            t2_ns: now_ns(),
-                        });
-                    }
-                    Ok(ControlMsg::Preferences {
-                        codec,
-                        max_fps: fps,
-                        bitrate_bps: br,
-                    }) => {
-                        *pref_ctrl.lock() =
-                            (codec, fps.clamp(1, 240), br.clamp(500_000, 160_000_000));
-                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
-                    }
-                    Ok(ControlMsg::RequestKeyFrame) => {
-                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
-                    }
-                    Ok(ControlMsg::SetRegion { x, y, w, h }) => {
-                        host_region_tag = video_flags::next_region_tag(host_region_tag);
-                        *region_ctrl.lock() = Some((
-                            crandesk_proto::message::sanitize_region(x, y, w, h),
-                            host_region_tag,
-                        ));
-                        recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
-                    }
-                    Ok(ControlMsg::ViewportSize {
-                        width_px,
-                        height_px,
-                    }) => {
-                        *viewport_ctrl.lock() = Some((width_px, height_px));
-                    }
-                    Ok(ControlMsg::RequestClipboard) => {
-                        let t0 = Instant::now();
-                        match crate::clipboard::read_clipboard() {
-                            Some(crate::clipboard::ClipboardPayload::Bundle(items)) => {
-                                let total: usize = items.iter().map(|(_, b)| b.len()).sum();
-                                let fmts: Vec<&str> = items.iter().map(|(u, _)| u.as_str()).collect();
-                                log::info!(
-                                    "clipboard read bundle {:?} ({total} bytes) in {:.2} ms",
-                                    fmts,
-                                    t0.elapsed().as_secs_f32() * 1000.0
-                                );
-                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::ClipboardBundle {
-                                    seq: now_ns(),
-                                    items,
+                    Ok(msg) => {
+                        activity_ctrl.store(
+                            session_epoch.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        match msg {
+                            ControlMsg::Ping { seq, t0_ns } => {
+                                let t1_ns = now_ns();
+                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::Pong {
+                                    seq,
+                                    t0_ns,
+                                    t1_ns,
+                                    t2_ns: now_ns(),
                                 });
                             }
-                            Some(crate::clipboard::ClipboardPayload::ImagePng(png)) => {
-                                log::info!(
-                                    "clipboard read PNG ({} bytes) in {:.2} ms",
-                                    png.len(),
-                                    t0.elapsed().as_secs_f32() * 1000.0
-                                );
-                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::ClipboardImage {
-                                    seq: now_ns(),
-                                    png,
-                                });
+                            ControlMsg::Preferences {
+                                codec,
+                                max_fps: fps,
+                                bitrate_bps: br,
+                            } => {
+                                *pref_ctrl.lock() =
+                                    (codec, fps.clamp(1, 240), br.clamp(500_000, 160_000_000));
+                                recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                             }
-                            Some(crate::clipboard::ClipboardPayload::Text(text)) => {
-                                log::info!(
-                                    "clipboard read text ({} bytes) in {:.2} ms",
-                                    text.len(),
-                                    t0.elapsed().as_secs_f32() * 1000.0
-                                );
-                                let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
-                                    seq: now_ns(),
-                                    text,
-                                });
+                            ControlMsg::RequestKeyFrame => {
+                                recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                             }
-                            None => {
-                                log::info!(
-                                    "clipboard read empty in {:.2} ms",
-                                    t0.elapsed().as_secs_f32() * 1000.0
-                                );
+                            ControlMsg::SetRegion { x, y, w, h } => {
+                                host_region_tag = video_flags::next_region_tag(host_region_tag);
+                                *region_ctrl.lock() = Some((
+                                    crandesk_proto::message::sanitize_region(x, y, w, h),
+                                    host_region_tag,
+                                ));
+                                recovery_ctrl.fetch_max(RECOVERY_IDR, Ordering::AcqRel);
                             }
+                            ControlMsg::ViewportSize {
+                                width_px,
+                                height_px,
+                            } => {
+                                *viewport_ctrl.lock() = Some((width_px, height_px));
+                            }
+                            ControlMsg::RequestClipboard => {
+                                let t0 = Instant::now();
+                                match crate::clipboard::read_clipboard() {
+                                    Some(crate::clipboard::ClipboardPayload::Bundle(items)) => {
+                                        let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                                        let fmts: Vec<&str> =
+                                            items.iter().map(|(u, _)| u.as_str()).collect();
+                                        log::info!(
+                                            "clipboard read bundle {:?} ({total} bytes) in {:.2} ms",
+                                            fmts,
+                                            t0.elapsed().as_secs_f32() * 1000.0
+                                        );
+                                        let _ =
+                                            ctrl_tx_rx.lock().send(&ControlMsg::ClipboardBundle {
+                                                seq: now_ns(),
+                                                items,
+                                            });
+                                    }
+                                    Some(crate::clipboard::ClipboardPayload::ImagePng(png)) => {
+                                        log::info!(
+                                            "clipboard read PNG ({} bytes) in {:.2} ms",
+                                            png.len(),
+                                            t0.elapsed().as_secs_f32() * 1000.0
+                                        );
+                                        let _ =
+                                            ctrl_tx_rx.lock().send(&ControlMsg::ClipboardImage {
+                                                seq: now_ns(),
+                                                png,
+                                            });
+                                    }
+                                    Some(crate::clipboard::ClipboardPayload::Text(text)) => {
+                                        log::info!(
+                                            "clipboard read text ({} bytes) in {:.2} ms",
+                                            text.len(),
+                                            t0.elapsed().as_secs_f32() * 1000.0
+                                        );
+                                        let _ = ctrl_tx_rx.lock().send(&ControlMsg::Clipboard {
+                                            seq: now_ns(),
+                                            text,
+                                        });
+                                    }
+                                    None => {
+                                        log::info!(
+                                            "clipboard read empty in {:.2} ms",
+                                            t0.elapsed().as_secs_f32() * 1000.0
+                                        );
+                                    }
+                                }
+                            }
+                            ControlMsg::Clipboard { text, .. } => {
+                                if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                                    let t0 = Instant::now();
+                                    let ok = crate::clipboard::write_clipboard_text(&text);
+                                    log::info!(
+                                        "clipboard write text ({} bytes, ok={ok}) in {:.2} ms",
+                                        text.len(),
+                                        t0.elapsed().as_secs_f32() * 1000.0
+                                    );
+                                    if ok {
+                                        thread::sleep(Duration::from_millis(10));
+                                        paste_ctrl.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            ControlMsg::ClipboardImage { png, .. } => {
+                                if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                                    let t0 = Instant::now();
+                                    let ok = crate::clipboard::write_clipboard_png(&png);
+                                    log::info!(
+                                        "clipboard write PNG ({} bytes, ok={ok}) in {:.2} ms",
+                                        png.len(),
+                                        t0.elapsed().as_secs_f32() * 1000.0
+                                    );
+                                    if ok {
+                                        thread::sleep(Duration::from_millis(10));
+                                        paste_ctrl.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            ControlMsg::ClipboardBundle { items, .. } => {
+                                if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                                    let t0 = Instant::now();
+                                    let total: usize = items.iter().map(|(_, b)| b.len()).sum();
+                                    let fmts: Vec<&str> =
+                                        items.iter().map(|(u, _)| u.as_str()).collect();
+                                    let ok = crate::clipboard::write_clipboard_bundle(&items);
+                                    log::info!(
+                                        "clipboard write bundle {:?} ({total} bytes, ok={ok}) in {:.2} ms",
+                                        fmts,
+                                        t0.elapsed().as_secs_f32() * 1000.0
+                                    );
+                                    if ok {
+                                        thread::sleep(Duration::from_millis(10));
+                                        paste_ctrl.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            ControlMsg::ReliableInput { seq, action, .. } => {
+                                if ctrl_allow_ctrl.load(Ordering::Acquire) {
+                                    last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
+                                    let mut q = reliable_ctrl.lock();
+                                    if q.len() < 128 {
+                                        q.push_back((seq, action));
+                                        has_reliable_ctrl.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            ControlMsg::Bye => break,
+                            _ => {}
                         }
                     }
-                    Ok(ControlMsg::Clipboard { text, .. }) => {
-                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            let t0 = Instant::now();
-                            let ok = crate::clipboard::write_clipboard_text(&text);
-                            log::info!(
-                                "clipboard write text ({} bytes, ok={ok}) in {:.2} ms",
-                                text.len(),
-                                t0.elapsed().as_secs_f32() * 1000.0
-                            );
-                            if ok {
-                                thread::sleep(Duration::from_millis(10));
-                                paste_ctrl.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                    Ok(ControlMsg::ClipboardImage { png, .. }) => {
-                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            let t0 = Instant::now();
-                            let ok = crate::clipboard::write_clipboard_png(&png);
-                            log::info!(
-                                "clipboard write PNG ({} bytes, ok={ok}) in {:.2} ms",
-                                png.len(),
-                                t0.elapsed().as_secs_f32() * 1000.0
-                            );
-                            if ok {
-                                thread::sleep(Duration::from_millis(10));
-                                paste_ctrl.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                    Ok(ControlMsg::ClipboardBundle { items, .. }) => {
-                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            let t0 = Instant::now();
-                            let total: usize = items.iter().map(|(_, b)| b.len()).sum();
-                            let fmts: Vec<&str> = items.iter().map(|(u, _)| u.as_str()).collect();
-                            let ok = crate::clipboard::write_clipboard_bundle(&items);
-                            log::info!(
-                                "clipboard write bundle {:?} ({total} bytes, ok={ok}) in {:.2} ms",
-                                fmts,
-                                t0.elapsed().as_secs_f32() * 1000.0
-                            );
-                            if ok {
-                                thread::sleep(Duration::from_millis(10));
-                                paste_ctrl.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                    Ok(ControlMsg::ReliableInput { seq, action, .. }) => {
-                        if ctrl_allow_ctrl.load(Ordering::Acquire) {
-                            last_seq_ctrl.fetch_max(seq, Ordering::AcqRel);
-                            let mut q = reliable_ctrl.lock();
-                            if q.len() < 128 {
-                                q.push_back((seq, action));
-                                has_reliable_ctrl.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                    Ok(ControlMsg::Bye) => break,
-                    Ok(_) => {}
                     Err(crandesk_proto::session::SessionError::Proto(
                         cranvr_proto::Error::Timeout,
                     )) => {}
